@@ -1688,7 +1688,7 @@ static void passes(ID3D11Device* device,ID3D11DeviceContext* context) {
 // overflow (not freeze decoding it all), complete it in later frames, and
 // never starve a single huge mesh. Depth-only draws isolate the budget from
 // texture work; each owns fresh geometry so every draw is a cache miss.
-static void budgetContract(ID3D11Device* device,ID3D11DeviceContext* context) {
+static void budgetContract(ID3D11Device* device,ID3D11DeviceContext* context,bool checkPackedPages=false) {
     context->ClearState();WorldRendererD3D11 renderer(device,context);
     WorldClear clear;clear.targets={1,0,0,0,2};clear.viewport={0,0,64,64};clear.flags=49;renderer.clear(clear);
     auto b=fixture(0,false);b.descriptor.flags=0x03000000;b.descriptor.modes.fill(4);
@@ -1741,6 +1741,150 @@ static void budgetContract(ID3D11Device* device,ID3D11DeviceContext* context) {
     const auto depth=renderer.readSurface(2,true);require(depth.size()==64*64*4,"Budget depth readback extent");
     uint32_t center=0;std::memcpy(&center,depth.data()+(32*64+32)*4,4);
     require((center>>24)==127,"Deferred burst changed depth/stencil pixels");
+    if (checkPackedPages) {
+        require(renderer.packedVertexPageCount() >= 2, "Burst did not fill multiple packed vertex pages");
+        batch.clear();
+        retain.clear();
+        // Drop every external owner and cross a complete renderer cache sweep.
+        for (unsigned i=0; i<64; ++i) renderer.beginFrame();
+        require(renderer.packedVertexPageCount() == 1, "Orphaned packed vertex pages survived the sweep");
+    }
+}
+static void repeatBatchDrawContract(ID3D11Device* device,ID3D11DeviceContext* context) {
+    auto makeStored=[&](uint32_t addr,uint32_t id,const std::array<EngineVector,3>& tri,
+                        uint16_t extraVerts,const std::vector<uint16_t>& idx) {
+        auto g=std::make_shared<StoredGeometry>();
+        g->address=addr;g->id=id;
+        g->vertexCount=3u+extraVerts;g->stride=16;g->formats[0]=4;
+        g->vertices.resize(size_t(g->vertexCount)*16);
+        for(unsigned v=0;v<3;++v)for(unsigned l=0;l<4;++l)
+            put(g->vertices.data()+v*16+l*4,std::bit_cast<uint32_t>(tri[v][l]));
+        g->indices=idx;
+        return g;
+    };
+    auto b=fixture(0,false);b.descriptor.flags=0x03000000;b.descriptor.modes.fill(4);
+    const auto bytes=encodeEngineVertexDescriptor(b.descriptor);b.key={};
+    for(unsigned i=0;i<5;++i)for(unsigned n=0;n<4;++n)b.key[i+1]=(b.key[i+1]<<8)|bytes[i*4+n];
+    for(unsigned i=0;i<16;++i)b.constantBytes[7*16+i]=0;
+    auto setVec=[&](unsigned reg,EngineVector v){
+        for(unsigned l=0;l<4;++l)put(b.constantBytes.data()+reg*16+l*4,std::bit_cast<uint32_t>(v[l]));
+    };
+    setVec(76,{1,1,1,1});setVec(77,{0,0,0,0});
+    WorldVertexOptions options;WorldVertexConstants constants;
+    require(prepareWorldVertexProgram(b,options,constants),"RepeatBatch vertex binding failed");
+
+    WorldClear clear;clear.targets={1,0,0,0,2};clear.viewport={0,0,64,64};clear.flags=49;clear.depth=0.0f;
+    WorldDraw anchor;anchor.viewport=clear.viewport;anchor.targets=clear.targets;
+    anchor.depthRange={0,1,0,0};
+    anchor.options=options;anchor.constants=constants;anchor.attributes[97]=8;
+    put(anchor.attributes.data()+92,0x4006);anchor.attributes[96]=4;
+    anchor.attributes[120]=0x80;anchor.attributes[121]=2;
+    anchor.attributes[124]=99;anchor.attributes[125]=255;anchor.attributes[126]=255;
+
+    // Anchor + contiguous IB slice on same VB (2 triangles covering left half),
+    // two distinct packed VBs in vbArena_ (nonzero baseVertex -> BatchIndexRing R32_UINT),
+    // one uncached immediate draw forcing flush + fallback, and a trailing packed VB repeat.
+    const std::array<EngineVector,3> triA0{{{-0.9f,-0.8f,0.20f,1},{-0.9f,0.8f,0.20f,1},{-0.2f,0.8f,0.20f,1}}};
+    const std::array<EngineVector,3> triA1{{{-0.9f,-0.8f,0.35f,1},{-0.2f,0.8f,0.35f,1},{-0.2f,-0.8f,0.35f,1}}};
+    auto geomA=makeStored(0x31000,10,triA0,3,{0,1,2,3,4,5});
+    for(unsigned v=0;v<3;++v)for(unsigned l=0;l<4;++l)
+        put(geomA->vertices.data()+(3+v)*16+l*4,std::bit_cast<uint32_t>(triA1[v][l]));
+
+    const std::array<EngineVector,3> triB{{{0.0f,-0.8f,0.50f,1},{0.0f,0.8f,0.50f,1},{0.4f,0.0f,0.50f,1}}};
+    auto geomB=makeStored(0x32000,11,triB,0,{0,1,2});
+
+    const std::array<EngineVector,3> triC{{{0.45f,-0.8f,0.65f,1},{0.45f,0.8f,0.65f,1},{0.9f,0.0f,0.65f,1}}};
+    auto geomC=makeStored(0x33000,12,triC,2,{0,1,2,1,2,0});
+
+    const std::array<EngineVector,3> triImm{{{0.1f,0.2f,0.80f,1},{0.1f,0.8f,0.80f,1},{0.7f,0.5f,0.80f,1}}};
+    auto geomImm1=makeStored(0,0,triImm,0,{0,1,2});
+    auto geomImm2=makeStored(0,0,triImm,0,{0,1,2});
+
+    anchor.geometry={geomA,geomA,0,3};
+    auto makeMesh=[](std::shared_ptr<StoredGeometry> sg,uint32_t firstIdx,uint32_t count) {
+        SimpleMesh m;
+        m.repeat={sg,sg,firstIdx,count};
+        return m;
+    };
+
+    // Reference: individual draw() calls.
+    context->ClearState();WorldRendererD3D11 refRenderer(device,context);
+    refRenderer.beginFrame();refRenderer.clear(clear);
+    require(refRenderer.draw(anchor),"Reference repeatBatch anchor failed");
+    for(const auto& m:{makeMesh(geomA,3,3),makeMesh(geomB,0,3),makeMesh(geomC,3,3),
+                       makeMesh(geomImm1,0,3),makeMesh(geomB,0,3)}) {
+        require(refRenderer.draw(anchor,&m.repeat,false),"Reference repeatBatch step failed");
+    }
+    const auto refDepth=refRenderer.readSurface(2,true);
+
+    // Batched: warm up static arenas in frame 0, then verify cold/warm frame 1 via drawWorldRun.
+    context->ClearState();WorldRendererD3D11 batchRenderer(device,context);
+    std::vector<SimpleMesh> run{
+        makeMesh(geomA,3,3),
+        makeMesh(geomB,0,3),
+        makeMesh(geomC,3,3),
+        makeMesh(geomImm2,0,3),
+        makeMesh(geomB,0,3)
+    };
+    batchRenderer.beginFrame();batchRenderer.clear(clear);
+    require(batchRenderer.drawWorldRun(anchor,nullptr,run.data(),run.size()),"Cold drawWorldRun failed");
+    auto geomImm3=makeStored(0,0,triImm,0,{0,1,2});
+    run[3]=makeMesh(geomImm3,0,3);
+    batchRenderer.beginFrame();batchRenderer.clear(clear);
+    require(batchRenderer.drawWorldRun(anchor,nullptr,run.data(),run.size()),"Warm drawWorldRun failed");
+    const auto actualDepth=batchRenderer.readSurface(2,true);
+
+    require(actualDepth.size()==64*64*4 && actualDepth==refDepth,
+            "drawWorldRun output differed from individual draw() calls");
+    uint32_t bgDepth=0,changed=0;
+    std::memcpy(&bgDepth,actualDepth.data(),4);
+    for(size_t i=0;i<actualDepth.size();i+=4) {
+        uint32_t px=0;std::memcpy(&px,actualDepth.data()+i,4);
+        if(px!=bgDepth)++changed;
+    }
+    require(changed>0,"repeatBatchDrawContract rendered an empty target");
+
+    // RunBatchCache contract: 1st sighting records, 2nd sighting promotes rebased R32
+    // batches to persistent batchIbArena_, and 3rd sighting hits the cache directly.
+    auto geomD=makeStored(0x34000,13,triImm,0,{0,1,2});
+    context->ClearState();WorldRendererD3D11 refStaticRenderer(device,context);
+    refStaticRenderer.beginFrame();refStaticRenderer.clear(clear);
+    require(refStaticRenderer.draw(anchor),"RunCache reference anchor failed");
+    for(const auto& m:{makeMesh(geomA,3,3),makeMesh(geomB,0,3),makeMesh(geomC,3,3),
+                       makeMesh(geomD,0,3),makeMesh(geomB,0,3)}) {
+        require(refStaticRenderer.draw(anchor,&m.repeat,false),"RunCache reference step failed");
+    }
+    const auto refRunCacheDepth=refStaticRenderer.readSurface(2,true);
+
+    std::vector<SimpleMesh> cachedRun{
+        makeMesh(geomA,3,3),
+        makeMesh(geomB,0,3),
+        makeMesh(geomC,3,3),
+        makeMesh(geomD,0,3),
+        makeMesh(geomB,0,3)
+    };
+    // Frame 0: warm up geomD in static arena.
+    batchRenderer.beginFrame();batchRenderer.clear(clear);
+    require(batchRenderer.drawWorldRun(anchor,nullptr,cachedRun.data(),cachedRun.size()),
+            "RunCache warmup drawWorldRun failed");
+    // Frame 1: 1st sighting -> seenOnce (state=1)
+    batchRenderer.beginFrame();batchRenderer.clear(clear);
+    require(batchRenderer.drawWorldRun(anchor,nullptr,cachedRun.data(),cachedRun.size()),
+            "RunCache 1st sighting drawWorldRun failed");
+    require(batchRenderer.readSurface(2,true)==refRunCacheDepth,"RunCache frame 1 output differed from reference");
+    // Frame 2: 2nd sighting -> promotes into batchIbArena_ (state=2)
+    batchRenderer.beginFrame();batchRenderer.clear(clear);
+    require(batchRenderer.drawWorldRun(anchor,nullptr,cachedRun.data(),cachedRun.size()),
+            "RunCache 2nd sighting drawWorldRun failed");
+    require(batchRenderer.readSurface(2,true)==refRunCacheDepth,"RunCache frame 2 output differed from reference");
+    // Frame 3: 3rd sighting -> cache hit
+    batchRenderer.beginFrame();batchRenderer.clear(clear);
+    require(batchRenderer.drawWorldRun(anchor,nullptr,cachedRun.data(),cachedRun.size()),
+            "RunCache 3rd sighting drawWorldRun failed");
+    const auto cacheHitDepth=batchRenderer.readSurface(2,true);
+    require(cacheHitDepth==refRunCacheDepth,"RunCache hit output differed from reference");
+    require(batchRenderer.runCacheHitCount()>=1,"RunBatchCache fast path did not record a hit");
+    std::puts("RepeatBatchDrawContract passed: static VB/IB arenas, contiguous + rebased R32_UINT batch, RunBatchCache + batchIbArena_, and fallback match reference pixel-for-pixel.");
 }
 static void promptWorldContract() {
     using namespace DarkRecomp::Prompts;
@@ -1857,7 +2001,7 @@ static void worldRendererDebugContract(ID3D11Device* device) {
 int main(int argc,char** argv) {
     ComPtr<ID3D11Device> device;
     try {
-        bool eyeGlowOnly=false,promptOnly=false;
+        bool eyeGlowOnly=false,promptOnly=false,packedPagesOnly=false;
         bool warp=false,cpuOnly=false,colorGradeOnly=false,guiFadeOnly=false,resolutionSwitchOnly=false,frontbufferOnly=false,clipPlanesOnly=false,bloomOnly=false,postCopyOnly=false,finalCaptureOnly=false,armBloomOnly=false,textureBudgetOnly=false,subtitleFontOnly=false,screenFogCompilerOnly=false;
         for(int i=1;i<argc;++i) {
             if(std::strcmp(argv[i],"--warp")==0)warp=true;
@@ -1874,6 +2018,7 @@ int main(int argc,char** argv) {
             else if(std::strcmp(argv[i],"--final-capture-only")==0)finalCaptureOnly=true;
             else if(std::strcmp(argv[i],"--arm-bloom-only")==0)armBloomOnly=true;
             else if(std::strcmp(argv[i],"--texture-budget-only")==0)textureBudgetOnly=true;
+            else if(std::strcmp(argv[i],"--packed-pages-only")==0)packedPagesOnly=true;
             else if(std::strcmp(argv[i],"--subtitle-font-only")==0)subtitleFontOnly=true;
             else if(std::strcmp(argv[i],"--screen-fog-compiler-only")==0)screenFogCompilerOnly=true;
             else throw std::runtime_error("Unknown argument; expected --warp, --cpu-only, --color-grade-only, --gui-fade-only, --resolution-switch-only, --frontbuffer-only, --clip-planes-only, --bloom-only, --post-copy-only, --final-capture-only, --arm-bloom-only, --texture-budget-only, --subtitle-font-only or --screen-fog-compiler-only");
@@ -1895,6 +2040,10 @@ int main(int argc,char** argv) {
         ComPtr<ID3D11DeviceContext> context;const D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0;
         const auto deviceFlags=GetEnvironmentVariableA("DARK_D3D_DEBUG",nullptr,0)?D3D11_CREATE_DEVICE_DEBUG:0;
         check(D3D11CreateDevice(nullptr,warp?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,nullptr,deviceFlags,&level,1,D3D11_SDK_VERSION,&device,nullptr,&context),"D3D device");
+        if(packedPagesOnly) {
+            budgetContract(device.Get(),context.Get(),true);
+            return 0;
+        }
         if(promptOnly) {
             for(unsigned scale:{1u,2u,3u}) {
                 WorldRendererD3D11 renderer(device.Get(),context.Get(),scale);
@@ -2141,6 +2290,7 @@ int main(int argc,char** argv) {
         budgetContract(device.Get(),context.Get());
         darknessVisionContract(device.Get(),context.Get());
         otherworldContract(device.Get(),context.Get());
+        repeatBatchDrawContract(device.Get(),context.Get());
         worldRendererDebugContract(device.Get());
         context->ClearState();std::printf("WorldRendererContract passed: %s,162 variants,1134 vertices,%u output comparisons; original stage-1/5 bump-cube basis, environment mapping, light field, depth-offset, constant and Lighting_Nonormal distance modes; packed fetch; DXN/L8; depth/stencil, motion, cube-projected lighting and additive pixels; separate targets.\n",warp?"WARP":"hardware",comparisons);return 0;
     } catch(const std::exception& e){

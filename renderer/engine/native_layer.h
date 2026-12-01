@@ -66,7 +66,7 @@ std::shared_ptr<WorldDraw> captureWorldDrawFast(uint8_t* base, const EngineVerte
                                                 StoredDraw& geometry) noexcept;
 // Field-by-field (bitwise for floats) comparison for the check mode.
 // stateOnly leaves out the geometry and the images attached when a draw is queued.
-bool sameCapturedWorldDraw(const WorldDraw& a, const WorldDraw& b, const char*& field, bool stateOnly = false) noexcept;
+bool sameCapturedWorldDraw(const WorldDraw& a, const WorldDraw& b, const char*& field, bool stateOnly = false, bool ignoreTextureObjects = false) noexcept;
 // Queue an already captured draw through the unchanged budget/queue code.
 void previewQueueCapturedWorld(uint8_t* base, std::shared_ptr<WorldDraw> draw);
 // The complete stored-draw observation: native layer with exact fallback.
@@ -96,6 +96,18 @@ bool screenFogEmitterSkip(const ScreenFogQueuedElement& element) noexcept;
 void screenFogEmitterObserved(bool absorbed) noexcept;
 void screenFogEmitterExecuted() noexcept;
 void screenFogEmitterEnd() noexcept; // After the record's last element.
+struct FastRepeatCheckState {
+    bool active = false;
+    uint32_t expectedBoundIB = 0;
+    uint32_t device = 0;
+    const StoredGeometry* vertices = nullptr;
+    const StoredGeometry* indices = nullptr;
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
+};
+size_t screenFogEmitterTryRepeatBatch(uint8_t* base, const ScreenFogQueuedElement* elements, size_t remaining,
+                                      FastRepeatCheckState& checkState) noexcept;
+void screenFogEmitterVerifyRepeatCheck(uint8_t* base, const FastRepeatCheckState& checkState) noexcept;
 // How often this thread has run the game's vertex program preparation
 // (82248C80), which rewrites the retained vertex binding and its constants.
 uint64_t engineVertexProgramPrepares() noexcept;

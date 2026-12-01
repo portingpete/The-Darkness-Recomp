@@ -252,7 +252,11 @@ inline void PPCSafeIndirect(struct PPCContext& __restrict ctx, uint8_t* base, ui
 uint64_t PPCQueryTimebase();
 #define PPC_QUERY_TIMEBASE() PPCQueryTimebase()
 #define PPC_RECOMP_FAILURE(ctx, address, reason) PPCRecompFailure(ctx, address, reason)
+#if defined(DARK_PPC_TRACE_ENTRY) && DARK_PPC_TRACE_ENTRY
 #define PPC_TRACE_ENTRY(ctx, address) do { (ctx).lastFunction = (address); (ctx).trace[(ctx).traceIndex++ & 63] = (address); } while (0)
+#else
+#define PPC_TRACE_ENTRY(ctx, address) do { (ctx).lastFunction = (address); } while (0)
+#endif
 
 typedef void PPCFunc(struct PPCContext& __restrict__ ctx, uint8_t* base);
 

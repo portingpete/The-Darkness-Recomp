@@ -15,6 +15,7 @@
 #include "renderer/engine/render_trace.h"
 #include "renderer/engine/screen_fog.h"
 #include <d3d11shader.h>
+#include <emmintrin.h>
 #include "engine_world_template.generated.h"
 #include "engine_world_fragments.generated.h"
 #include <algorithm>
@@ -32,6 +33,33 @@
 
 namespace DarkRecomp {
 namespace {
+constexpr UINT kPositionStride=sizeof(Native::EngineVector);
+constexpr UINT kSurfaceStride=6*kPositionStride;
+constexpr UINT kSkinStride=5*kPositionStride;
+bool packedSkinVerticesEnabled() {
+    static const bool enabled=[] {
+        const char* value=std::getenv("DARK_PACK_SKIN_VERTICES");
+        return value && std::string_view(value)=="1";
+    }();
+    return enabled;
+}
+// Low-detail LFM uses the diffuse UV, lightmap UV and light intensity.
+// LF uses the diffuse UV and the three tangent-to-world rows.
+constexpr unsigned materialMask(unsigned variant) { return variant==4?0x13u:variant==5?0xE1u:0u; }
+bool materialVerticesEnabled() {
+    static const bool enabled=[] {
+        const char* value=std::getenv("DARK_MATERIAL_VERTEX");
+        return value && std::string_view(value)=="1";
+    }();
+    return enabled;
+}
+bool packedWorldVerticesEnabled() {
+    static const bool enabled=[] {
+        const char* value=std::getenv("DARK_PACK_STATIC_VERTICES");
+        return value && std::string_view(value)=="1";
+    }();
+    return enabled;
+}
 void check(HRESULT hr,const char* op) {if (FAILED(hr)) throw std::runtime_error(std::string(op)+": "+std::to_string(hr));}
 uint32_t word(const uint8_t* b) {return uint32_t(b[0])<<24|uint32_t(b[1])<<16|uint32_t(b[2])<<8|b[3];}
 using BlurRect=std::array<uint32_t,4>;
@@ -44,6 +72,11 @@ BlurRect blurRectIntersection(const BlurRect& a,const BlurRect& b) {
     return blurRectEmpty(r)?BlurRect{}:r;
 }
 uint64_t blurRectArea(const BlurRect& r) {return blurRectEmpty(r)?0:uint64_t(r[2]-r[0])*(r[3]-r[1]);}
+BlurRect blurRectBounds(const BlurRect& a,const BlurRect& b) {
+    if(blurRectEmpty(a))return b;
+    if(blurRectEmpty(b))return a;
+    return {(std::min)(a[0],b[0]),(std::min)(a[1],b[1]),(std::max)(a[2],b[2]),(std::max)(a[3],b[3])};
+}
 // A write invalidates only what it covers. One rectangle describes the
 // proof, so keep the largest of the up to four strips left over; any
 // sub-rectangle of a proven region is still proven.
@@ -64,7 +97,7 @@ void invalidateBlurRect(BlurRect& known,const BlurRect& written) {
 BlurRect blurRectMerge(const BlurRect& a,const BlurRect& b) {
     if(blurRectEmpty(a))return blurRectEmpty(b)?BlurRect{}:b;
     if(blurRectEmpty(b))return a;
-    const BlurRect hull{(std::min)(a[0],b[0]),(std::min)(a[1],b[1]),(std::max)(a[2],b[2]),(std::max)(a[3],b[3])};
+    const BlurRect hull=blurRectBounds(a,b);
     if(blurRectArea(hull)==blurRectArea(a)+blurRectArea(b)-blurRectArea(blurRectIntersection(a,b)))return hull;
     return blurRectArea(a)>=blurRectArea(b)?a:b;
 }
@@ -316,10 +349,21 @@ uint64_t smokeHashBytes(const void* data,size_t size,uint64_t seed=1469598103934
     for(size_t i=0;i<size;++i) {hash^=bytes[i];hash*=1099511628211ull;}
     return hash;
 }
+void replaceAll(std::string& text,std::string_view from,std::string_view to) {
+    size_t pos=0;
+    while((pos=text.find(from,pos))!=std::string::npos) {
+        text.replace(pos,from.size(),to);
+        pos+=to.size();
+    }
+}
+void stripPrecise(std::string& text) {
+    replaceAll(text,"precise float4 ","float4 ");
+}
 }
 WorldVertexShaderD3D11::WorldVertexShaderD3D11(ID3D11Device* device,const Native::WorldVertexOptions& o,bool rasterize,
-                                           unsigned userClip):options_(o) {
-    if (!device || o.weights>8 || userClip>2 || (!rasterize && userClip))
+                                           unsigned userClip,bool positionOnly,unsigned materialVaryings):options_(o) {
+    if (!device || o.weights>8 || userClip>2 || (!rasterize && userClip) ||
+        (positionOnly && (!rasterize || userClip)))
         throw std::invalid_argument("Invalid world vertex options");
     std::vector<std::pair<std::string,std::string>> definitions{
         {"MWCOMP",std::to_string(o.weights)},{"POSITION_TRANS",std::to_string(o.positionConversion)},
@@ -335,6 +379,12 @@ WorldVertexShaderD3D11::WorldVertexShaderD3D11(ID3D11Device* device,const Native
     for (const auto& [k,v]:definitions) macros.push_back({k.c_str(),v.c_str()});macros.push_back({nullptr,nullptr});
     // Hash the complete compiled source, including the viewport wrapper.
     std::string source=engineWorldTemplateSource;
+    if(rasterize) {
+        // Keep _oPos precise for Z-prepass / DepthFunc=EQUAL invariance, while
+        // relaxing intermediate registers and attributes for O3 codegen.
+        replaceAll(source,"precise float4 R0","float4 R0");
+        replaceAll(source,"precise float4 _oPos = 0, _oC0 = 0,","precise float4 _oPos = 0; float4 _oC0 = 0,");
+    }
     if(rasterize && userClip)source+=R"(
 cbuffer NativeViewport : register(b2) {float4 nativeDepthRange;float4 nativePromptTransform;};
 cbuffer NativeUserClip : register(b3) {float4 nativeClipPlanes[6];uint4 nativeClipControl;};
@@ -377,8 +427,25 @@ VertexOutput rasterMain(VertexInput input) {
     result.position.z=nativeDepthRange.x*result.position.w+(nativeDepthRange.y-nativeDepthRange.x)*result.position.z;
     return result;
 })";
-    constexpr UINT flags=D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_WARNINGS_ARE_ERRORS|D3DCOMPILE_IEEE_STRICTNESS;
-    const char* entry=rasterize?"rasterMain":"vertexMain";
+    // Depth-only draws with no fragment inputs need no interpolators. Keep
+    // the same rasterMain position arithmetic as their depth-equal color pass.
+    if(positionOnly)source+=R"(
+float4 depthMain(VertexInput input) : SV_Position {
+    return rasterMain(input).position;
+})";
+    if (materialVaryings) {
+        source+="\nVertexOutput materialMain(VertexInput input) {\n"
+                "    VertexOutput full=rasterMain(input);\n"
+                "    VertexOutput output=(VertexOutput)0;\n"
+                "    output.position=full.position;\n";
+        for (unsigned stage=0;stage<8;++stage) if (materialVaryings&(1u<<stage))
+            source+="    output.tex["+std::to_string(stage)+"]=full.tex["+std::to_string(stage)+"];\n";
+        source+="    return output;\n}\n";
+    }
+    const UINT flags=rasterize?
+        (D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_WARNINGS_ARE_ERRORS|D3DCOMPILE_OPTIMIZATION_LEVEL3):
+        (D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_WARNINGS_ARE_ERRORS|D3DCOMPILE_IEEE_STRICTNESS);
+    const char* entry=materialVaryings?"materialMain":positionOnly?"depthMain":rasterize?"rasterMain":"vertexMain";
     const auto cacheKey=ShaderBytecodeCache::key(source,"original_world_VP",entry,"vs_5_0",flags,0,macros.data());
     const auto& cache=ShaderBytecodeCache::defaultCache();
     const bool cached=cacheKey && cache.load(*cacheKey,code_) &&
@@ -407,6 +474,43 @@ VertexOutput rasterMain(VertexInput input) {
     for (unsigned s=0;s<8;++s) element("TEXCOORD",s,offsetof(V,tex)+s*16);
     element("COLOR",0,offsetof(V,color));element("BLENDINDICES",0,offsetof(V,indices));element("BLENDWEIGHT",0,offsetof(V,weights));
     element("BLENDINDICES",1,offsetof(V,indices2));element("BLENDWEIGHT",1,offsetof(V,weights2));
+    if (rasterize && packedWorldVerticesEnabled()) {
+        Ptr<ID3D11ShaderReflection> reflection;
+        D3D11_SHADER_DESC description{};
+        check(D3DReflect(code_->GetBufferPointer(),code_->GetBufferSize(),IID_PPV_ARGS(&reflection)),"vertex input reflection");
+        check(reflection->GetDesc(&description),"vertex input description");
+        UINT requiredBytes=0;
+        bool onlySkin=positionOnly && o.weights && packedSkinVerticesEnabled();
+        for (UINT i=0;i<description.InputParameters;++i) {
+            D3D11_SIGNATURE_PARAMETER_DESC parameter{};
+            check(reflection->GetInputParameterDesc(i,&parameter),"vertex input parameter");
+            if (!parameter.ReadWriteMask || parameter.SystemValueType!=D3D_NAME_UNDEFINED) continue;
+            const auto found=std::find_if(elements.begin(),elements.end(),[&](const auto& element) {
+                return _stricmp(element.SemanticName,parameter.SemanticName)==0 && element.SemanticIndex==parameter.SemanticIndex;
+            });
+            if (found==elements.end()) {requiredBytes=sizeof(V);onlySkin=false;break;}
+            if (_stricmp(parameter.SemanticName,"POSITION") && _stricmp(parameter.SemanticName,"BLENDINDICES") &&
+                _stricmp(parameter.SemanticName,"BLENDWEIGHT")) onlySkin=false;
+            requiredBytes=(std::max)(requiredBytes,found->AlignedByteOffset+kPositionStride);
+        }
+        if (onlySkin && requiredBytes>kSurfaceStride) {
+            auto skin=elements;
+            for (auto& element:skin) {
+                if (!_stricmp(element.SemanticName,"BLENDINDICES"))
+                    element.AlignedByteOffset=(1u+2u*element.SemanticIndex)*kPositionStride;
+                else if (!_stricmp(element.SemanticName,"BLENDWEIGHT"))
+                    element.AlignedByteOffset=(2u+2u*element.SemanticIndex)*kPositionStride;
+                else element.AlignedByteOffset=0;
+            }
+            check(device->CreateInputLayout(skin.data(),UINT(skin.size()),code_->GetBufferPointer(),code_->GetBufferSize(),&packedSkinLayout_),"packed skinned depth layout");
+        } else if (requiredBytes && requiredBytes<=kSurfaceStride) {
+            packedStride_=requiredBytes<=kPositionStride?kPositionStride:kSurfaceStride;
+            // Some drivers validate declared but unread inputs too. Reference
+            // an in-bounds field for descriptors that the shader never reads.
+            for (auto& element:elements)
+                if (element.AlignedByteOffset>=packedStride_) element.AlignedByteOffset=0;
+        }
+    }
     check(device->CreateInputLayout(elements.data(),UINT(elements.size()),code_->GetBufferPointer(),code_->GetBufferSize(),&layout_),"world layout");
     D3D11_BUFFER_DESC desc{};desc.ByteWidth=4096;desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
     desc.Usage=D3D11_USAGE_DYNAMIC;desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
@@ -423,8 +527,78 @@ bool WorldVertexShaderD3D11::indexBoundsValid(const Native::WorldVertexConstants
         if(!valid(bounds[w][0]) || !valid(bounds[w][1]))return false;
     return true;
 }
+static inline bool equalBytes16(const void* left,const void* right) noexcept {
+    const auto a=_mm_loadu_si128(reinterpret_cast<const __m128i*>(left));
+    const auto b=_mm_loadu_si128(reinterpret_cast<const __m128i*>(right));
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(a,b))==0xFFFF;
+}
+static inline bool equalBytes32(const void* left,const void* right) noexcept {
+    const auto* a=static_cast<const char*>(left);
+    const auto* b=static_cast<const char*>(right);
+    const __m128i d0=_mm_xor_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+    const __m128i d1=_mm_xor_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(a+16)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(b+16)));
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(d0,d1),_mm_setzero_si128()))==0xFFFF;
+}
+static inline bool equalBytes144(const void* left,const void* right) noexcept {
+    const auto* a=static_cast<const char*>(left);
+    const auto* b=static_cast<const char*>(right);
+    __m128i acc=_mm_xor_si128(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+    for(unsigned i=16;i<144;i+=16) {
+        acc=_mm_or_si128(acc,_mm_xor_si128(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(a+i)),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(b+i))));
+    }
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(acc,_mm_setzero_si128()))==0xFFFF;
+}
+static inline bool equalVectorsSimd(const Native::EngineVector* left,const Native::EngineVector* right,unsigned count) noexcept {
+    const __m128i zero=_mm_setzero_si128();
+    unsigned i=0;
+    for(;i+4u<=count;i+=4u) {
+        const auto d0=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+0)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+0)));
+        const auto d1=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+1)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+1)));
+        const auto d2=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+2)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+2)));
+        const auto d3=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+3)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+3)));
+        const auto any=_mm_or_si128(_mm_or_si128(d0,d1),_mm_or_si128(d2,d3));
+        if(_mm_movemask_epi8(_mm_cmpeq_epi8(any,zero))!=0xFFFF)return false;
+    }
+    for(;i<count;++i)if(!equalBytes16(left+i,right+i))return false;
+    return true;
+}
+static inline unsigned firstDiffVectorSimd(const Native::EngineVector* left,const Native::EngineVector* right,unsigned count) noexcept {
+    unsigned i=0;
+    for(;i+4<=count;i+=4) {
+        const auto d0=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+0)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+0)));
+        const auto d1=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+1)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+1)));
+        const auto d2=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+2)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+2)));
+        const auto d3=_mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(left+i+3)),
+                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(right+i+3)));
+        const auto any=_mm_or_si128(_mm_or_si128(d0,d1),_mm_or_si128(d2,d3));
+        if(_mm_movemask_epi8(_mm_cmpeq_epi8(any,_mm_setzero_si128()))!=0xFFFF) {
+            if(_mm_movemask_epi8(_mm_cmpeq_epi8(d0,_mm_setzero_si128()))!=0xFFFF)return i;
+            if(_mm_movemask_epi8(_mm_cmpeq_epi8(d1,_mm_setzero_si128()))!=0xFFFF)return i+1;
+            if(_mm_movemask_epi8(_mm_cmpeq_epi8(d2,_mm_setzero_si128()))!=0xFFFF)return i+2;
+            return i+3;
+        }
+    }
+    for(;i<count;++i)if(!equalBytes16(left+i,right+i))return i;
+    return count;
+}
 bool WorldVertexShaderD3D11::bind(ID3D11DeviceContext* context,const Native::WorldVertexConstants& c,std::span<const Native::WorldVertex> vertices,
-                               const std::array<std::array<float,2>,8>* indexBounds,bool alreadyBound) {
+                               const std::array<std::array<float,2>,8>* indexBounds,bool alreadyBound,
+                               ConstantRingBuffer* ring,ConstantRingBuffer::Slice* outDeferredBind) {
     if (!context) return false;
     auto valid=[&](float index) {
         const float address=std::floor(index*c.vectors[8][3]);
@@ -439,11 +613,23 @@ bool WorldVertexShaderD3D11::bind(ID3D11DeviceContext* context,const Native::Wor
     } else for(const auto& v:vertices)for(unsigned w=0;w<options_.weights;++w)
         if(!valid(w<4?v.indices[w]:v.indices2[w-4]))return false;
     if(!uploadedConstants_)uploadedConstants_.emplace();
+    static_assert(sizeof(c.references)==144);
     const bool referencesChanged=!referencesUploaded_ ||
-        std::memcmp(uploadedConstants_->references.data(),c.references.data(),sizeof(c.references));
+        !equalBytes144(uploadedConstants_->references.data(),c.references.data());
     const bool countDiagnostics=Native::profileEngineCpu || Native::sampleRendererCpu;
     if(referencesChanged) {
         constantRanges_=worldConstantRanges(options_,c.references);
+        uint32_t tailRow=0;
+        for(unsigned i=0;i<constantRanges_.count;++i) {
+            const auto range=constantRanges_.ranges[i];
+            tailRow=(std::max)(tailRow,uint32_t(range.first)+uint32_t(range.count));
+        }
+        cachedTailRow_=(std::min)(tailRow,256u);
+        cachedUploadBytes_=(std::max)(256u,((cachedTailRow_*16u+255u)&~255u));
+        cachedSparse_=constantRanges_.rows<256u && cachedTailRow_>32u &&
+            uint32_t(constantRanges_.rows)*16u<cachedUploadBytes_ &&
+            (constantRanges_.count<=2u || uint32_t(constantRanges_.rows)*2u<cachedTailRow_);
+        lastDiffRow_=0xFFFFu;
         if(countDiagnostics)++constantPlansBuilt_;
     }
     const bool unprovenPalette=options_.weights && vertices.empty() && !indexBounds;
@@ -457,9 +643,71 @@ bool WorldVertexShaderD3D11::bind(ID3D11DeviceContext* context,const Native::Wor
     // Rows outside an earlier plan are undefined after a planned upload, so a
     // new plan or a complete-bank comparison then needs a complete upload.
     const bool planned=!unprovenPalette && constantRanges_.rows<256;
-    if(!vectorsUploaded_ || (!vectorRowsComplete_ && (referencesChanged || !planned)) || (unprovenPalette?
-        std::memcmp(uploadedConstants_->vectors.data(),c.vectors.data(),sizeof(c.vectors))!=0:
-        !constantRanges_.equal(uploadedConstants_->vectors,c.vectors))) {
+    bool needVectorUpload=!vectorsUploaded_ || (!vectorRowsComplete_ && (referencesChanged || !planned));
+    if(!needVectorUpload) {
+        if(unprovenPalette) {
+            needVectorUpload=firstDiffVectorSimd(uploadedConstants_->vectors.data(),c.vectors.data(),256)<256;
+        } else if(lastDiffRow_<256u &&
+                  !equalBytes16(&uploadedConstants_->vectors[lastDiffRow_],&c.vectors[lastDiffRow_])) {
+            needVectorUpload=true;
+        } else {
+            for(unsigned i=0;i<constantRanges_.count;++i) {
+                const auto range=constantRanges_.ranges[i];
+                const unsigned diff=firstDiffVectorSimd(uploadedConstants_->vectors.data()+range.first,
+                                                        c.vectors.data()+range.first,range.count);
+                if(diff<range.count) {
+                    lastDiffRow_=uint16_t(range.first+diff);
+                    needVectorUpload=true;
+                    break;
+                }
+            }
+        }
+    }
+    if(ring && ring->enabled()) {
+        const bool wroteSlice=needVectorUpload || !ringSlice_.valid(ring->generation());
+        if(wroteSlice) {
+            const uint32_t uploadBytes=unprovenPalette?4096u:cachedUploadBytes_;
+            const bool sparse=!unprovenPalette && cachedSparse_;
+            ringSlice_=sparse?ring->writeRanges(c.vectors.data(),uploadBytes,constantRanges_):
+                              ring->write(c.vectors.data(),uploadBytes);
+            ++worldConstantUpdates;
+            if(needVectorUpload) {
+                if(uploadBytes>=sizeof(c.vectors) && (!planned || constantRanges_.rows==256)) {
+                    uploadedConstants_->vectors=c.vectors;
+                    vectorRowsComplete_=true;
+                } else if(planned) {
+                    for(unsigned i=0;i<constantRanges_.count;++i) {
+                        const auto range=constantRanges_.ranges[i];
+                        std::memcpy(uploadedConstants_->vectors.data()+range.first,c.vectors.data()+range.first,
+                                    size_t(range.count)*sizeof(Native::EngineVector));
+                    }
+                    vectorRowsComplete_=false;
+                } else {
+                    std::memcpy(uploadedConstants_->vectors.data(),c.vectors.data(),uploadBytes);
+                    vectorRowsComplete_=false;
+                }
+            }
+            vectorsUploaded_=true;++constantUploadCount_;
+        }
+        if(referencesChanged) {
+            updateConstants(context,references_.Get(),c.references.data(),sizeof(c.references));
+            uploadedConstants_->references=c.references;
+            referencesUploaded_=true;
+            if(countDiagnostics)++referenceUploadCount_;
+        }
+        if(!alreadyBound) {
+            ID3D11Buffer* refBuffer=references_.Get();
+            context->VSSetConstantBuffers(1,1,&refBuffer);
+            context->IASetInputLayout(layout_.Get());context->VSSetShader(shader_.Get(),nullptr,0);
+        }
+        if(outDeferredBind) {
+            *outDeferredBind=(!alreadyBound || wroteSlice)?ringSlice_:ConstantRingBuffer::Slice{};
+        } else if(!alreadyBound || wroteSlice) {
+            ring->bindVS(0,ringSlice_);
+        }
+        return true;
+    }
+    if(needVectorUpload) {
         if(planned && vectorsUploaded_ && !referencesChanged) {
             // Same plan: the GPU rows the shader reads match the mirror's.
             updateConstantRows(context,constants_.Get(),c.vectors.data(),constantRanges_);
@@ -546,6 +794,7 @@ std::string screenFogShaderSource(const char* original,bool multisample) {
     std::string source=multisample?"#define SCREEN_FOG_MULTISAMPLE 1\n":"#define SCREEN_FOG_MULTISAMPLE 0\n";
     source+=screenFogSamplePositionSource;
     source+="#define pixelMain originalPixelMain\n";source+=original;source+=screenFogPixelSource;
+    stripPrecise(source);
     return source;
 }
 }
@@ -563,7 +812,7 @@ void WorldRendererD3D11::validateScreenFogShaderCompiler() {
             const auto text=screenFogShaderSource(source.source,multisample!=0);
             const auto* name=multisample?"XREngine_DepthFog.screen.multisample":"XREngine_DepthFog.screen";
             Ptr<ID3DBlob> code,errors;
-            constexpr UINT flags=D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_WARNINGS_ARE_ERRORS|D3DCOMPILE_IEEE_STRICTNESS;
+            constexpr UINT flags=D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_WARNINGS_ARE_ERRORS|D3DCOMPILE_OPTIMIZATION_LEVEL3;
             const auto result=D3DCompile(text.data(),text.size(),name,nullptr,nullptr,"pixelMain","ps_5_0",flags,0,&code,&errors);
             if(FAILED(result)) {
                 std::fprintf(stderr,"[ShaderCompiler] FAILED program=%s flags=%u\n",name,source.flags);
@@ -576,9 +825,48 @@ void WorldRendererD3D11::validateScreenFogShaderCompiler() {
     if(!compiled)throw std::runtime_error("No screen fog shader variants were checked");
     std::printf("ScreenFogShaderCompilerContract passed: %u variants, single-sample and MSAA; bytecode cache bypassed.\n",compiled);
 }
+GpuPassBucket WorldRendererD3D11::classifyFragment(std::string_view n) noexcept {
+    if(n=="XREngine_ShadowProj")return GpuPassBucket::ShadowProj;
+    if(n=="XRShader_FP20_NDSP")return GpuPassBucket::Ndsp;
+    if(n=="XRShader_FP20_NDS")return GpuPassBucket::Nds;
+    if(n=="XRShader_FP20_NDSEATP")return GpuPassBucket::Ndseatp;
+    if(n=="XRShader_FP20_LF" || n=="XRShader_FP20_LFM")return GpuPassBucket::LfLfm;
+    if(n=="XRUtil_RenderSurface")return GpuPassBucket::RenderSurface;
+    if(n=="XREngine_DepthFog")return GpuPassBucket::DepthFog;
+    if(n.starts_with("XRShader_FP20_Decal") || n.starts_with("XRShader_Decal"))return GpuPassBucket::Decal;
+    if(n=="XRUtil_ShrinkTexture8" || n=="XREngine_GaussClamped" || n=="XREngine_GaussClampedHurt" ||
+       n=="XREngine_RadialBlur" || n=="XREngine_RadialBlurHurt" || n=="XREngine_RadialBlurInvert" ||
+       n=="XREngine_MulFilter" || n=="XREngine_CCFuser")return GpuPassBucket::BloomBlur;
+    if(n=="XREngine_Final5" || n=="XREngine_Final4")return GpuPassBucket::Final5;
+    if(n.starts_with("VBOp_FP20_") || n=="VBOp_Fresnel" || n=="VBOp_GenEnv2")return GpuPassBucket::Water;
+    if(n.starts_with("MRenderXenon_Attrib_TexEnvMode") || n=="TexEnvProj1")return GpuPassBucket::TexEnv;
+    return GpuPassBucket::OtherWorld;
+}
 WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,uint32_t scale,
-                                   const std::function<void()>& startup):device_(d),context_(c),scale_(scale),transientBuffers_(d,c) {
+                                   const std::function<void()>& startup)
+    :device_(d),context_(c),scale_(scale),transientBuffers_(d,c),
+     constantRing_(d,c,16u*1024u*1024u),
+     vbRing_(d,c,D3D11_BIND_VERTEX_BUFFER,8u*1024u*1024u),
+     ibRing_(d,c,D3D11_BIND_INDEX_BUFFER,2u*1024u*1024u),
+     batchIbRing_(d,c,8u*1024u*1024u),
+     geomFast_(kGeomFastSize),
+     idxFast_(kIdxFastSize),
+     imageFast_(kImageFastSize),
+     instanceId_([]{static std::atomic<uint64_t> next{0};return next.fetch_add(1,std::memory_order_relaxed)+1;}()) {
+    vbArena_.init(D3D11_BIND_VERTEX_BUFFER,32u*1024u*1024u,sizeof(Native::WorldVertex),4u*1024u*1024u);
+    ibArena_.init(D3D11_BIND_INDEX_BUFFER,8u*1024u*1024u,sizeof(uint16_t),2u*1024u*1024u);
+    batchIbArena_.init(D3D11_BIND_INDEX_BUFFER,8u*1024u*1024u,sizeof(uint32_t),65536u*sizeof(uint32_t),96u*1024u*1024u);
+    gpuPassProfiler_.init(d,c);
+    pendingBatch_.reserve(64);
+    runCacheBuckets_.resize(kRunCacheBuckets);
+    runKeyPool_.reserve(65536);
+    runCallPool_.reserve(16384);
+    runCallsScratch_.reserve(16);
+    rebaseScratch_.reserve(4096);
     if (startup) startup();
+    std::fprintf(stderr,"[RenderRings] cbOffset=%u vbRing=%u ibRing=%u batchIb=%u\n",
+        unsigned(constantRing_.enabled()),unsigned(vbRing_.enabled()),unsigned(ibRing_.enabled()),
+        unsigned(batchIbRing_.enabled()));
     const char* reflectionProbe=std::getenv("DARK_REFLECTION_PROBE");
     reflectionProbe_=reflectionProbe && std::strcmp(reflectionProbe,"1")==0;
     if(reflectionProbe_)
@@ -595,16 +883,21 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
     const auto dxgiStatus=device_.As(&dxgi);
     const auto adapterStatus=SUCCEEDED(dxgiStatus)?dxgi->GetAdapter(&adapter):dxgiStatus;
     const auto descriptionStatus=SUCCEEDED(adapterStatus)?adapter->GetDesc(&desc):adapterStatus;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 options2{};
+    const auto options2Status=device_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2,&options2,sizeof(options2));
     imageDedicatedBytes_=SUCCEEDED(descriptionStatus)?uint64_t(desc.DedicatedVideoMemory):0;
-    imageHardwareBudget_=TextureBudgetPolicy::hardwareCap(imageDedicatedBytes_);
+    imageSharedBytes_=SUCCEEDED(descriptionStatus)?uint64_t(desc.SharedSystemMemory):0;
+    imageUnifiedMemory_=SUCCEEDED(options2Status) && options2.UnifiedMemoryArchitecture!=FALSE;
+    imageHardwareBudget_=TextureBudgetPolicy::hardwareCap(imageDedicatedBytes_,imageSharedBytes_,imageUnifiedMemory_);
     MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
     const bool memorySuccess=GlobalMemoryStatusEx(&memory)!=0;
     const auto memoryError=memorySuccess?0ul:GetLastError();
     imageBudget_=TextureBudgetPolicy::initialBudget(imageHardwareBudget_,memorySuccess,memory.ullAvailPhys);
     nextImageBudgetSample_=GetTickCount64()+TextureBudgetPolicy::refreshIntervalMs;
-    std::fprintf(stderr,"[TextureBudget] phase=initial adapterAs=%08X adapterGet=%08X adapterDesc=%08X adapter=%ls dedicatedBytes=%llu memorySuccess=%u memoryError=%lu totalPhys=%llu availPhys=%llu memoryLoad=%lu hardwareCapMiB=%zu hostCapMiB=%zu selectedMiB=%zu\n",
+    std::fprintf(stderr,"[TextureBudget] phase=initial adapterAs=%08X adapterGet=%08X adapterDesc=%08X adapter=%ls dedicatedBytes=%llu sharedBytes=%llu uma=%u memorySuccess=%u memoryError=%lu totalPhys=%llu availPhys=%llu memoryLoad=%lu hardwareCapMiB=%zu hostCapMiB=%zu selectedMiB=%zu\n",
         unsigned(dxgiStatus),unsigned(adapterStatus),unsigned(descriptionStatus),desc.Description,
-        static_cast<unsigned long long>(imageDedicatedBytes_),unsigned(memorySuccess),memoryError,
+        static_cast<unsigned long long>(imageDedicatedBytes_),static_cast<unsigned long long>(imageSharedBytes_),
+        unsigned(imageUnifiedMemory_),unsigned(memorySuccess),memoryError,
         memory.ullTotalPhys,memory.ullAvailPhys,memory.dwMemoryLoad,imageHardwareBudget_/TextureBudgetPolicy::MiB,
         memorySuccess?TextureBudgetPolicy::hostCap(memory.ullAvailPhys)/TextureBudgetPolicy::MiB:0,
         imageBudget_/TextureBudgetPolicy::MiB);
@@ -617,17 +910,18 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
     const bool traceStartup = Native::StartupTrace::enabled();
     unsigned startupDescriptors = 0;
     const auto verticesStart=std::chrono::steady_clock::now();
-    shaders_.reserve(engineWorldVertexDescriptorKeys.size()*3);
+    shaders_.reserve(engineWorldVertexDescriptorKeys.size()*4);
     if (startup) startup();
     for(const auto& descriptorKey:engineWorldVertexDescriptorKeys) {
         std::array<uint8_t,80> descriptorBytes{};
         std::copy(descriptorKey.begin(),descriptorKey.end(),descriptorBytes.begin());
         const auto options=Native::worldVertexOptions(Native::decodeEngineVertexDescriptor(descriptorBytes));
-        for(unsigned userClip=0;userClip<=2;++userClip) {
-            const auto key=shaderKey(options,userClip);
+        for(unsigned variant=0;variant<(materialVerticesEnabled()?6u:4u);++variant) {
+            const bool positionOnly=variant==3;
+            const auto key=shaderKey(options,variant);
             auto& shader=cacheEntry(shaders_,std::string_view(key.data(),key.size()));
             if(shader)continue;
-            shader=std::make_unique<WorldVertexShaderD3D11>(device_.Get(),options,true,userClip);
+            shader=std::make_unique<WorldVertexShaderD3D11>(device_.Get(),options,true,variant<3?variant:0u,positionOnly,materialMask(variant));
             vertexShaderCompileCount_+=shader->compiled();
             if (startup) startup();
         }
@@ -649,7 +943,7 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
         Native::StallProfiler::Scope stallCompile(Native::StallProfiler::Section::Rendering,
                                                  "WorldRendererD3D11 fragment compile");
         Ptr<ID3DBlob> code,errors;
-        constexpr UINT flags=D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_WARNINGS_ARE_ERRORS|D3DCOMPILE_IEEE_STRICTNESS;
+        constexpr UINT flags=D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_WARNINGS_ARE_ERRORS|D3DCOMPILE_OPTIMIZATION_LEVEL3;
         const std::string_view sourceView(source);
         const auto cacheKey=ShaderBytecodeCache::key(sourceView,name,"pixelMain","ps_5_0",flags,0);
         const auto& cache=ShaderBytecodeCache::defaultCache();
@@ -664,6 +958,9 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
         if(cacheKey)cache.save(*cacheKey,code.Get());
         return code;
     };
+    const char* detailSetting=std::getenv("DARK_LOW_SURFACE_DETAIL");
+    lowSurfaceDetail_=detailSetting && std::string_view(detailSetting)=="1";
+    if (lowSurfaceDetail_) std::fputs("[SurfaceDetail] geometric normals, diffuse lighting, four shadow comparisons, linear material filtering\n",stderr);
     for(const auto& source:worldFragmentSources) {
         FragmentProgram program;
         // 82247FE8 maps attribute97 through82066AFC and normalizes the
@@ -671,6 +968,49 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
         // then perform the fixed-function alpha comparison before blending.
         std::string nativeSource="#define pixelMain originalPixelMain\n";
         nativeSource+=source.source;
+        stripPrecise(nativeSource);
+        const std::string_view programName(source.name);
+        const bool diffuseMaterial=lowSurfaceDetail_ &&
+            (programName=="XRShader_FP20_LFM" || programName=="XRShader_FP20_LF" ||
+             programName=="XRShader_FP20_NDS" || programName=="XRShader_FP20_NDSP" ||
+             programName=="XRShader_FP20_NDSEATP");
+        if (diffuseMaterial) {
+            // A flat tangent-space normal keeps geometric lighting and the
+            // directional lightmap. Leave diffuse color, alpha, and local
+            // light attenuation in the original program.
+            replaceAll(nativeSource,"texture2.Sample(sampler2, (MappingTexCoord).xy) * sampleScale[2]","float4(0.5,0.5,0.5,0.5)");
+            replaceAll(nativeSource,"texture1.Sample(sampler1, (MappingTexCoord).xy) * sampleScale[1]","float4(0,0,0,1)");
+        }
+        if(std::string_view(source.name)=="XREngine_ShadowProj") {
+            const std::string_view startPat="    float2 pixel = position.xy / env[9].xy - 0.5;";
+            const std::string_view endPat="    coverage = saturate(total / 9.0);";
+            const size_t sPos=nativeSource.find(startPat);
+            const size_t ePos=sPos==std::string::npos?std::string::npos:nativeSource.find(endPat,sPos);
+            if(ePos!=std::string::npos) {
+                constexpr std::string_view gather4Tap=R"(    float2 pixel = position.xy / env[9].xy - 0.5;
+    float2 base = floor(pixel);
+    float2 fraction = frac(pixel);
+    float4 weightX = float4(1 - fraction.x, 1, 1, fraction.x);
+    float4 weightY = float4(1 - fraction.y, 1, 1, fraction.y);
+    float2 invSize = env[9].xy;
+    float refDepth = position.z;
+    float scale0 = sampleScale[0].x;
+    float4 g00 = texture0.GatherRed(sampler0, (base + float2(0.0, 0.0)) * invSize) * scale0;
+    float4 g10 = texture0.GatherRed(sampler0, (base + float2(2.0, 0.0)) * invSize) * scale0;
+    float4 g01 = texture0.GatherRed(sampler0, (base + float2(0.0, 2.0)) * invSize) * scale0;
+    float4 g11 = texture0.GatherRed(sampler0, (base + float2(2.0, 2.0)) * invSize) * scale0;
+    float4 w00 = float4(weightX.x * weightY.y, weightX.y * weightY.y, weightX.y * weightY.x, weightX.x * weightY.x);
+    float4 w10 = float4(weightX.z * weightY.y, weightX.w * weightY.y, weightX.w * weightY.x, weightX.z * weightY.x);
+    float4 w01 = float4(weightX.x * weightY.w, weightX.y * weightY.w, weightX.y * weightY.z, weightX.x * weightY.z);
+    float4 w11 = float4(weightX.z * weightY.w, weightX.w * weightY.w, weightX.w * weightY.z, weightX.z * weightY.z);
+    float total = dot(step(refDepth, g00), w00) + dot(step(refDepth, g10), w10) +
+                  dot(step(refDepth, g01), w01) + dot(step(refDepth, g11), w11);
+    coverage = saturate(total / 9.0);)";
+                constexpr std::string_view compactShadow=R"(    float4 depths = texture0.GatherRed(sampler0, position.xy) * sampleScale[0].x;
+    coverage = dot(step(position.z, depths), float4(0.25,0.25,0.25,0.25));)";
+                nativeSource.replace(sPos,(ePos+endPat.size())-sPos,lowSurfaceDetail_?compactShadow:gather4Tap);
+            }
+        }
         if(std::string_view(source.name)=="MRenderXenon_Attrib_TexEnvMode01")nativeSource+=R"(
 // A proven snapped blur contains constant physical blocks. Interpolate the
 // neighboring logical values with one bilinear fetch across their boundary.
@@ -745,7 +1085,148 @@ float4 pixelMain(Fragment input) : SV_Target {
     return color;
 }
 )";
-        else nativeSource+=R"(
+        else {
+            std::string opaqueSource=nativeSource+R"(
+#undef pixelMain
+float4 pixelMain(Fragment input) : SV_Target {
+    return originalPixelMain(input);
+}
+)";
+            compile(opaqueSource.c_str(),(std::string(source.name)+".opaque").c_str(),program.opaqueShader,false);
+            const std::string_view progName(source.name);
+            if(diffuseMaterial && source.flags==0 && (progName=="XRShader_FP20_NDS" || progName=="XRShader_FP20_NDSP")) {
+                // On the additive RGB path a flat tangent normal reduces the
+                // diffuse dot product to the light direction's X component.
+                // Reject fully dark pixels before reading either texture.
+                const char* range=std::getenv("DARK_NEAR_LIGHTS");
+                char* end=nullptr;
+                const unsigned long configured=range?std::strtoul(range,&end,10):0;
+                const unsigned lightRange=!end || *end?0u:configured==1?400u:
+                    configured>=128 && configured<=2000?unsigned(configured):0u;
+                program.distanceLimitedLight=lightRange!=0;
+                std::string fast="#define LIGHT_RANGE "+std::to_string(lightRange)+"\n";
+                fast+=R"(
+cbuffer FragmentConstants : register(b0) { float4 env[256]; }
+Texture2D<float4> diffuseImage : register(t0);
+SamplerState diffuseSampler : register(s0);
+TextureCube<float4> projectionImage : register(t4);
+SamplerState projectionSampler : register(s4);
+struct Fragment { float4 position : SV_Position; float4 tex[8] : TEXCOORD0; float4 color : COLOR0; };
+float4 pixelMain(Fragment input) : SV_Target {
+    float2 uv=input.tex[0].xy;
+    float2 ux=ddx(uv), uy=ddy(uv);
+    float3 projection=input.tex[7].xyz;
+    float3 px=ddx(projection), py=ddy(projection);
+    float3 delta=env[0].xyz-input.tex[1].xyz;
+    float atten=1.0-saturate(dot(delta,delta)*env[1].z);
+    float3 tangentLight=input.tex[3].xyz;
+    float facing=saturate(tangentLight.x*rsqrt(max(dot(tangentLight,tangentLight),1e-20)));
+    // The original facing mask is saturated to one whenever the flat-normal
+    // Lambert term is positive, and contributes nothing otherwise.
+    float strength=atten*atten*facing;
+#if LIGHT_RANGE
+    float viewDistance=rcp(max(input.position.w,1e-8));
+    strength*=saturate(2.0-2.0*viewDistance/float(LIGHT_RANGE));
+#endif
+    [branch] if (!(strength>0.0)) discard;
+    float3 light=env[2].xyz*strength;
+)";
+                if(progName=="XRShader_FP20_NDSP")
+                    fast+="    light*=projectionImage.SampleGrad(projectionSampler,projection,px,py).rgb;\n";
+                fast+="    return float4(diffuseImage.SampleGrad(diffuseSampler,uv,ux,uy).rgb*light,0.0);\n}\n";
+                compile(fast.c_str(),(std::string(source.name)+".diffuse.fastunit").c_str(),program.fastUnitShader,false);
+                program.fastUnitRequiresAdditiveRgb=true;
+            } else if(!diffuseMaterial && progName=="XRShader_FP20_NDSP" && source.flags==0) {
+                static constexpr char ndspFastSource[]=R"(
+cbuffer FragmentConstants : register(b0) { float4 env[256]; }
+Texture2D<float4> texture0 : register(t0);
+SamplerState sampler0 : register(s0);
+Texture2D<float4> texture1 : register(t1);
+SamplerState sampler1 : register(s1);
+Texture2D<float4> texture2 : register(t2);
+SamplerState sampler2 : register(s2);
+TextureCube<float4> texture4 : register(t4);
+SamplerState sampler4 : register(s4);
+struct Fragment { float4 position : SV_Position; float4 tex[8] : TEXCOORD0; float4 color : COLOR0; };
+float4 pixelMain(Fragment input) : SV_Target {
+    float2 uv = input.tex[0].xy;
+    float2 dUVx = ddx(uv), dUVy = ddy(uv);
+    float3 puv = input.tex[7].xyz;
+    float3 dPx = ddx(puv), dPy = ddy(puv);
+    float3 lightVec = env[0].xyz - input.tex[1].xyz;
+    float atten = 1.0 - saturate(dot(lightVec, lightVec) * env[1].z);
+    float3 ipTslv = input.tex[3].xyz;
+    float3 tslv = ipTslv * rsqrt(abs(dot(ipTslv, ipTslv)));
+    float facing = saturate((0.25 + tslv.x) * 4.0);
+    float attenMask = (atten * atten) * facing;
+    [branch] if (!(attenMask > 0.0)) discard;
+    float3 diffuseTexel = texture0.SampleGrad(sampler0, uv, dUVx, dUVy).xyz;
+    float3 specularTexel = texture1.SampleGrad(sampler1, uv, dUVx, dUVy).xyz;
+    float4 normalRaw = texture2.SampleGrad(sampler2, uv, dUVx, dUVy) * 2.0 - 1.0;
+    float3 projTexel = texture4.SampleGrad(sampler4, puv, dPx, dPy).xyz;
+    float3 n = float3(0.0, normalRaw.w, normalRaw.y);
+    n.x = sqrt(abs(1.0 - dot(n, n)));
+    float3 ipTsev = input.tex[4].xyz;
+    float3 tsev = ipTsev * rsqrt(abs(dot(ipTsev, ipTsev)));
+    float3 refl = n * (2.0 * dot(n, tsev)) - tsev;
+    float3 diff = saturate(dot(n, tslv)) * (env[2].xyz * diffuseTexel);
+    float specPow = pow(abs(saturate(dot(tslv, refl))), env[3].w);
+    float3 spec = specPow * specularTexel;
+    float3 col = (env[3].xyz * spec + diff) * attenMask * projTexel;
+    return float4(col, 0.0);
+}
+)";
+                compile(ndspFastSource,"XRShader_FP20_NDSP.fastunit",program.fastUnitShader,false);
+                program.fastUnitRequiresAdditiveRgb=true;
+            } else if(!diffuseMaterial && progName=="XRShader_FP20_NDS" && source.flags==0) {
+                static constexpr char ndsFastSource[]=R"(
+cbuffer FragmentConstants : register(b0) { float4 env[256]; }
+Texture2D<float4> texture0 : register(t0);
+SamplerState sampler0 : register(s0);
+Texture2D<float4> texture1 : register(t1);
+SamplerState sampler1 : register(s1);
+Texture2D<float4> texture2 : register(t2);
+SamplerState sampler2 : register(s2);
+struct Fragment { float4 position : SV_Position; float4 tex[8] : TEXCOORD0; float4 color : COLOR0; };
+float4 pixelMain(Fragment input) : SV_Target {
+    float2 uv = input.tex[0].xy;
+    float2 dUVx = ddx(uv), dUVy = ddy(uv);
+    float3 lightVec = env[0].xyz - input.tex[1].xyz;
+    float atten = 1.0 - saturate(dot(lightVec, lightVec) * env[1].z);
+    float3 ipTslv = input.tex[3].xyz;
+    float3 tslv = ipTslv * rsqrt(abs(dot(ipTslv, ipTslv)));
+    float facing = saturate((0.25 + tslv.x) * 4.0);
+    float attenMask = (atten * atten) * facing;
+    [branch] if (!(attenMask > 0.0)) discard;
+    float3 diffuseTexel = texture0.SampleGrad(sampler0, uv, dUVx, dUVy).xyz;
+    float3 specularTexel = texture1.SampleGrad(sampler1, uv, dUVx, dUVy).xyz;
+    float4 normalRaw = texture2.SampleGrad(sampler2, uv, dUVx, dUVy) * 2.0 - 1.0;
+    float3 n = float3(0.0, normalRaw.w, normalRaw.y);
+    n.x = sqrt(abs(1.0 - dot(n, n)));
+    float3 ipTsev = input.tex[4].xyz;
+    float3 tsev = ipTsev * rsqrt(abs(dot(ipTsev, ipTsev)));
+    float3 refl = n * (2.0 * dot(n, tsev)) - tsev;
+    float3 diff = saturate(dot(n, tslv)) * (env[2].xyz * diffuseTexel);
+    float specPow = pow(abs(saturate(dot(tslv, refl))), env[3].w);
+    float3 spec = specPow * specularTexel;
+    float3 col = (env[3].xyz * spec + diff) * attenMask;
+    return float4(col, 0.0);
+}
+)";
+                compile(ndsFastSource,"XRShader_FP20_NDS.fastunit",program.fastUnitShader,false);
+                program.fastUnitRequiresAdditiveRgb=true;
+            } else if((progName=="XRShader_FP20_LFM" && source.flags==0) ||
+                      (progName=="XRShader_FP20_LF" && source.flags<=1) ||
+                      (progName=="XRShader_FP20_NDSEATP" && source.flags<=7)) {
+                std::string unitSource=opaqueSource;
+                for(unsigned s=0;s<16;++s) {
+                    if(!(source.textures&(1u<<s)))continue;
+                    replaceAll(unitSource," * sampleScale["+std::to_string(s)+"]","");
+                }
+                const std::string unitName=std::string(source.name)+".fastunit";
+                compile(unitSource.c_str(),unitName.c_str(),program.fastUnitShader,false);
+            }
+            nativeSource+=R"(
 #undef pixelMain
 cbuffer NativeAlphaTest : register(b2) {uint alphaFunction;float alphaReference;uint2 alphaPadding;};
 float4 pixelMain(Fragment input) : SV_Target {
@@ -761,10 +1242,78 @@ float4 pixelMain(Fragment input) : SV_Target {
     return color;
 }
 )";
+        }
+        auto computeFragmentBlocks=[&](std::string_view src) -> unsigned {
+            const size_t body=src.find("pixelMain");
+            if(body==std::string_view::npos)return 16u;
+            int maxIndex=-1;
+            auto isIdent=[](char ch){return (ch>='a'&&ch<='z')||(ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')||ch=='_';};
+            auto isDigit=[](char ch){return ch>='0'&&ch<='9';};
+            for(size_t pos=body;(pos=src.find("env[",pos))!=std::string_view::npos;pos+=4) {
+                if(pos>0 && isIdent(src[pos-1]))continue;
+                size_t end=pos+4;
+                if(end>=src.size() || !isDigit(src[end]))return 16u;
+                unsigned idx=0;
+                while(end<src.size() && isDigit(src[end])) {idx=idx*10u+unsigned(src[end]-'0');++end;}
+                while(end<src.size() && (src[end]==' '||src[end]=='\t'))++end;
+                if(end>=src.size() || src[end]!=']')return 16u;
+                maxIndex=(std::max)(maxIndex,int(idx));
+            }
+            if(logicalBloom)maxIndex=(std::max)(maxIndex,4);
+            if(maxIndex<0)return 0u;
+            const unsigned blocks=(unsigned(maxIndex)/16u)+1u;
+            return blocks<=4u?blocks:16u;
+        };
+        program.fragmentConstantBlocks=computeFragmentBlocks(source.source);
+        {
+            const std::string_view n(source.name);
+            const unsigned fl=source.flags;
+            uint16_t feat=0;
+            if(n=="XREngine_ShadowProj" && fl==8)feat|=kFeatShadowProj8;
+            if(logicalBloom)feat|=kFeatBloomFilter;
+            if(n=="XREngine_GaussClamped")feat|=kFeatGaussClamped;
+            if(n=="XREngine_Final5")feat|=kFeatFinal5;
+            if(n=="XREngine_CCFuser" && (fl==0 || fl==1 || fl==2))feat|=kFeatCCFuserSpatial;
+            if(n=="XREngine_RadialBlurInvert")feat|=kFeatRadialBlur;
+            if(n.starts_with("XRShader_FP20_") || n.starts_with("XRShader_Decal") ||
+               n.starts_with("VBOp_FP20_") || n=="XRUtil_RenderSurface" || n=="TexEnvProj1")
+                feat|=kFeatSurfaceFiltering;
+            if(n=="MRenderXenon_Attrib_TexEnvMode01") {
+                feat|=kFeatTexEnv01Any;
+                if(fl==0)feat|=kFeatTexEnv01Flags0;
+            }
+            if(n=="XRUtil_RenderSurface" && fl==0)feat|=kFeatDarknessArm;
+            if(n=="XRUtil_RenderSurface" && fl==8)feat|=kFeatEyeGlow;
+            program.features=feat;
+            program.bucket=classifyFragment(n);
+            const std::string_view hlslView(source.source);
+            program.hasShaderDiscard=
+                hlslView.find("clip(")!=std::string_view::npos ||
+                hlslView.find("discard")!=std::string_view::npos ||
+                hlslView.find("SV_Depth")!=std::string_view::npos;
+            if(n=="XREngine_CCFuser" && fl==2)program.colorLookupSlotMask=1u<<1;
+            else if(n=="XREngine_Final5" && (fl&4))program.colorLookupSlotMask=1u<<2;
+        }
         const auto binary=compile(nativeSource.c_str(),source.name,program.shader);
         Ptr<ID3D11ShaderReflection> reflection;
         check(D3DReflect(binary->GetBufferPointer(),binary->GetBufferSize(),IID_PPV_ARGS(&reflection)),"fragment reflection");
         D3D11_SHADER_DESC description{};check(reflection->GetDesc(&description),"fragment description");
+        if (diffuseMaterial && materialVerticesEnabled() &&
+            (programName=="XRShader_FP20_LFM" || programName=="XRShader_FP20_LF")) {
+            const unsigned variant=programName=="XRShader_FP20_LFM"?4u:5u;
+            unsigned inputs=0;
+            for (UINT i=0;i<description.InputParameters;++i) {
+                D3D11_SIGNATURE_PARAMETER_DESC p{};
+                check(reflection->GetInputParameterDesc(i,&p),"fragment input");
+                if (!p.ReadWriteMask || p.SystemValueType==D3D_NAME_POSITION) continue;
+                inputs|=_stricmp(p.SemanticName,"TEXCOORD")==0 && p.SemanticIndex<8 ?
+                    1u<<p.SemanticIndex:0x100u;
+            }
+            if (!(inputs&~materialMask(variant))) {
+                program.rasterVariant=variant;
+                std::fprintf(stderr,"[MaterialVertex] %s/%u consumed varyings=0x%X\n",source.name,source.flags,inputs);
+            }
+        }
         // Original sources issue optional fetches before their conditionals.
         // Require only resources surviving compilation into this permutation.
         for(unsigned i=0;i<description.BoundResources;++i) {
@@ -809,7 +1358,7 @@ float4 pixelMain(float4 p:SV_Position):SV_Target {
 })";
     Ptr<ID3DBlob> code,errors;
     check(D3DCompile(transferSource,sizeof(transferSource)-1,"engine_resolve_copy",nullptr,nullptr,"vertexMain","vs_5_0",
-        D3DCOMPILE_ENABLE_STRICTNESS,0,&code,&errors),"resolve VS compilation");
+        D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors),"resolve VS compilation");
     check(d->CreateVertexShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&transferVertex_),"resolve VS");
     compile(transferSource,"engine_resolve_copy",transferPixel_);
     if (startup) startup();
@@ -819,6 +1368,13 @@ Texture2D<float4> sourceImage:register(t0);
 float4 pixelMain(float4 p:SV_Position):SV_Target {
     uint scale=(uint)originScale.w;
     int2 base=int2(p.xy)*scale;
+    if (scale == 2) {
+        float4 sum=sourceImage.Load(int3(base,0));
+        sum+=sourceImage.Load(int3(base+int2(1,0),0));
+        sum+=sourceImage.Load(int3(base+int2(0,1),0));
+        sum+=sourceImage.Load(int3(base+int2(1,1),0));
+        return sum*0.25;
+    }
     float4 total=0;
     [loop] for(uint y=0;y<scale;++y)
         [loop] for(uint x=0;x<scale;++x)
@@ -826,6 +1382,8 @@ float4 pixelMain(float4 p:SV_Position):SV_Target {
     return total/(scale*scale);
 })";
     compile(logicalSource,"engine_bloom_logical",logicalPixel_);
+    constexpr char occlusionNullSource[]="void pixelMain() {}";
+    compile(occlusionNullSource,"engine_occlusion_null",occlusionNullPixel_,false);
     if (startup) startup();
     D3D11_DEPTH_STENCIL_DESC depth{};depth.DepthFunc=D3D11_COMPARISON_ALWAYS;
     check(d->CreateDepthStencilState(&depth,&transferDepth_),"resolve depth state");
@@ -984,6 +1542,7 @@ void WorldRendererD3D11::attachMultisample(Surface& surface,unsigned samples,boo
         } else {const float zero[4]{};context_->ClearRenderTargetView(surface.color.Get(),zero);}
     }
     surface.resolveDirty=surface.stencilDirty=false;
+    surface.cleanColor=surface.cleanDepth=surface.cleanStencil=false;
 }
 bool WorldRendererD3D11::setSampleCount(unsigned requested) {
     if(requested!=1 && requested!=2 && requested!=4 && requested!=8)throw std::invalid_argument("Invalid MSAA sample count");
@@ -1051,7 +1610,13 @@ ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const 
     if (!source)return nullptr;
     // A cached entry retains its immutable source image, validated on upload.
     if (auto it=images_.find(source.get());it!=images_.end()) {
-        if(!speculative)it->second.used=++resourceUse_;
+        if(!speculative) {
+            it->second.used=++resourceUse_;
+            imageFast_[fastPtrHash(source.get(),kImageFastShift)]={
+                source.get(),&it->second,it->second.view.Get(),
+                uint8_t(source->faces),uint8_t(source->firstMip),uint8_t(source->promptOrigin)
+            };
+        }
         return it->second.view.Get();
     }
     if (!source->valid())return nullptr;
@@ -1078,6 +1643,11 @@ ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const 
             auto oldest=std::min_element(images_.begin(),images_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
             // A draw in progress may already have chosen this view for an earlier slot.
             if(drawDepth_)retiredViews_.push_back(std::move(oldest->second.view));
+            imageMemo_.fill({});
+            if(auto& e=imageFast_[fastPtrHash(oldest->first,kImageFastShift)];e.key==oldest->first)e={};
+            if(oldest->second.source && oldest->second.source->gpuImgLink.owner==instanceId_) {
+                oldest->second.source->gpuImgLink.owner=0;oldest->second.source->gpuImgLink.entry=nullptr;
+            }
             imageBytes_-=oldest->second.bytes;images_.erase(oldest);
         }
     };
@@ -1111,8 +1681,18 @@ ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const 
     if(!source->authoredMips)context_->GenerateMips(result.view.Get());
     if(source->generatedSubtitleFont)makeRoom();
     const auto cached=images_.emplace(source.get(),std::move(result)).first;
+    if(cached->second.source) {
+        cached->second.source->gpuImgLink.entry=&cached->second;
+        cached->second.source->gpuImgLink.owner=instanceId_;
+    }
     imageBytes_+=cached->second.bytes;++imageUploads_;
     noteWorstUpload(millisBetween(imageStart,std::chrono::steady_clock::now()),cached->second.bytes,"image");
+    if(!speculative) {
+        imageFast_[fastPtrHash(source.get(),kImageFastShift)]={
+            source.get(),&cached->second,cached->second.view.Get(),
+            uint8_t(source->faces),uint8_t(source->firstMip),uint8_t(source->promptOrigin)
+        };
+    }
     return cached->second.view.Get();
 }
 WorldRendererD3D11::Surface& WorldRendererD3D11::surface(uint64_t key,uint32_t width,uint32_t height,bool depth) {
@@ -1141,11 +1721,14 @@ WorldRendererD3D11::Surface& WorldRendererD3D11::surface(uint64_t key,uint32_t w
         srv.Format=DXGI_FORMAT_X24_TYPELESS_G8_UINT;
         check(device_->CreateShaderResourceView(s.texture.Get(),&srv,&s.stencilView),"world stencil view");
         context_->ClearDepthStencilView(s.depth.Get(),D3D11_CLEAR_DEPTH|D3D11_CLEAR_STENCIL,0,0);
+        s.cleanDepth=true;s.clearedDepth=0;s.cleanStencil=true;s.clearedStencil=0;
     } else {
         check(device_->CreateRenderTargetView(s.texture.Get(),nullptr,&s.color),"world color view");
         const float zero[4]{};context_->ClearRenderTargetView(s.color.Get(),zero);
+        s.cleanColor=true;s.clearedColor={};
     }
     if(old.texture) {
+        s.cleanColor=s.cleanDepth=s.cleanStencil=false;
         const D3D11_BOX box{0,0,0,old.width*scale_,old.height*scale_,1};
         context_->OMSetRenderTargets(0,nullptr,nullptr);
         invalidateBindings();
@@ -1172,8 +1755,15 @@ WorldRendererD3D11::Surface& WorldRendererD3D11::surface(uint64_t key,uint32_t w
 }
 void WorldRendererD3D11::transfer(ID3D11ShaderResourceView* source,ID3D11RenderTargetView* target,
                                   const std::array<uint32_t,4>& rectangle,const std::array<uint32_t,2>& offset,float scale) {
+    if(!bindingsValid_) {
+        std::array<ID3D11ShaderResourceView*,16> empty{};context_->PSSetShaderResources(0,16,empty.data());
+    } else {
+        unsigned first=16,last=0;
+        for(unsigned i=0;i<16;++i)if(boundViews_[i]) {if(first==16)first=i;last=i;boundViews_[i]=nullptr;}
+        if(first<16)context_->PSSetShaderResources(first,last-first+1,boundViews_.data()+first);
+    }
+    const bool hadValidBindings=bindingsValid_;
     invalidateBindings();
-    std::array<ID3D11ShaderResourceView*,16> empty{};context_->PSSetShaderResources(0,16,empty.data());
     context_->OMSetRenderTargets(1,&target,nullptr);context_->OMSetDepthStencilState(transferDepth_.Get(),0);
     context_->OMSetBlendState(nullptr,nullptr,~0u);context_->RSSetState(transferRaster_.Get());
     // Both ends of a resolve have the same integer scale. Keep the Load shader
@@ -1181,20 +1771,29 @@ void WorldRendererD3D11::transfer(ID3D11ShaderResourceView* source,ID3D11RenderT
     const D3D11_VIEWPORT viewport{float(offset[0]*scale_),float(offset[1]*scale_),float((rectangle[2]-rectangle[0])*scale_),float((rectangle[3]-rectangle[1])*scale_),0,1};
     context_->RSSetViewports(1,&viewport);
     const float constants[]{float(rectangle[0]*scale_),float(rectangle[1]*scale_),float(rectangle[2]*scale_),float(rectangle[3]*scale_),float(offset[0]*scale_),float(offset[1]*scale_),scale,0};
-    updateConstants(context_.Get(),transferConstants_.Get(),constants,sizeof(constants));
-    ID3D11Buffer* buffer=transferConstants_.Get();context_->PSSetConstantBuffers(0,1,&buffer);
+    if(constantRing_.enabled()) {
+        const auto slice=constantRing_.write(constants,sizeof(constants));
+        ++worldConstantUpdates;
+        constantRing_.bindPS(0,slice);
+    } else {
+        updateConstants(context_.Get(),transferConstants_.Get(),constants,sizeof(constants));
+        ID3D11Buffer* buffer=transferConstants_.Get();context_->PSSetConstantBuffers(0,1,&buffer);
+    }
     context_->IASetInputLayout(nullptr);context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(transferVertex_.Get(),nullptr,0);context_->PSSetShader(transferPixel_.Get(),nullptr,0);
-    context_->GSSetShader(nullptr,nullptr,0);context_->HSSetShader(nullptr,nullptr,0);context_->DSSetShader(nullptr,nullptr,0);
+    if(!hadValidBindings) {
+        context_->GSSetShader(nullptr,nullptr,0);context_->HSSetShader(nullptr,nullptr,0);context_->DSSetShader(nullptr,nullptr,0);
+    }
     context_->PSSetShaderResources(0,1,&source);
     // An engine resolve copies pixels; its native helper triangle is not
     // geometry contributing to the original exposure histogram.
     const bool histogramPaused=pauseHistogram();context_->Draw(3,0);
     if(histogramPaused)resumeHistogram();
-    context_->PSSetShaderResources(0,16,empty.data());context_->OMSetRenderTargets(0,nullptr,nullptr);
+    ID3D11ShaderResourceView* nullSrv=nullptr;
+    context_->PSSetShaderResources(0,1,&nullSrv);context_->OMSetRenderTargets(0,nullptr,nullptr);
 }
 ID3D11ShaderResourceView* WorldRendererD3D11::logicalBloomView(Surface& source) {
-    if(source.logicalValid)return source.logicalView.Get();
+    if(source.logicalTexture && blurRectEmpty(source.logicalDirty))return source.logicalView.Get();
     if(!source.logicalTexture) {
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width=source.width;desc.Height=source.height;
@@ -1210,6 +1809,7 @@ ID3D11ShaderResourceView* WorldRendererD3D11::logicalBloomView(Surface& source) 
         check(device_->CreateShaderResourceView(texture.Get(),nullptr,&view),"logical bloom view");
         check(device_->CreateRenderTargetView(texture.Get(),nullptr,&target),"logical bloom target");
         source.logicalTexture=std::move(texture);source.logicalView=std::move(view);source.logicalTarget=std::move(target);
+        source.logicalDirty={0,0,source.width,source.height};
     }
     invalidateBindings();
     std::array<ID3D11ShaderResourceView*,16> empty{};
@@ -1218,7 +1818,10 @@ ID3D11ShaderResourceView* WorldRendererD3D11::logicalBloomView(Surface& source) 
     context_->OMSetRenderTargets(1,&target,nullptr);
     context_->OMSetDepthStencilState(transferDepth_.Get(),0);
     context_->OMSetBlendState(nullptr,nullptr,~0u);context_->RSSetState(transferRaster_.Get());
-    const D3D11_VIEWPORT viewport{0,0,float(source.width),float(source.height),0,1};
+    // SV_Position remains absolute in the sub-viewport. Each logical texel
+    // depends exclusively on its own physical pixel block.
+    const auto& dirty=source.logicalDirty;
+    const D3D11_VIEWPORT viewport{float(dirty[0]),float(dirty[1]),float(dirty[2]-dirty[0]),float(dirty[3]-dirty[1]),0,1};
     context_->RSSetViewports(1,&viewport);
     const float constants[]{0,0,0,0,0,0,1,float(scale_)};
     updateConstants(context_.Get(),transferConstants_.Get(),constants,sizeof(constants));
@@ -1227,10 +1830,11 @@ ID3D11ShaderResourceView* WorldRendererD3D11::logicalBloomView(Surface& source) 
     context_->VSSetShader(transferVertex_.Get(),nullptr,0);context_->PSSetShader(logicalPixel_.Get(),nullptr,0);
     context_->GSSetShader(nullptr,nullptr,0);context_->HSSetShader(nullptr,nullptr,0);context_->DSSetShader(nullptr,nullptr,0);
     auto* view=source.view.Get();context_->PSSetShaderResources(0,1,&view);
-    const bool histogramPaused=pauseHistogram();context_->Draw(3,0);
+    const bool histogramPaused=pauseHistogram();
+    {GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::BloomBlur);context_->Draw(3,0);}
     if(histogramPaused)resumeHistogram();
     context_->PSSetShaderResources(0,16,empty.data());context_->OMSetRenderTargets(0,nullptr,nullptr);
-    source.logicalValid=true;
+    source.logicalDirty={};
     return source.logicalView.Get();
 }
 bool WorldRendererD3D11::resolve(const Native::WorldResolve& r) {
@@ -1294,9 +1898,11 @@ bool WorldRendererD3D11::resolve(const Native::WorldResolve& r) {
         default:return reject(4);
     }
     auto& dest=resolved_[r.destination.key()];resolvedFilter_|=resolvedBit(r.destination.key());
-    D3D11_TEXTURE2D_DESC existing{};if(dest.texture)dest.texture->GetDesc(&existing);
-    if(dest.width!=r.destination.width || dest.height!=r.destination.height || existing.Format!=format || existing.ArraySize!=r.destination.faces) {
+    const bool destMatches=dest.texture && dest.width==r.destination.width && dest.height==r.destination.height &&
+        dest.format==format && dest.arraySize==r.destination.faces;
+    if(!destMatches) {
         dest={};dest.width=r.destination.width;dest.height=r.destination.height;
+        dest.format=format;dest.arraySize=r.destination.faces;
         D3D11_TEXTURE2D_DESC desc{};desc.Width=dest.width*scale_;desc.Height=dest.height*scale_;desc.MipLevels=desc.SampleDesc.Count=1;desc.ArraySize=r.destination.faces;
         if(desc.ArraySize==6)desc.MiscFlags=D3D11_RESOURCE_MISC_TEXTURECUBE;
         desc.Format=format;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
@@ -1311,6 +1917,7 @@ bool WorldRendererD3D11::resolve(const Native::WorldResolve& r) {
         const float zero[4]{};
         if(dest.color)context_->ClearRenderTargetView(dest.color.Get(),zero);
         else for(auto& face:dest.faces)context_->ClearRenderTargetView(face.Get(),zero);
+        dest.cleanColor=true;dest.clearedColor={};
     }
     const std::array<uint32_t,4> resolveRegion{r.rectangle[0],r.rectangle[1],
         (r.rectangle[2]+7u)&~7u,(r.rectangle[3]+7u)&~7u};
@@ -1321,13 +1928,58 @@ bool WorldRendererD3D11::resolve(const Native::WorldResolve& r) {
         uint64_t(r.rectangle[0])+r.destination.width-r.offset[0]}));
     copied[3]=uint32_t((std::min)({uint64_t(resolveRegion[3]),uint64_t(src->second.height),
         uint64_t(r.rectangle[1])+r.destination.height-r.offset[1]}));
-    synchronizeSurface(src->second);
-    transfer(src->second.view.Get(),r.destination.faces==6?dest.faces[r.face].Get():dest.color.Get(),copied,r.offset,std::exp2(float(r.exponent)));
-    dest.logicalValid=false;
+    const bool skipMotionResolve=motionMapSkipped_ && !depth && attachment==0 &&
+        r.surfaceBindings[0].completed && r.surfaceKey(0)==motionMapColorKey_ &&
+        destMatches && !inspectFrame_ && !captureFrame_;
+    const bool skipCleanResolve=!depth && r.destination.faces==1 && destMatches &&
+        src->second.cleanColor && dest.cleanColor &&
+        src->second.clearedColor==dest.clearedColor && r.exponent==0 &&
+        (dest.format==DXGI_FORMAT_R16G16B16A16_FLOAT || src->second.clearedColor==std::array<float,4>{}) &&
+        !inspectFrame_ && !captureFrame_;
+    if(skipMotionResolve || skipCleanResolve) {
+        if(skipMotionResolve)motionMapSkipped_=false;
+    } else {
+        if(!depth && attachment==0 && r.surfaceKey(0)==motionMapColorKey_)motionMapSkipped_=false;
+        if(gpuPassProfiler_.active()) {
+            const uint32_t rw=copied[2]-copied[0],rh=copied[3]-copied[1];
+            const bool fullRect=(copied[0]==0 && copied[1]==0 &&
+                copied[2]==r.destination.width && copied[3]==r.destination.height &&
+                r.offset[0]==0 && r.offset[1]==0 &&
+                src->second.width==r.destination.width && src->second.height==r.destination.height);
+            const uint8_t clearFlags=uint8_t(((r.flags&0x100)?1u:0u)|((r.flags&0x200)?2u:0u));
+            const uint64_t key=(uint64_t(depth?1u:0u)<<63) |
+                (uint64_t(r.destination.format&0x3FFu)<<53) |
+                (uint64_t(r.exponent!=0?1u:0u)<<52) |
+                (uint64_t(r.destination.faces&0xFu)<<48) |
+                (uint64_t(fullRect?1u:0u)<<47) |
+                (uint64_t(clearFlags&3u)<<45) |
+                (uint64_t(rw&0xFFFFu)<<16) |
+                uint64_t(rh&0xFFFFu);
+            auto& entry=resolveProfile_[key];
+            if(!entry.count) {
+                entry.destFmt=r.destination.format;
+                entry.width=uint16_t(rw);
+                entry.height=uint16_t(rh);
+                entry.depth=depth?1u:0u;
+                entry.expNonZero=(r.exponent!=0)?1u:0u;
+                entry.faces=uint8_t(r.destination.faces);
+                entry.fullRect=fullRect?1u:0u;
+                entry.clearFlags=clearFlags;
+            }
+            ++entry.count;
+            entry.pixels+=uint64_t(rw)*rh;
+        }
+        GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::Resolve);
+        synchronizeSurface(src->second);
+        transfer(src->second.view.Get(),r.destination.faces==6?dest.faces[r.face].Get():dest.color.Get(),copied,r.offset,std::exp2(float(r.exponent)));
+    }
+    dest.cleanColor=skipCleanResolve;
     // A partial resolve can retain a disjoint blur region, but never infer that
     // copied allocation fringe was produced by the Gaussian. An overlapping
     // ordinary write discards the old proof before any new proof is installed.
     const BlurRect written{r.offset[0],r.offset[1],r.offset[0]+copied[2]-copied[0],r.offset[1]+copied[3]-copied[1]};
+    if(dest.logicalTexture && !skipMotionResolve && !skipCleanResolve)
+        dest.logicalDirty=blurRectBounds(dest.logicalDirty,written);
     invalidateBlurRect(dest.logicalBlurRegion,written);
     if(!depth && r.destination.faces==1) {
         auto known=blurRectIntersection(src->second.logicalBlurRegion,copied);
@@ -1387,7 +2039,19 @@ bool WorldRendererD3D11::resolve(const Native::WorldResolve& r) {
     }
     return true;
 }
-bool WorldRendererD3D11::present(const Native::WorldTexture& texture,ID3D11Texture2D* target) {
+bool WorldRendererD3D11::tryDirectPresent(const Native::WorldTexture& texture,uint32_t expectedWidth,uint32_t expectedHeight,DXGI_FORMAT expectedFormat,ID3D11ShaderResourceView*& outView) {
+    outView=nullptr;
+    if(captureFrame_)return false;
+    const auto it=resolved_.find(texture.key());
+    if(it==resolved_.end() || !it->second.texture || !it->second.view)return false;
+    D3D11_TEXTURE2D_DESC src{};it->second.texture->GetDesc(&src);
+    if(src.Width!=expectedWidth || src.Height!=expectedHeight || src.Format!=expectedFormat ||
+       src.SampleDesc.Count!=1 || src.ArraySize!=1)return false;
+    outView=it->second.view.Get();
+    ++presentCount_;
+    return true;
+}
+bool WorldRendererD3D11::present(const Native::WorldTexture& texture,ID3D11Texture2D* target,bool countPresent) {
     Native::StallProfiler::Scope stallRender(Native::StallProfiler::Section::Rendering, "WorldRendererD3D11::present frontbuffer");
     Native::setRenderSamplePhase(Native::RenderSamplePhase::copy);
     const unsigned command=captureFrame_?captureCommand_++:0;
@@ -1398,6 +2062,7 @@ bool WorldRendererD3D11::present(const Native::WorldTexture& texture,ID3D11Textu
     const auto it=resolved_.find(texture.key());if(it==resolved_.end() || !target)return result(1);
     D3D11_TEXTURE2D_DESC src{},dest{};it->second.texture->GetDesc(&src);target->GetDesc(&dest);
     if(src.Width!=dest.Width || src.Height!=dest.Height)return result(2);
+    GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::PresentCopy);
     if(src.Format==dest.Format) {
         context_->OMSetRenderTargets(0,nullptr,nullptr);invalidateBindings();context_->CopyResource(target,it->second.texture.Get());
     } else {
@@ -1411,7 +2076,22 @@ bool WorldRendererD3D11::present(const Native::WorldTexture& texture,ID3D11Textu
         check(device_->CreateRenderTargetView(target,nullptr,&view),"present compatibility target");
         transfer(it->second.view.Get(),view.Get(),{0,0,it->second.width,it->second.height},{0,0},1);
     }
-    ++presentCount_;return result(0);
+    if(countPresent)++presentCount_;
+    return result(0);
+}
+WorldRendererD3D11::Ptr<ID3D11Query> WorldRendererD3D11::acquireHistogramQuery() {
+    if(!histogramQueryPool_.empty()) {
+        Ptr<ID3D11Query> query=std::move(histogramQueryPool_.back());
+        histogramQueryPool_.pop_back();
+        return query;
+    }
+    Ptr<ID3D11Query> query;
+    D3D11_QUERY_DESC desc{D3D11_QUERY_OCCLUSION,0};
+    check(device_->CreateQuery(&desc,&query),"histogram query");
+    return query;
+}
+void WorldRendererD3D11::releaseHistogramQuery(Ptr<ID3D11Query>&& query) noexcept {
+    if(query && histogramQueryPool_.size()<64)histogramQueryPool_.push_back(std::move(query));
 }
 void WorldRendererD3D11::histogram(const std::shared_ptr<Native::WorldQuery>& query,bool begin) {
     Native::setRenderSamplePhase(Native::RenderSamplePhase::queries);
@@ -1421,8 +2101,7 @@ void WorldRendererD3D11::histogram(const std::shared_ptr<Native::WorldQuery>& qu
         activeHistogram_.source=query;
         activeHistogram_.scale=scale_;
         activeHistogram_.samples=sampleCount_;
-        D3D11_QUERY_DESC desc{D3D11_QUERY_OCCLUSION,0};
-        check(device_->CreateQuery(&desc,&activeHistogram_.query),"histogram query");
+        activeHistogram_.query=acquireHistogramQuery();
         context_->Begin(activeHistogram_.query.Get());
     } else {
         if(activeHistogram_.source!=query)throw std::invalid_argument("Unmatched histogram query end");
@@ -1438,8 +2117,7 @@ bool WorldRendererD3D11::pauseHistogram() {
     activeHistogram_.segments.push_back(std::move(activeHistogram_.query));return true;
 }
 void WorldRendererD3D11::resumeHistogram() {
-    D3D11_QUERY_DESC desc{D3D11_QUERY_OCCLUSION,0};
-    check(device_->CreateQuery(&desc,&activeHistogram_.query),"resumed histogram query");
+    activeHistogram_.query=acquireHistogramQuery();
     context_->Begin(activeHistogram_.query.Get());
 }
 void WorldRendererD3D11::pollHistograms() {
@@ -1467,6 +2145,10 @@ void WorldRendererD3D11::pollHistograms() {
         // all segments so helper-induced query splits cannot lose extra samples.
         query.source->result->samples.store(samples/(query.scale*query.scale*query.samples),std::memory_order_release);++completed;
     }
+    for(size_t i=0;i<completed;++i) {
+        releaseHistogramQuery(std::move(pendingHistograms_[i].query));
+        for(auto& seg:pendingHistograms_[i].segments)releaseHistogramQuery(std::move(seg));
+    }
     pendingHistograms_.erase(pendingHistograms_.begin(),pendingHistograms_.begin()+completed);
 }
 void WorldRendererD3D11::initializePartialClear() {
@@ -1484,7 +2166,7 @@ float4 clearPS() : SV_Target {return clearColor;}
                                                  "WorldRendererD3D11 clear shader compile");
         Ptr<ID3DBlob> code,error;
         const auto hr=D3DCompile(source,sizeof(source)-1,"native_rectangular_clear",nullptr,nullptr,entry,profile,
-            D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_IEEE_STRICTNESS,0,&code,&error);
+            D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&error);
         if(FAILED(hr))throw std::runtime_error(error?std::string(static_cast<const char*>(error->GetBufferPointer()),error->GetBufferSize()):"Clear shader compilation failed");
         return code;
     };
@@ -1527,10 +2209,29 @@ void WorldRendererD3D11::clear(const Native::WorldClear& c) {
             {uint32_t(rect.left),uint32_t(rect.top),uint32_t(rect.right),uint32_t(rect.bottom)});
         target.resolveDirty=target.stencilDirty=bool(target.multisample);
         if(rect.left==0 && rect.top==0 && rect.right==LONG(target.width) && rect.bottom==LONG(target.height)) {
-            if(depth)context_->ClearDepthStencilView(target.depth.Get(),((c.flags&16)?D3D11_CLEAR_DEPTH:0)|((c.flags&32)?D3D11_CLEAR_STENCIL:0),std::clamp(c.depth,0.0f,1.0f),UINT8(c.stencil));
-            else context_->ClearRenderTargetView(target.color.Get(),c.color.data());
+            if(depth) {
+                const bool wantD=(c.flags&16)!=0,wantS=(c.flags&32)!=0;
+                const float dVal=std::clamp(c.depth,0.0f,1.0f);
+                const uint8_t sVal=UINT8(c.stencil);
+                UINT clearFlags=0;
+                if(wantD && (!target.cleanDepth || target.clearedDepth!=dVal))clearFlags|=D3D11_CLEAR_DEPTH;
+                if(wantS && (!target.cleanStencil || target.clearedStencil!=sVal))clearFlags|=D3D11_CLEAR_STENCIL;
+                if(clearFlags) {
+                    GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::ClearFull);
+                    context_->ClearDepthStencilView(target.depth.Get(),clearFlags,dVal,sVal);
+                }
+                if(wantD){target.cleanDepth=true;target.clearedDepth=dVal;}
+                if(wantS){target.cleanStencil=true;target.clearedStencil=sVal;}
+            } else {
+                if(!target.cleanColor || target.clearedColor!=c.color) {
+                    GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::ClearFull);
+                    context_->ClearRenderTargetView(target.color.Get(),c.color.data());
+                    target.cleanColor=true;target.clearedColor=c.color;
+                }
+            }
             ++fullClearRegions_;return;
         }
+        if(depth){target.cleanDepth=false;target.cleanStencil=false;} else target.cleanColor=false;
         if(!initialized) {
             initializePartialClear();invalidateBindings();
             // Clear helper geometry must not contribute to the engine's
@@ -1552,11 +2253,16 @@ void WorldRendererD3D11::clear(const Native::WorldClear& c) {
         context_->OMSetRenderTargets(depth?0:1,depth?nullptr:&color,depth?target.depth.Get():nullptr);
         context_->OMSetDepthStencilState(clearDepthStates_[depth?((c.flags>>4)&3):0].Get(),UINT8(c.stencil));
         context_->PSSetShader(depth?nullptr:clearPixel_.Get(),nullptr,0);
-        context_->Draw(3,0);++partialClearRegions_;
+        {GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::ClearPartial);context_->Draw(3,0);}
+        ++partialClearRegions_;
     };
     // Separate attachments can have different retained extents. Clearing each
     // independently avoids invalid MRT bindings and preserves unrelated pixels.
-    if(c.flags&1)for(unsigned t=0;t<4;++t)if(c.targets[t])region(surface(c.surfaceKey(t),width,height,false),false);
+    if(c.flags&1)for(unsigned t=0;t<4;++t)if(c.targets[t]) {
+        const auto key=c.surfaceKey(t);
+        if(motionMapSkipped_ && key==motionMapColorKey_)motionMapSkipped_=false;
+        region(surface(key,width,height,false),false);
+    }
     if((c.flags&48) && c.targets[4])region(surface(c.surfaceKey(4),width,height,true),true);
     if(histogramPaused)resumeHistogram();
     if(captureFrame_)Native::traceWorldClear(c,inspection_,command,cleared);
@@ -1931,6 +2637,7 @@ void WorldRendererD3D11::snapshotFogDepth(const Native::WorldDraw& draw) {
         check(device_->CreateShaderResourceView(surface.fogSnapshot.Get(),&view,&surface.fogSnapshotView),"fog depth snapshot view");
         surface.fogSnapshotFor=source;
     }
+    GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::DepthFog);
     context_->CopyResource(surface.fogSnapshot.Get(),source);
 }
 // One pass over the draw's viewport in place of its run of per-object fog
@@ -1995,7 +2702,7 @@ bool WorldRendererD3D11::drawScreenFog(const Native::WorldDraw& draw,unsigned fr
     context_->PSSetShader(pixel,nullptr,0);
     ID3D11Buffer* buffer=screenFogConstants_.Get();context_->PSSetConstantBuffers(6,1,&buffer);
     ID3D11ShaderResourceView* views[2]{stored,prepass};context_->PSSetShaderResources(14,2,views);
-    context_->Draw(3,0);
+    {GpuPassProfiler::ScopedSpan gpuSpan(gpuPassProfiler_,GpuPassBucket::DepthFog);context_->Draw(3,0);}
     ID3D11ShaderResourceView* none[2]{};context_->PSSetShaderResources(14,2,none);
     if(!screenFogPasses_++)std::fprintf(stderr,"[ScreenFogRender] first pass viewport=%ux%u scale=%u multisample=%u snapshot=%u\n",
         draw.viewport[2],draw.viewport[3],unsigned(scale_),unsigned(multisample),unsigned((draw.screenFog&3)==2));
@@ -2157,6 +2864,31 @@ static const int repeatShortPath=[] {
     const char* value=std::getenv("DARK_REPEAT_SHORT_PATH");
     return value && *value=='0'?0:value && *value=='2'?2:1;
 }();
+static const bool useStaticArena=[] {
+    const char* value=std::getenv("DARK_STATIC_ARENA");
+    return !(value && *value=='0');
+}();
+static const bool repeatBatchDraw=[] {
+    const char* value=std::getenv("DARK_REPEAT_BATCH_DRAW");
+    return !(value && *value=='0');
+}();
+static const bool runBatchCacheEnabled=[] {
+    const char* value=std::getenv("DARK_RUN_BATCH_CACHE");
+    return !(value && *value=='0');
+}();
+static inline void rebaseIndicesU16ToU32Simd(uint32_t* dst,const uint16_t* src,uint32_t count,uint32_t baseVertex) noexcept {
+    const __m128i zero=_mm_setzero_si128();
+    const __m128i base=_mm_set1_epi32(static_cast<int>(baseVertex));
+    uint32_t i=0;
+    for(;i+8u<=count;i+=8u) {
+        const __m128i v=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src+i));
+        const __m128i lo=_mm_add_epi32(_mm_unpacklo_epi16(v,zero),base);
+        const __m128i hi=_mm_add_epi32(_mm_unpackhi_epi16(v,zero),base);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+i),lo);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+i+4u),hi);
+    }
+    for(;i<count;++i)dst[i]=uint32_t(src[i])+baseVertex;
+}
 struct WorldBindingSnapshot {
     const void* vertex; const void* color; const void* depth; const void* depthState; const void* blend; const void* raster;
     const void* pixel; unsigned stencil; D3D11_RECT scissor; D3D11_VIEWPORT viewport;
@@ -2166,29 +2898,155 @@ struct WorldBindingSnapshot {
 float WorldRendererD3D11::eyeProjection(const Native::WorldDraw& draw,const Native::WorldGeometry& g) const noexcept {
     if(!g || draw.fragmentFlags!=8 || draw.fragmentName!="XRUtil_RenderSurface" || draw.options.weights!=8)return 0;
     const auto found=indices_.find(g.indices.get());
-    return found==indices_.end()?0:WorldEyeGlow::projection(draw,g,found->second.eyeLayers);
+    if(found!=indices_.end())return WorldEyeGlow::projection(draw,g,found->second.eyeLayers);
+    const auto imm=immediateIndicesMap_.find(g.indices.get());
+    return imm==immediateIndicesMap_.end()?0:WorldEyeGlow::projection(draw,g,imm->second.eyeLayers);
 }
+void WorldRendererD3D11::uploadPackedVertices(ID3D11Buffer* original,UINT first,
+                                              std::span<const Native::WorldVertex> vertices) {
+    static_assert(offsetof(Native::WorldVertex,tex)==2*kPositionStride);
+    static_assert(sizeof(Native::WorldVertex::tex)==8*kPositionStride);
+    auto [it,inserted]=packedPages_.try_emplace(original);
+    auto& page=it->second;
+    if (inserted) {
+        D3D11_BUFFER_DESC desc{};
+        original->GetDesc(&desc);
+        const UINT capacity=desc.ByteWidth/sizeof(Native::WorldVertex);
+        page.surfaceOffset=capacity*kPositionStride;
+        desc.ByteWidth=capacity*(kPositionStride+kSurfaceStride);
+        if (packedSkinVerticesEnabled()) {
+            page.skinOffset=desc.ByteWidth;
+            desc.ByteWidth+=capacity*kSkinStride;
+        }
+        if (FAILED(device_->CreateBuffer(&desc,nullptr,&page.buffer))) return;
+    }
+    if (!page.buffer) return;
+    packedPositions_.resize(vertices.size());
+    packedSurfaceVertices_.resize(vertices.size());
+    if (page.skinOffset) packedSkinVertices_.resize(vertices.size());
+    for (size_t i=0;i<vertices.size();++i) {
+        packedPositions_[i]=vertices[i].position;
+        std::memcpy(packedSurfaceVertices_[i].data(),&vertices[i],kSurfaceStride);
+        if (page.skinOffset) {
+            const auto& v=vertices[i];
+            packedSkinVertices_[i]={v.position,v.indices,v.weights,v.indices2,v.weights2};
+        }
+    }
+    const UINT end=first+UINT(vertices.size());
+    const D3D11_BOX positions{first*kPositionStride,0,0,end*kPositionStride,1,1};
+    const D3D11_BOX surfaces{page.surfaceOffset+first*kSurfaceStride,0,0,page.surfaceOffset+end*kSurfaceStride,1,1};
+    context_->UpdateSubresource(page.buffer.Get(),0,&positions,packedPositions_.data(),0,0);
+    context_->UpdateSubresource(page.buffer.Get(),0,&surfaces,packedSurfaceVertices_.data(),0,0);
+    if (page.skinOffset) {
+        const D3D11_BOX skin{page.skinOffset+first*kSkinStride,0,0,page.skinOffset+end*kSkinStride,1,1};
+        context_->UpdateSubresource(page.buffer.Get(),0,&skin,packedSkinVertices_.data(),0,0);
+    }
+}
+
+void WorldRendererD3D11::releaseVertexAllocation(uint32_t pageIndex,uint32_t alignedBytes) noexcept {
+    auto retired = vbArena_.release(pageIndex, alignedBytes);
+    if (!retired) return;
+
+    auto packed = packedPages_.find(retired.Get());
+    if (packed != packedPages_.end()) {
+        if (boundVB_ == packed->second.buffer.Get()) {
+            boundVB_ = nullptr;
+            boundVBOffset_ = 0;
+        }
+        packedPages_.erase(packed);
+    }
+}
+
+void WorldRendererD3D11::bindWorldVertices(ID3D11Buffer* buffer,UINT offset) {
+    UINT stride=sizeof(Native::WorldVertex);
+    const bool hasSkinLayout=boundVertex_ && boundVertex_->skinLayout(true);
+    if (!offset && boundVertex_ && (boundVertex_->packedStride() || hasSkinLayout)) {
+        const auto page=packedPages_.find(buffer);
+        if (page!=packedPages_.end() && page->second.buffer) {
+            stride=hasSkinLayout?kSkinStride:boundVertex_->packedStride();
+            buffer=page->second.buffer.Get();
+            if (stride==kSurfaceStride) offset=page->second.surfaceOffset;
+            if (hasSkinLayout) offset=page->second.skinOffset;
+            static bool reported[3]{};
+            auto& seen=reported[hasSkinLayout?2u:unsigned(stride==kSurfaceStride)];
+            if (!seen) {
+                seen=true;
+                std::fprintf(stderr,"[PackedVertices] binding %u-byte exact static stream (full stride %zu)\n",
+                             stride,sizeof(Native::WorldVertex));
+            }
+        }
+    }
+    if (hasSkinLayout) context_->IASetInputLayout(boundVertex_->skinLayout(stride==kSkinStride));
+    if (!bindingsValid_ || boundVB_!=buffer || boundVBOffset_!=offset) {
+        context_->IASetVertexBuffers(0,1,&buffer,&stride,&offset);
+        boundVB_=buffer;boundVBOffset_=offset;
+    }
+}
+
 bool WorldRendererD3D11::drawRepeat(const Native::WorldDraw& draw,const Native::WorldGeometry& g) {
     Native::setRenderSamplePhase(Native::RenderSamplePhase::geometry);
-    if(!g || !boundVertex_ || g.vertices->formats!=shortPathFormats_)return false;
-    const auto count=g.indexCount;const auto& indices=g.indices->indices;
-    if(!count || g.firstIndex>indices.size() || count>indices.size()-g.firstIndex)return false;
+    if(!g || !boundVertex_)return false;
+    const auto count=g.indexCount;
+    if(!count)return false;
+    const auto vbGen=vbRing_.generation(),ibGen=ibRing_.generation();
     // Uploads, budgets and rejections stay with the full path.
-    const auto vertex=geometry_.find(g.vertices.get());
-    if(vertex==geometry_.end())return false;
-    const auto index=indices_.find(g.indices.get());
-    if(index==indices_.end())return false;
-    if(draw.options.weights && !boundVertex_->indexBoundsValid(draw.constants,vertex->second.metadata.indexBounds))return false;
-    if(index->second.maximum>=vertex->second.metadata.count)
-        for(size_t i=g.firstIndex;i<g.firstIndex+count;++i)
-            if(indices[i]>=vertex->second.metadata.count)return false;
-    vertex->second.used=++resourceUse_;index->second.used=++resourceUse_;
+    Geometry* geomPtr=nullptr;
+    if(g.vertices->gpuGeomLink.owner==instanceId_)geomPtr=static_cast<Geometry*>(g.vertices->gpuGeomLink.entry);
+    else if(lastGeomKey_==g.vertices.get())geomPtr=lastGeomVal_;
+    else if(const auto& gf=geomFast_[fastPtrHash(g.vertices.get(),kGeomFastShift)];
+            gf.key==g.vertices.get() && (!gf.ringGeneration || gf.ringGeneration==vbGen))
+        geomPtr=gf.val;
+    else {
+        if(auto it=geometry_.find(g.vertices.get());it!=geometry_.end())geomPtr=&it->second;
+        else if(auto it2=immediateGeometry_.find(g.vertices.get());it2!=immediateGeometry_.end())geomPtr=&it2->second;
+        if(geomPtr)geomFast_[fastPtrHash(g.vertices.get(),kGeomFastShift)]={g.vertices.get(),geomPtr,geomPtr->ringGeneration};
+    }
+    if(!geomPtr || (geomPtr->ringGeneration && geomPtr->ringGeneration!=vbGen) || geomPtr->formats!=shortPathFormats_)return false;
+    Indices* idxPtr=nullptr;
+    if(g.indices->gpuIdxLink.owner==instanceId_)idxPtr=static_cast<Indices*>(g.indices->gpuIdxLink.entry);
+    else if(lastIdxKey_==g.indices.get())idxPtr=lastIdxVal_;
+    else if(const auto& ixf=idxFast_[fastPtrHash(g.indices.get(),kIdxFastShift)];
+            ixf.key==g.indices.get() && (!ixf.ringGeneration || ixf.ringGeneration==ibGen))
+        idxPtr=ixf.val;
+    else {
+        if(auto it=indices_.find(g.indices.get());it!=indices_.end())idxPtr=&it->second;
+        else if(auto it2=immediateIndicesMap_.find(g.indices.get());it2!=immediateIndicesMap_.end())idxPtr=&it2->second;
+        if(idxPtr)idxFast_[fastPtrHash(g.indices.get(),kIdxFastShift)]={g.indices.get(),idxPtr,idxPtr->ringGeneration};
+    }
+    if(!idxPtr || (idxPtr->ringGeneration && idxPtr->ringGeneration!=ibGen))return false;
+    if(g.firstIndex>idxPtr->indexSize || count>idxPtr->indexSize-g.firstIndex)return false;
+    if(draw.options.weights && !boundVertex_->indexBoundsValid(draw.constants,geomPtr->metadata.indexBounds))return false;
+    if(idxPtr->maximum>=geomPtr->metadata.count) {
+        bool validSub=false,foundSub=false;
+        for(const auto& sr:idxPtr->subrangeMax_) {
+            if(sr.valid && sr.first==g.firstIndex && sr.count==count) {
+                foundSub=true;validSub=sr.maxIdx<geomPtr->metadata.count;break;
+            }
+        }
+        if(!foundSub) {
+            const auto& indices=g.indices->indices;
+            const uint16_t subMax=*std::max_element(indices.begin()+g.firstIndex,indices.begin()+g.firstIndex+count);
+            idxPtr->subrangeMax_[idxPtr->subrangeNext_++&15u]={g.firstIndex,count,subMax,true};
+            validSub=subMax<geomPtr->metadata.count;
+        }
+        if(!validSub)return false;
+    }
+    lastGeomKey_=g.vertices.get();lastGeomVal_=geomPtr;
+    lastIdxKey_=g.indices.get();lastIdxVal_=idxPtr;
+    if(geometryBytes_>192u*1024u*1024u)geomPtr->used=++resourceUse_;
+    if(indexBytes_>48u*1024u*1024u)idxPtr->used=++resourceUse_;
     Native::setRenderSamplePhase(Native::RenderSamplePhase::submit);
-    ID3D11Buffer* vb=vertex->second.buffer.Get();UINT stride=sizeof(Native::WorldVertex),offset=0;
-    if(boundVB_!=vb) {context_->IASetVertexBuffers(0,1,&vb,&stride,&offset);boundVB_=vb;}
-    auto* ib=index->second.buffer.Get();
-    if(boundIB_!=ib) {context_->IASetIndexBuffer(ib,DXGI_FORMAT_R16_UINT,0);boundIB_=ib;}
-    context_->DrawIndexed(count,g.firstIndex,0);
+    bindWorldVertices(geomPtr->rawBuffer,geomPtr->vbOffset);
+    auto* ib=idxPtr->rawBuffer;UINT ibOffset=idxPtr->ibOffset;
+    if(boundIB_!=ib || boundIBOffset_!=ibOffset || boundIBFormat_!=DXGI_FORMAT_R16_UINT) {
+        context_->IASetIndexBuffer(ib,DXGI_FORMAT_R16_UINT,ibOffset);
+        boundIB_=ib;boundIBOffset_=ibOffset;boundIBFormat_=DXGI_FORMAT_R16_UINT;
+    }
+    if(gpuPassProfiler_.sampling()) {
+        gpuPassProfiler_.enterBucket(shortPathBucket_,1);
+        if(shortPathBucket_==GpuPassBucket::OtherWorld)gpuPassProfiler_.noteOtherWorld(draw.fragmentName,1);
+    }
+    context_->DrawIndexed(count,idxPtr->baseIndex+g.firstIndex,geomPtr->baseVertex);
     ++drawOrdinals_[unsigned(draw.material)];++profileDraws_;++workTotals_.draws;
     if((++shortPathDraws_&0x3FFFFF)==0x100000)
         std::fprintf(stderr,"[RepeatShortPath] draws=%llu\n",static_cast<unsigned long long>(shortPathDraws_));
@@ -2196,8 +3054,11 @@ bool WorldRendererD3D11::drawRepeat(const Native::WorldDraw& draw,const Native::
     return true;
 }
 bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldGeometry* repeat,bool continues) {
+    return drawImpl(draw,repeat,continues,nullptr);
+}
+bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::WorldGeometry* repeat,bool continues,DeferredDraw* deferOut) {
     if(continues && repeat && repeatShortPath && shortPathDraw_==&draw && bindingsValid_ && !inspectFrame_ &&
-       !captureFrame_ && !diagnostics_ && eyeProjection(draw,*repeat)==boundEyeProjection_) {
+       !captureFrame_ && !diagnostics_ && (!shortPathEyeGlow_ || eyeProjection(draw,*repeat)==boundEyeProjection_)) {
         if(repeatShortPath==1) {
             if(drawRepeat(draw,*repeat))return true;
         } else {
@@ -2207,7 +3068,7 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
                     worldConstantUpdates};
             };
             const auto before=snapshot();
-            const bool drawn=this->draw(draw,repeat,false);
+            const bool drawn=this->drawImpl(draw,repeat,false,nullptr);
             const auto after=snapshot();
             // A repeat the full path rejects (a geometry upload over the
             // frame's budget) would have left drawRepeat() at its cache miss.
@@ -2236,7 +3097,7 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     // the rest, draw an equivalent complete draw.
     if(repeat && (inspectFrame_ || captureFrame_ || draw.screenFog || draw.fogDepthSnapshot || draw.fogVerifyStay)) {
         Native::WorldDraw complete=draw;complete.geometry=*repeat;
-        const bool drawn=this->draw(complete);
+        const bool drawn=this->drawImpl(complete,nullptr,false,deferOut);
         shortPathDraw_=nullptr;
         return drawn;
     }
@@ -2253,10 +3114,10 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     if(draw.fogDepthSnapshot)snapshotFogDepth(draw);
     const unsigned command=captureFrame_?captureCommand_++:0;
     unsigned captureFlags=draw.fragmentFlags,captureTextureMask=0,captureResolvedMask=0;
-    if(draw.fragmentName=="XREngine_RadialBlurInvert") {
-        static const bool probe=std::getenv("DARK_EFFECT_PROBE")!=nullptr;
+    static const bool probe=std::getenv("DARK_EFFECT_PROBE")!=nullptr;
+    if(probe && draw.fragmentName=="XREngine_RadialBlurInvert") {
         static unsigned reports=0;
-        if(probe && reports<4) {
+        if(reports<4) {
             Native::traceOwnedWorldDraw(draw,1,reports++,true);
             std::fprintf(stderr,"[DarknessEffect] viewport=%u,%u,%u,%u target=%08X textures=%u,%u,%u,%u\n",
                 draw.viewport[0],draw.viewport[1],draw.viewport[2],draw.viewport[3],draw.targets[0],
@@ -2415,12 +3276,35 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     // cached key/program instead of reformatting and rehashing the key.
     const char* effectiveName=draw.fragmentName.empty()?fallback:draw.fragmentName.c_str();
     const std::string_view effectiveView=draw.fragmentName.empty()?std::string_view(fallback):std::string_view(draw.fragmentName);
+    if(!motionBlur_ && !inspectFrame_ && !captureFrame_ && !diagnostics_ &&
+       !activeHistogram_.source && !draw.screenFog && draw.targets[0] &&
+       draw.surfaceBindings[0].completed && draw.fragmentName=="XRShader_MotionMap") {
+        const uint32_t earlyFlags=word(draw.attributes.data()+92);
+        if(!(earlyFlags&4u) && !(earlyFlags&0x4000u)) {
+            motionMapSkipped_=true;
+            motionMapColorKey_=draw.surfaceKey(0);
+            shortPathDraw_=nullptr;
+            return true;
+        }
+    }
     const unsigned fragmentFlags=Native::graphicsFragmentFlags(effectiveView,draw.fragmentFlags,bloom_,motionBlur_);
     captureFlags=fragmentFlags;
     const FragmentProgram* frag = nullptr;
     bool fragFound = false;
-    if (lastFragmentValid_ && lastFragmentFlags_ == fragmentFlags && lastFragmentName_ == effectiveView) {
-        frag = lastFragment_; fragFound = lastFragmentFound_;
+    uint64_t fragHash=uint64_t(fragmentFlags)*0x9E3779B97F4A7C15ull^uint64_t(effectiveView.size());
+    if(!effectiveView.empty()) {
+        uint64_t head=0,tail=0;
+        const size_t n=effectiveView.size();
+        std::memcpy(&head,effectiveView.data(),(std::min)(n,size_t(8)));
+        if(n>8)std::memcpy(&tail,effectiveView.data()+n-8,8);
+        fragHash^=head*0xBF58476D1CE4E5B9ull+tail*0x94D049BB133111EBull;
+    }
+    fragHash^=fragHash>>30;
+    fragHash*=0xBF58476D1CE4E5B9ull;
+    auto& fm=fragmentMemo_[size_t(fragHash^(fragHash>>27))&255u];
+    if(fm.valid && fm.flags==fragmentFlags && fm.name.size()==effectiveView.size() &&
+       (effectiveView.empty() || std::memcmp(fm.name.data(),effectiveView.data(),effectiveView.size())==0)) {
+        frag=fm.program;fragFound=fm.found;
     } else {
         char fragmentKey[128]{};
         const int fragmentKeyLength=std::snprintf(fragmentKey,sizeof(fragmentKey),"%s:%u",
@@ -2430,11 +3314,12 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
         const auto found=fragments_.find(std::string_view(lastFragmentKey_));
         fragFound = found != fragments_.end();
         frag = fragFound ? &found->second : nullptr;
-        lastFragmentName_ = effectiveName; lastFragmentFlags_ = fragmentFlags;
-        lastFragment_ = frag; lastFragmentFound_ = fragFound; lastFragmentValid_ = true;
+        fm.name.assign(effectiveView);fm.flags=fragmentFlags;
+        fm.program=frag;fm.found=fragFound;fm.valid=true;
     }
     if(draw.material!=Native::WorldMaterial::depth && !fragFound) return rejected(1);
-    const bool shadowProjector=std::strcmp(effectiveName,"XREngine_ShadowProj")==0 && fragmentFlags==8;
+    const uint16_t fragFeatures=fragFound?frag->features:0u;
+    const bool shadowProjector=(fragFeatures&kFeatShadowProj8)!=0;
     if(shadowProjector) {
         // Fractional PCF coordinates require a valid logical texel pitch.
         for(unsigned axis=0;axis<2;++axis)
@@ -2448,12 +3333,24 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     // The caches then park what they give up in retiredViews_/retiredSamplers_
     // (drawScope), so each selection lives until the context has acquired its
     // own reference.
-    std::array<Native::EngineVector,16> scales{};for(auto& scale:scales)scale.fill(1);
+    bool anyNonZeroExponent=false;
+    std::array<Native::EngineVector,16> scales;
+    auto setSlotScale=[&](unsigned s,int exp) {
+        if(exp==0) {
+            if(displayMemoCheck)displayMemoChecked("exponent",1.0f==std::exp2(0.0f));
+            return;
+        }
+        if(!anyNonZeroExponent) {
+            for(auto& sc:scales)sc.fill(1);
+            anyNonZeroExponent=true;
+        }
+        scales[s].fill(exponentScale(exp));
+        if(displayMemoCheck)displayMemoChecked("exponent",scales[s][0]==std::exp2(float(exp)));
+    };
     struct ColorLookup {float inverseLookupScale;uint32_t logicalLookupMask;uint32_t padding[2];};
     ColorLookup colorLookup{1.0f/float(scale_),0,{0,0}};
     static_assert(sizeof(colorLookup)==sizeof(uploadedColorLookup_));
-    const std::string_view fragmentName=effectiveView;
-    const bool bloomFilter=fragmentName=="XRUtil_ShrinkTexture8" || fragmentName=="XREngine_GaussClamped";
+    const bool bloomFilter=(fragFeatures&kFeatBloomFilter)!=0;
     std::optional<FlatPostQuad> postQuad;bool postQuadChecked=false;
     const auto checkedPostQuad=[&]() -> const FlatPostQuad* {
         if(!postQuadChecked) {postQuad=flatPostQuad(draw,scale_,repeat);postQuadChecked=true;}
@@ -2461,7 +3358,8 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     };
     struct BloomControl {float renderScale;uint32_t snap;uint32_t clamp;uint32_t padding;};
     BloomControl bloomControl{float(scale_),0,0,0};
-    std::optional<decltype(draw.fragmentConstants)> atlasFragmentConstants;
+    bool hasAtlasMax=false;
+    Native::EngineVector atlasMax{};
     static_assert(sizeof(bloomControl)==sizeof(uploadedBloom_));
     struct ShadowControl {uint32_t scale;uint32_t padding[3];};
     ShadowControl shadowControl{1,{0,0,0}};
@@ -2469,26 +3367,28 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     // Some geometric programs share the engine's "post" submission bucket.
     // Restrict enhanced filtering to known surface programs, not that bucket:
     // final composition, color LUTs, video, GUI and blur keep their own filters.
-    const bool surfaceFiltering=fragmentName.starts_with("XRShader_FP20_") || fragmentName.starts_with("XRShader_Decal") ||
-        fragmentName.starts_with("VBOp_FP20_") || fragmentName=="XRUtil_RenderSurface" ||
-        fragmentName=="TexEnvProj1";
+    const bool surfaceFiltering=(fragFeatures&kFeatSurfaceFiltering)!=0;
     const unsigned anisotropy=Native::graphicsSettings().anisotropyLevels;
-    const bool spatialColorCubeCopy=fragmentName=="XREngine_CCFuser" &&
-        (fragmentFlags==0 || fragmentFlags==1 || fragmentFlags==2);
-    const unsigned colorLookupSlots=scale_==1?0u:
-        fragmentName=="XREngine_CCFuser" && fragmentFlags==2?1u<<1:
-        fragmentName=="XREngine_Final5" && (fragmentFlags&4)?1u<<2:0u;
+    const bool spatialColorCubeCopy=(fragFeatures&kFeatCCFuserSpatial)!=0;
+    const unsigned colorLookupSlots=(scale_==1 || !fragFound)?0u:unsigned(frag->colorLookupSlotMask);
     const auto unboundTexture=[&](unsigned slot) {
         const auto& texture=draw.textureObjects[slot];
         return !draw.textureIds[slot] && !texture.object && !texture.storage && !draw.textures[slot];
     };
-    const bool radialBlur=draw.fragmentName=="XREngine_RadialBlurInvert";
+    const bool radialBlur=(fragFeatures&kFeatRadialBlur)!=0;
     const bool unmaskedRadialBlur=radialBlur && unboundTexture(1) && unboundTexture(2) && unboundTexture(3);
-    if(fragFound) for(unsigned slot=0;slot<16;++slot)if(frag->textures&(1u<<slot)) {
+    if(fragFound) for(unsigned texMask=frag->textures;texMask;texMask&=texMask-1) {
+        const unsigned slot=unsigned(std::countr_zero(texMask));
         const auto& texture=draw.textureObjects[slot];
         // Every use below requires texture.object; most textures are not resolve destinations.
-        const auto resolved=texture.object && (resolvedFilter_&resolvedBit(texture.key()))?resolved_.find(texture.key()):resolved_.end();
-        if(displayMemoCheck && texture.object)displayMemoChecked("resolved",resolved==resolved_.find(texture.key()));
+        Surface* resolvedSurface=nullptr;
+        if(texture.object && (resolvedFilter_&resolvedBit(texture.key()))) {
+            if(auto it=resolved_.find(texture.key());it!=resolved_.end())resolvedSurface=&it->second;
+        }
+        if(displayMemoCheck && texture.object) {
+            const auto found=resolved_.find(texture.key());
+            displayMemoChecked("resolved",resolvedSurface==(found!=resolved_.end()?&found->second:nullptr));
+        }
         // Retail RenderDeathScene0 (8235F390 -> 822968A8) explicitly binds
         // texture zero in the three RadialBlurInvert mask slots. Keep those
         // SRVs null: their zero samples select the shader's unmasked result.
@@ -2498,98 +3398,135 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
         const bool cube=(frag->cubes&(1u<<slot))!=0;
         unsigned firstMip=0;
         unsigned textureModMips=0;
-        if(texture.object && resolved!=resolved_.end()) {
-            if(cube!=(texture.faces==6) || texture.width!=resolved->second.width || texture.height!=resolved->second.height) return rejected(2);
-            views[slot]=resolved->second.view.Get();
+        bool usedImageFast=false;
+        if(resolvedSurface) {
+            if(cube!=(texture.faces==6) || texture.width!=resolvedSurface->width || texture.height!=resolvedSurface->height) return rejected(2);
+            views[slot]=resolvedSurface->view.Get();
             captureResolvedMask|=1u<<slot;
         } else {
-            // Owned prompt origin selects a cached icon without mutating the
-            // draw snapshot. Controller source, unknown origins, cubemaps and
-            // resolved render-targets keep the original image. Replacement
-            // icons have their own complete mip chain, so the sampler uses
-            // that chain rather than the original texture's resident LODs.
-            // Refer to the draw's image; copy only a substitute. Copying the
-            // shared pointer would touch its reference count on every draw.
-            std::shared_ptr<const ColorImage> substitute;
-            const std::shared_ptr<const ColorImage>* effectiveImage = &draw.textures[slot];
-            bool promptSubstituted = false;
-            bool subtitleSubstituted = false;
-            ID3D11SamplerState* subtitleSampler = nullptr;
-            if(draw.subtitle && slot==0 && (*effectiveImage) && !cube &&
-               draw.material==Native::WorldMaterial::fixed && fragmentName=="MRenderXenon_Attrib_TexEnvMode01") {
-                const auto height=subtitleRenderHeight_?subtitleRenderHeight_:draw.viewport[3]*scale_;
-                const auto factor=Native::subtitleFontRasterScale(height,Native::graphicsSettings().subtitleScalePercent);
-                const bool failed=std::any_of(failedSubtitles_.begin(),failedSubtitles_.end(),
-                    [&](const auto& entry){return entry.factor==factor && entry.source.lock()==(*effectiveImage);});
-                if(!failed)if(auto replacement=Native::subtitleFontReplacementFor(draw.textureIds[slot],(*effectiveImage),factor)) {
-                    try {
-                        Native::WorldSampler fontSampler;
-                        fontSampler.valid=true;fontSampler.minLinear=fontSampler.magLinear=true;
-                        fontSampler.address.fill(2);fontSampler.anisotropy=1;
-                        fontSampler.minLevel=fontSampler.maxLevel=0;fontSampler.baseOnly=true;
-                        subtitleSampler=sampler(fontSampler);
-                        if(auto* view=image(replacement)) {
-                            views[slot]=view;substitute=std::move(replacement);effectiveImage=&substitute;subtitleSubstituted=true;
+            const ColorImage* rawImg=draw.textures[slot].get();
+            if(rawImg && !draw.subtitle && !textureMods_) {
+                if(rawImg->gpuImgLink.owner==instanceId_) {
+                    if(rawImg->promptOrigin==0 || promptSource_==Native::PromptRenderSource::Controller) {
+                        auto* const entry=static_cast<Image*>(rawImg->gpuImgLink.entry);
+                        if(displayMemoCheck) {
+                            const auto found=images_.find(rawImg);
+                            displayMemoChecked("imageFast",found!=images_.end() && &found->second==entry &&
+                                entry->view.Get() && entry->source.get()==rawImg);
                         }
-                    } catch(const std::exception&) {} // Optional font resources may retain the original bitmap.
-                    if(!subtitleSubstituted) {
-                        failedSubtitles_[failedSubtitleNext_++%failedSubtitles_.size()]={ownerOf(*effectiveImage),factor};
-                        std::fprintf(stderr,"[SubtitleFont] GPU atlas unavailable id=%u factor=%u; retaining original\n",
-                            draw.textureIds[slot],factor);
+                        if(rawImg->faces!=(cube?6u:1u))return rejected(3);
+                        views[slot]=entry->view.Get();
+                        firstMip=rawImg->firstMip;
+                        if(!entry->used || imageBytes_*4>=imageBudget_*3)entry->used=++resourceUse_;
+                        usedImageFast=true;
+                    }
+                } else {
+                    const auto& fast=imageFast_[fastPtrHash(rawImg,kImageFastShift)];
+                    if(fast.key==rawImg && fast.view &&
+                       (fast.promptOrigin==0 || promptSource_==Native::PromptRenderSource::Controller)) {
+                        if(displayMemoCheck) {
+                            const auto found=images_.find(rawImg);
+                            displayMemoChecked("imageFast",found!=images_.end() && found->second.view.Get()==fast.view &&
+                                fast.faces==rawImg->faces && fast.firstMip==rawImg->firstMip &&
+                                fast.promptOrigin==rawImg->promptOrigin);
+                        }
+                        if(fast.faces!=(cube?6u:1u))return rejected(3);
+                        views[slot]=fast.view;
+                        firstMip=fast.firstMip;
+                        if(imageBytes_*4>=imageBudget_*3)fast.entry->used=++resourceUse_;
+                        usedImageFast=true;
                     }
                 }
             }
-            if (!subtitleSubstituted && promptSource_!=Native::PromptRenderSource::Controller && (*effectiveImage) && (*effectiveImage)->faces == 1 && !cube && (*effectiveImage)->promptOrigin) {
-                if (auto icon = Prompts::replacementFor(draw.textureIds[slot], (*effectiveImage),
-                        promptSource_==Native::PromptRenderSource::PlayStation?Prompts::Source::PlayStation:Prompts::Source::KeyboardMouse, draw.promptContext == Native::PromptRenderContext::Gameplay ?
-                            Prompts::Context::Gameplay : Prompts::Context::Menu)) {
-                    substitute = std::move(icon);
-                    effectiveImage = &substitute;
-                    promptSubstituted = true;
-                    promptSlots |= uint16_t(1u << slot);
-                    static std::atomic<unsigned> promptLogs{0};
-                    if (promptLogs++ < 8)
-                        std::fprintf(stderr, "[PromptSubstitute] program=%s slot=%u id=%u origin=%u\n",
-                            lastFragmentKey_.c_str(), slot, draw.textureIds[slot],
-                            unsigned(draw.textures[slot]->promptOrigin));
+            if(!usedImageFast) {
+                // Owned prompt origin selects a cached icon without mutating the
+                // draw snapshot. Controller source, unknown origins, cubemaps and
+                // resolved render-targets keep the original image. Replacement
+                // icons have their own complete mip chain, so the sampler uses
+                // that chain rather than the original texture's resident LODs.
+                // Refer to the draw's image; copy only a substitute. Copying the
+                // shared pointer would touch its reference count on every draw.
+                std::shared_ptr<const ColorImage> substitute;
+                const std::shared_ptr<const ColorImage>* effectiveImage = &draw.textures[slot];
+                bool promptSubstituted = false;
+                bool subtitleSubstituted = false;
+                ID3D11SamplerState* subtitleSampler = nullptr;
+                if(draw.subtitle && slot==0 && (*effectiveImage) && !cube &&
+                   draw.material==Native::WorldMaterial::fixed && (fragFeatures&kFeatTexEnv01Any)) {
+                    const auto height=subtitleRenderHeight_?subtitleRenderHeight_:draw.viewport[3]*scale_;
+                    const auto factor=Native::subtitleFontRasterScale(height,Native::graphicsSettings().subtitleScalePercent);
+                    const bool failed=std::any_of(failedSubtitles_.begin(),failedSubtitles_.end(),
+                        [&](const auto& entry){return entry.factor==factor && entry.source.lock()==(*effectiveImage);});
+                    if(!failed)if(auto replacement=Native::subtitleFontReplacementFor(draw.textureIds[slot],(*effectiveImage),factor)) {
+                        try {
+                            Native::WorldSampler fontSampler;
+                            fontSampler.valid=true;fontSampler.minLinear=fontSampler.magLinear=true;
+                            fontSampler.address.fill(2);fontSampler.anisotropy=1;
+                            fontSampler.minLevel=fontSampler.maxLevel=0;fontSampler.baseOnly=true;
+                            subtitleSampler=sampler(fontSampler);
+                            if(auto* view=image(replacement)) {
+                                views[slot]=view;substitute=std::move(replacement);effectiveImage=&substitute;subtitleSubstituted=true;
+                            }
+                        } catch(const std::exception&) {} // Optional font resources may retain the original bitmap.
+                        if(!subtitleSubstituted) {
+                            failedSubtitles_[failedSubtitleNext_++%failedSubtitles_.size()]={ownerOf(*effectiveImage),factor};
+                            std::fprintf(stderr,"[SubtitleFont] GPU atlas unavailable id=%u factor=%u; retaining original\n",
+                                draw.textureIds[slot],factor);
+                        }
+                    }
                 }
-            }
-            // Optional packs bind only owned ordinary surface images. Logical
-            // resources, shader constants, render targets, UI/video, prompts,
-            // subtitles, cubes and explicit partial-residency samplers retain
-            // their original interpretation. File/hash/GPU creation is owned
-            // by the worker; this lookup returns an original-path miss until ready.
-            const auto& authoredSampler=draw.samplers[slot];
-            if(textureMods_ && surfaceFiltering && draw.material!=Native::WorldMaterial::post &&
-               draw.material!=Native::WorldMaterial::fixed && !draw.subtitle && !cube && (*effectiveImage) &&
-               !promptSubstituted && !subtitleSubstituted && authoredSampler.valid && authoredSampler.minLevel==0 &&
-               (authoredSampler.baseOnly || authoredSampler.maxLevel==0 || authoredSampler.maxLevel>=(*effectiveImage)->mips.size())) {
-                if(auto replacement=textureMods_->request((*effectiveImage));replacement.view) {
-                    views[slot]=replacement.view.Get(); retiredViews_.push_back(replacement.view);
-                    textureModMips=replacement.mipLevels;
-                    static std::atomic<unsigned> modLogs{0};
-                    if(modLogs++<64)std::fprintf(stderr,"[TextureMods] bound slot=%u id=%u logical=%ux%u physical=%ux%u mips=%u\n",
-                        slot,draw.textureIds[slot],(*effectiveImage)->width,(*effectiveImage)->height,replacement.width,replacement.height,replacement.mipLevels);
+                if (!subtitleSubstituted && promptSource_!=Native::PromptRenderSource::Controller && (*effectiveImage) && (*effectiveImage)->faces == 1 && !cube && (*effectiveImage)->promptOrigin) {
+                    if (auto icon = Prompts::replacementFor(draw.textureIds[slot], (*effectiveImage),
+                            promptSource_==Native::PromptRenderSource::PlayStation?Prompts::Source::PlayStation:Prompts::Source::KeyboardMouse, draw.promptContext == Native::PromptRenderContext::Gameplay ?
+                                Prompts::Context::Gameplay : Prompts::Context::Menu)) {
+                        substitute = std::move(icon);
+                        effectiveImage = &substitute;
+                        promptSubstituted = true;
+                        promptSlots |= uint16_t(1u << slot);
+                        static std::atomic<unsigned> promptLogs{0};
+                        if (promptLogs++ < 8)
+                            std::fprintf(stderr, "[PromptSubstitute] program=%s slot=%u id=%u origin=%u\n",
+                                lastFragmentKey_.c_str(), slot, draw.textureIds[slot],
+                                unsigned(draw.textures[slot]->promptOrigin));
+                    }
                 }
-            }
-            if(!(*effectiveImage) || (*effectiveImage)->faces!=(cube?6u:1u) || (!views[slot] && !(views[slot]=image((*effectiveImage))))) {
-                static std::set<uint32_t> missing;
-                if(missing.size()<64 && missing.insert(draw.textureIds[slot]).second) std::fprintf(stderr,"[EngineWorldMissingTexture] program=%s slot=%u id=%u object=%08X storage=%08X format=%u size=%ux%u faces=%u\n",
-                    lastFragmentKey_.c_str(),slot,draw.textureIds[slot],texture.object,texture.storage,texture.format,texture.width,texture.height,texture.faces);
-                return rejected(3);
-            }
-            if (promptSubstituted || subtitleSubstituted) {
-                firstMip = 0;
-                if(subtitleSubstituted) {
-                    samplers[slot]=subtitleSampler;
-                } else samplers[slot]=(cube || draw.material==Native::WorldMaterial::post ||
-                    draw.material==Native::WorldMaterial::fixed)?cubeSampler_.Get():wrapSampler_.Get();
-                scales[slot].fill(exponentScale(texture.exponent));
-                if(displayMemoCheck)displayMemoChecked("exponent",scales[slot][0]==std::exp2(float(texture.exponent)));
-                continue;
+                // Optional packs bind only owned ordinary surface images. Logical
+                // resources, shader constants, render targets, UI/video, prompts,
+                // subtitles, cubes and explicit partial-residency samplers retain
+                // their original interpretation. File/hash/GPU creation is owned
+                // by the worker; this lookup returns an original-path miss until ready.
+                const auto& authoredSampler=draw.samplers[slot];
+                if(textureMods_ && surfaceFiltering && draw.material!=Native::WorldMaterial::post &&
+                   draw.material!=Native::WorldMaterial::fixed && !draw.subtitle && !cube && (*effectiveImage) &&
+                   !promptSubstituted && !subtitleSubstituted && authoredSampler.valid && authoredSampler.minLevel==0 &&
+                   (authoredSampler.baseOnly || authoredSampler.maxLevel==0 || authoredSampler.maxLevel>=(*effectiveImage)->mips.size())) {
+                    if(auto replacement=textureMods_->request((*effectiveImage));replacement.view) {
+                        views[slot]=replacement.view.Get(); retiredViews_.push_back(replacement.view);
+                        textureModMips=replacement.mipLevels;
+                        static std::atomic<unsigned> modLogs{0};
+                        if(modLogs++<64)std::fprintf(stderr,"[TextureMods] bound slot=%u id=%u logical=%ux%u physical=%ux%u mips=%u\n",
+                            slot,draw.textureIds[slot],(*effectiveImage)->width,(*effectiveImage)->height,replacement.width,replacement.height,replacement.mipLevels);
+                    }
+                }
+                if(!(*effectiveImage) || (*effectiveImage)->faces!=(cube?6u:1u) ||
+                   (!views[slot] && !(views[slot]=(!promptSubstituted && !subtitleSubstituted && !textureModMips?slotImage(slot,*effectiveImage):image(*effectiveImage))))) {
+                    static std::set<uint32_t> missing;
+                    if(missing.size()<64 && missing.insert(draw.textureIds[slot]).second) std::fprintf(stderr,"[EngineWorldMissingTexture] program=%s slot=%u id=%u object=%08X storage=%08X format=%u size=%ux%u faces=%u\n",
+                        lastFragmentKey_.c_str(),slot,draw.textureIds[slot],texture.object,texture.storage,texture.format,texture.width,texture.height,texture.faces);
+                    return rejected(3);
+                }
+                if (promptSubstituted || subtitleSubstituted) {
+                    firstMip = 0;
+                    if(subtitleSubstituted) {
+                        samplers[slot]=subtitleSampler;
+                    } else samplers[slot]=(cube || draw.material==Native::WorldMaterial::post ||
+                        draw.material==Native::WorldMaterial::fixed)?cubeSampler_.Get():wrapSampler_.Get();
+                    setSlotScale(slot,texture.exponent);
+                    continue;
+                }
             }
         }
-        if(!(texture.object && resolved!=resolved_.end()))firstMip=draw.textures[slot]->firstMip;
+        if(!usedImageFast && !resolvedSurface)firstMip=draw.textures[slot]->firstMip;
         auto captured=draw.samplers[slot];
         if(textureModMips && !captured.baseOnly && captured.maxLevel>0)
             captured.maxLevel=uint8_t(textureModMips-1);
@@ -2600,8 +3537,8 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
         // data use this view. Scene, LUT, CPU, point and damage paths retain
         // their captured sampling and high-resolution detail.
         const bool bloomInput=(bloomFilter && slot==0) ||
-            (fragmentName=="XREngine_Final5" && (fragmentFlags&8) && slot==1);
-        if(slot==0 && fragmentName=="XREngine_GaussClamped" && texture.object && resolved!=resolved_.end() &&
+            ((fragFeatures&kFeatFinal5) && (fragmentFlags&8) && slot==1);
+        if(slot==0 && (fragFeatures&kFeatGaussClamped) && resolvedSurface &&
            !cube && texture.mipLevels==1 && texture.firstMip==0 &&
            captured.valid && captured.minLinear && captured.magLinear && captured.anisotropy==1 &&
            captured.address[0]==2 && captured.address[1]==2 && captured.bias==0 &&
@@ -2613,8 +3550,8 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
                 if(boundaryQuad)quad=&*boundaryQuad;
             }
             if(quad)if(const auto maximum=bloomAtlasMaximum(draw,*quad)) {
-                atlasFragmentConstants.emplace(draw.fragmentConstants);
-                (*atlasFragmentConstants)[4]=*maximum;
+                hasAtlasMax=true;
+                atlasMax=*maximum;
                 bloomControl.clamp=1;
                 if(captureFrame_)std::fprintf(stderr,
                     "[BloomAtlasClamp] inspection=%u draw=%u source=%ux%u active=%ux%u originalMax=%g,%g nativeMax=%g,%g centerClamped=1 uniformDepthBoundary=%u\n",
@@ -2623,30 +3560,30 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
                     double((*maximum)[0]),double((*maximum)[1]),unsigned(bool(boundaryQuad)));
             }
         }
-        if(scale_>1 && bloomInput && texture.object && resolved!=resolved_.end() &&
+        if(scale_>1 && bloomInput && resolvedSurface &&
            !cube && texture.faces==1 && texture.mipLevels==1 && texture.firstMip==0 &&
            captured.valid && captured.minLinear && captured.magLinear && captured.anisotropy==1 &&
            captured.address[0]==2 && captured.address[1]==2 && captured.bias==0 &&
            captured.minLevel==0 && (captured.maxLevel==0 || captured.baseOnly) &&
            (texture.format==6 || texture.format==26 || texture.format==54)) {
-            views[slot]=logicalBloomView(resolved->second);
+            views[slot]=logicalBloomView(*resolvedSurface);
             if(bloomFilter)bloomControl.snap=1;
         }
-        if(scale_>1 && slot==0 && fragmentName=="MRenderXenon_Attrib_TexEnvMode01" &&
-           fragmentFlags==0 && draw.material==Native::WorldMaterial::fixed &&
-           texture.object && resolved!=resolved_.end() && !cube && texture.faces==1 &&
+        if(scale_>1 && slot==0 && (fragFeatures&kFeatTexEnv01Flags0) &&
+           draw.material==Native::WorldMaterial::fixed &&
+           resolvedSurface && !cube && texture.faces==1 &&
            texture.mipLevels==1 && texture.firstMip==0 &&
            captured.valid && captured.minLinear && captured.magLinear && captured.anisotropy==1 &&
            captured.address[0]==2 && captured.address[1]==2 && captured.bias==0 &&
            captured.minLevel==0 && (captured.maxLevel==0 || captured.baseOnly) &&
            (texture.format==6 || texture.format==26 || texture.format==54) &&
-           !blurRectEmpty(resolved->second.logicalBlurRegion)) {
+           !blurRectEmpty(resolvedSurface->logicalBlurRegion)) {
             if(const auto* quad=checkedPostQuad();quad && blurCopyFootprint(*quad,
-               resolved->second.logicalBlurRegion,texture.width,texture.height,scale_)) {
+               resolvedSurface->logicalBlurRegion,texture.width,texture.height,scale_)) {
                 colorLookup.logicalLookupMask|=1u;
                 colorLookup.padding[0]=texture.width;colorLookup.padding[1]=texture.height;
                 if(captureFrame_) {
-                    const auto& region=resolved->second.logicalBlurRegion;
+                    const auto& region=resolvedSurface->logicalBlurRegion;
                     std::fprintf(stderr,"[LogicalBlurCopy] inspection=%u present=%llu command=%u draw=%u scale=%u key=%016llX size=%ux%u region=%u,%u,%u,%u\n",
                         inspection_,static_cast<unsigned long long>(presentCount_),command,smokeOrdinal,scale_,
                         static_cast<unsigned long long>(texture.key()),texture.width,texture.height,
@@ -2664,7 +3601,7 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
             captured.minLinear=captured.magLinear=captured.mipLinear=false;
             captured.anisotropy=1;captured.baseOnly=true;
         }
-        if((colorLookupSlots&(1u<<slot)) && texture.object && resolved!=resolved_.end() &&
+        if((colorLookupSlots&(1u<<slot)) && resolvedSurface &&
            texture.width==324 && texture.height==18 && texture.faces==1 && texture.mipLevels==1 && texture.firstMip==0 &&
            captured.valid && captured.minLinear && captured.magLinear && captured.anisotropy==1 &&
            captured.bias==0 && captured.minLevel==0 && (captured.maxLevel==0 || captured.baseOnly)) {
@@ -2677,7 +3614,7 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
             // unknown consumers, CPU images and other sampler/LOD paths keep
             // their original coordinates. Verify the resource actually bound,
             // even when an owned CPU image is also present in the snapshot.
-            D3D11_TEXTURE2D_DESC desc{};resolved->second.texture->GetDesc(&desc);
+            D3D11_TEXTURE2D_DESC desc{};resolvedSurface->texture->GetDesc(&desc);
             if(desc.Width==324*scale_ && desc.Height==18*scale_ && desc.ArraySize==1 && desc.MipLevels==1)
                 colorLookup.logicalLookupMask|=1u<<slot;
         }
@@ -2691,15 +3628,26 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
             // Original keeps the captured preference. Explicit 2x/4x/8x/16x
             // selections override it: the game's ordinary world maps already
             // request 16x, so taking the maximum makes every selection 16x.
-            if(anisotropy>1 && surfaceFiltering && !cube &&
-               !(texture.object && resolved!=resolved_.end()) && draw.textures[slot] &&
-               captured.minLinear && captured.magLinear && !captured.baseOnly)
-                captured.anisotropy=uint8_t(anisotropy);
+            if((lowSurfaceDetail_ || anisotropy>1) && surfaceFiltering && !cube &&
+               !resolvedSurface && draw.textures[slot] &&
+               captured.minLinear && captured.magLinear && !captured.baseOnly) {
+                captured.anisotropy=lowSurfaceDetail_?1:uint8_t(anisotropy);
+                static const bool lighterTextures=[] {
+                    const char* value=std::getenv("DARK_MATERIAL_MIP_BIAS");
+                    return value && std::string_view(value)=="1";
+                }();
+                if (lighterTextures && texture.mipLevels>1 && captured.mipLinear)
+                    captured.bias=(std::min)(captured.bias+1.0f,15.0f);
+            }
+            if(shadowProjector && slot==0) {
+                captured.minLinear=captured.magLinear=captured.mipLinear=false;
+                captured.anisotropy=1;
+            }
             samplers[slot]=slotSampler(slot,captured);
         }
         else if(firstMip || captured.lodValid) {
             Native::WorldSampler fallback;
-            fallback.minLinear=fallback.magLinear=fallback.mipLinear=true;
+            fallback.minLinear=fallback.magLinear=fallback.mipLinear=!(shadowProjector && slot==0);
             fallback.address.fill(cube || draw.material==Native::WorldMaterial::post ||
                 draw.material==Native::WorldMaterial::fixed?2:0);
             fallback.minLevel=uint8_t(firstMip);fallback.maxLevel=15;
@@ -2712,40 +3660,100 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
             // Keep existing fallback addressing/filtering without sampling an
             // uninitialized prefix or discarding independently valid LOD limits.
             samplers[slot]=slotSampler(slot,fallback);
+        } else if(shadowProjector && slot==0) {
+            Native::WorldSampler pointFallback;
+            pointFallback.minLinear=pointFallback.magLinear=pointFallback.mipLinear=false;
+            pointFallback.address.fill(cube || draw.material==Native::WorldMaterial::post ||
+                draw.material==Native::WorldMaterial::fixed?2:0);
+            pointFallback.maxLevel=15;
+            samplers[slot]=slotSampler(slot,pointFallback);
         } else samplers[slot]=(cube || draw.material==Native::WorldMaterial::post ||
             draw.material==Native::WorldMaterial::fixed)?cubeSampler_.Get():wrapSampler_.Get();
-        if(shadowProjector && slot==0) {
+        if(shadowProjector && slot==0 && scale_>1 && resolvedSurface) {
             // Only a completed native atlas contains additional caster pixels.
             // CPU textures retain the guest pitch even if their dimensions
             // differ. Check the resource bound, not an optional CPU snapshot.
-            if(scale_>1 && texture.object && resolved!=resolved_.end()) {
-                D3D11_TEXTURE2D_DESC atlas{};resolved->second.texture->GetDesc(&atlas);
-                if(atlas.Width==texture.width*scale_ && atlas.Height==texture.height*scale_ &&
-                   atlas.ArraySize==1 && atlas.MipLevels==1)
-                    shadowControl.scale=scale_;
-            }
-            // Xenon's tfetch2D reads point depths; getWeights2D interpolates
-            // their comparison results. Filtering depths before comparing
-            // creates hard edges and false occluders. Preserve the effective
-            // sampler's addressing, border and LOD, including fallback state.
-            D3D11_SAMPLER_DESC desc{};samplers[slot]->GetDesc(&desc);
-            desc.Filter=D3D11_FILTER_MIN_MAG_MIP_POINT;desc.MaxAnisotropy=1;
-            if(samplerStates_.size()>512)retireSamplerStates();
-            auto& state=samplerStates_.entry(desc);
-            if(!state)check(device_->CreateSamplerState(&desc,&state),"shadow point sampler");
-            samplers[slot]=state.Get();
+            D3D11_TEXTURE2D_DESC atlas{};resolvedSurface->texture->GetDesc(&atlas);
+            if(atlas.Width==texture.width*scale_ && atlas.Height==texture.height*scale_ &&
+               atlas.ArraySize==1 && atlas.MipLevels==1)
+                shadowControl.scale=scale_;
         }
         // Fetch scaling belongs to the binding, including CPU-owned images.
-        scales[slot].fill(exponentScale(texture.exponent));
-        if(displayMemoCheck)displayMemoChecked("exponent",scales[slot][0]==std::exp2(float(texture.exponent)));
+        setSlotScale(slot,texture.exponent);
     }
     timing(profileTextures_);
     Native::setRenderSamplePhase(Native::RenderSamplePhase::geometry);
     const auto* a=draw.attributes.data();const auto flags=word(a+92);
     const auto& g=repeat?*repeat:draw.geometry; const auto count=g.indexCount;
     if (!g || ((flags&(2|0x4000)) && !draw.targets[4])) return rejected(4);
-    if (!count || g.firstIndex>g.indices->indices.size() || count>g.indices->indices.size()-g.firstIndex) return rejected(5);
-    const auto& formats=g.vertices->formats;const auto& options=draw.options;
+    if (!count) return rejected(5);
+    const bool storedIndices = (g.indices->address != 0 || g.indices->id != 0);
+    const auto ibGen=ibRing_.generation();
+    Indices* idxPtr = nullptr;
+    if(g.indices->gpuIdxLink.owner==instanceId_) {
+        idxPtr=static_cast<Indices*>(g.indices->gpuIdxLink.entry);
+        if(displayMemoCheck) {
+            auto it=indices_.find(g.indices.get());
+            displayMemoChecked("idxFast",it!=indices_.end() && &it->second==idxPtr);
+        }
+    } else if(lastIdxKey_ == g.indices.get())idxPtr = lastIdxVal_;
+    if(!idxPtr) {
+        if(const auto& ixf=idxFast_[fastPtrHash(g.indices.get(),kIdxFastShift)];
+           ixf.key==g.indices.get() && (!ixf.ringGeneration || ixf.ringGeneration==ibGen)) {
+            if(displayMemoCheck) {
+                auto it=indices_.find(g.indices.get());
+                Indices* expected=(it!=indices_.end())?&it->second:nullptr;
+                if(!expected)if(auto it2=immediateIndicesMap_.find(g.indices.get());it2!=immediateIndicesMap_.end())expected=&it2->second;
+                displayMemoChecked("idxFast",ixf.val==expected);
+            }
+            idxPtr=ixf.val;
+        }
+    }
+    if(!idxPtr) {
+        if(storedIndices) {
+            if(auto it=indices_.find(g.indices.get());it!=indices_.end())idxPtr=&it->second;
+        } else {
+            if(auto it=immediateIndicesMap_.find(g.indices.get());it!=immediateIndicesMap_.end())idxPtr=&it->second;
+            else if(auto it2=indices_.find(g.indices.get());it2!=indices_.end())idxPtr=&it2->second;
+        }
+    }
+    const bool staleIdx = idxPtr && idxPtr->ringGeneration && idxPtr->ringGeneration!=ibGen;
+    Indices* const validIdxPtr = staleIdx ? nullptr : idxPtr;
+    const uint32_t indexSize = validIdxPtr ? validIdxPtr->indexSize : uint32_t(g.indices->indices.size());
+    if (g.firstIndex>indexSize || count>indexSize-g.firstIndex) return rejected(5);
+    const bool storedUpload = (g.vertices->address != 0 || g.vertices->id != 0);
+    const auto vbGen=vbRing_.generation();
+    Geometry* geomPtr = nullptr;
+    if(g.vertices->gpuGeomLink.owner==instanceId_) {
+        geomPtr=static_cast<Geometry*>(g.vertices->gpuGeomLink.entry);
+        if(displayMemoCheck) {
+            auto it=geometry_.find(g.vertices.get());
+            displayMemoChecked("geomFast",it!=geometry_.end() && &it->second==geomPtr);
+        }
+    } else if(lastGeomKey_ == g.vertices.get())geomPtr = lastGeomVal_;
+    if(!geomPtr) {
+        if(const auto& gf=geomFast_[fastPtrHash(g.vertices.get(),kGeomFastShift)];
+           gf.key==g.vertices.get() && (!gf.ringGeneration || gf.ringGeneration==vbGen)) {
+            if(displayMemoCheck) {
+                auto it=geometry_.find(g.vertices.get());
+                Geometry* expected=(it!=geometry_.end())?&it->second:nullptr;
+                if(!expected)if(auto it2=immediateGeometry_.find(g.vertices.get());it2!=immediateGeometry_.end())expected=&it2->second;
+                displayMemoChecked("geomFast",gf.val==expected);
+            }
+            geomPtr=gf.val;
+        }
+    }
+    if(!geomPtr) {
+        if(storedUpload) {
+            if(auto it=geometry_.find(g.vertices.get());it!=geometry_.end())geomPtr=&it->second;
+        } else {
+            if(auto it=immediateGeometry_.find(g.vertices.get());it!=immediateGeometry_.end())geomPtr=&it->second;
+            else if(auto it2=geometry_.find(g.vertices.get());it2!=geometry_.end())geomPtr=&it2->second;
+        }
+    }
+    const bool staleGeom = geomPtr && geomPtr->ringGeneration && geomPtr->ringGeneration!=vbGen;
+    Geometry* const validGeomPtr = staleGeom ? nullptr : geomPtr;
+    const auto& formats=validGeomPtr?validGeomPtr->formats:g.vertices->formats;const auto& options=draw.options;
     // A missing normal stream is dead prologue data when no live output can
     // consume R9 and no skinning/tangent/normalize stage can observe it. The
     // shader still compiles with USE_NORMAL; missing slots already decode to
@@ -2771,14 +3779,18 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
             options.modes[s]==0 && options.coordinates[s]==1;
         if(textureInput && !formats[options.coordinates[s]+1] && !deadMaskCoordinate)return rejected(7);
     }
-    auto it=geometry_.find(g.vertices.get());
-    if (it==geometry_.end()) {
+    geomPtr=validGeomPtr;
+    if(staleGeom) {
+        if(lastGeomKey_==g.vertices.get()) {lastGeomKey_=nullptr;lastGeomVal_=nullptr;}
+        if(auto& e=geomFast_[fastPtrHash(g.vertices.get(),kGeomFastShift)];e.key==g.vertices.get())e={};
+        immediateGeometry_.erase(g.vertices.get());
+    }
+    if (!geomPtr) {
         // Index bytes are budgeted separately at their own miss below.
         // Transient immediate snapshots bypass the budget (see header).
-        const bool storedUpload = (g.vertices->address != 0 || g.vertices->id != 0);
         const size_t estimate=size_t(g.vertices->vertexCount)*sizeof(Native::WorldVertex);
         if (storedUpload && !budgetFor(estimate)) return rejected(12);
-        Geometry native;native.source=ownerOf(g.vertices);
+        Geometry native;native.source=ownerOf(g.vertices);native.formats=formats;
         std::vector<Native::WorldVertex> vertices;
         const auto decodeStart=Clock::now();
         if (!Native::decodeWorldVertices(*g.vertices,vertices)) return rejected(8);
@@ -2788,50 +3800,100 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
         if (decodeMs > worstDecodeMs_) { worstDecodeMs_=decodeMs; worstDecodeBytes_=decodedBytes; }
         workTotals_.decodeMs+=decodeMs;
         const auto uploadStart=Clock::now();
-        D3D11_BUFFER_DESC b{};b.ByteWidth=UINT(decodedBytes);b.BindFlags=D3D11_BIND_VERTEX_BUFFER;b.Usage=D3D11_USAGE_IMMUTABLE;
-        if(!g.vertices->address && !g.vertices->id)
-            native.transientCapacity=transientBuffers_.upload(vertices.data(),b.ByteWidth,b.BindFlags,native.buffer);
-        else {
-            D3D11_SUBRESOURCE_DATA data{vertices.data(),0,0};check(device_->CreateBuffer(&b,&data,&native.buffer),"world VB");
+        if(!storedUpload && vbRing_.enabled() && decodedBytes<=vbRing_.maxSingleUpload()) {
+            const auto alloc=vbRing_.write(vertices.data(),UINT(decodedBytes),16);
+            native.rawBuffer=alloc.buffer;native.vbOffset=alloc.offset;native.ringGeneration=alloc.generation;
+            geomPtr=&immediateGeometry_.emplace(g.vertices.get(),std::move(native)).first->second;
+            ++vertexUploads_;
+            noteWorstUpload(millisBetween(uploadStart,Clock::now()),decodedBytes,"vertex-ring");
+        } else {
+            StaticBufferArena::Allocation arenaAlloc{};
+            if(useStaticArena && storedUpload)
+                arenaAlloc=vbArena_.allocate(device_.Get(),context_.Get(),vertices.data(),UINT(decodedBytes));
+            if(arenaAlloc.buffer) {
+                native.rawBuffer=arenaAlloc.buffer;
+                native.vbOffset=0;
+                native.baseVertex=INT(arenaAlloc.byteOffset/sizeof(Native::WorldVertex));
+                if (packedWorldVerticesEnabled())
+                    uploadPackedVertices(native.rawBuffer,UINT(native.baseVertex),vertices);
+                native.arenaPage=arenaAlloc.pageIndex;
+                native.arenaBytes=arenaAlloc.alignedBytes;
+            } else {
+                D3D11_BUFFER_DESC b{};b.ByteWidth=UINT(decodedBytes);b.BindFlags=D3D11_BIND_VERTEX_BUFFER;b.Usage=D3D11_USAGE_IMMUTABLE;
+                if(!storedUpload)
+                    native.transientCapacity=transientBuffers_.upload(vertices.data(),b.ByteWidth,b.BindFlags,native.buffer);
+                else {
+                    D3D11_SUBRESOURCE_DATA data{vertices.data(),0,0};check(device_->CreateBuffer(&b,&data,&native.buffer),"world VB");
+                }
+                native.rawBuffer=native.buffer.Get();
+            }
+            const size_t bytes=native.bytes();
+            // Evict only the least recently used resource. Clearing the whole
+            // cache at128 entries reuploaded the opening level every frame.
+            while (!geometry_.empty() && geometryBytes_+bytes>256*1024*1024) {
+                auto oldest=std::min_element(geometry_.begin(),geometry_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
+                if(lastGeomKey_==oldest->first) {lastGeomKey_=nullptr;lastGeomVal_=nullptr;}
+                if(auto& e=geomFast_[fastPtrHash(oldest->first,kGeomFastShift)];e.key==oldest->first)e={};
+                if(oldest->second.source && oldest->second.source->gpuGeomLink.owner==instanceId_) {
+                    oldest->second.source->gpuGeomLink.owner=0;oldest->second.source->gpuGeomLink.entry=nullptr;
+                }
+                if(oldest->second.arenaPage!=UINT32_MAX) {
+                    if(boundVB_==oldest->second.rawBuffer) {boundVB_=nullptr;boundVBOffset_=0;}
+                    releaseVertexAllocation(oldest->second.arenaPage,oldest->second.arenaBytes);
+                } else {
+                    transientBuffers_.recycle(oldest->second.buffer,oldest->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
+                }
+                geometryBytes_-=oldest->second.bytes();geometry_.erase(oldest);++staticEvictionGen_;
+            }
+            geometryBytes_+=bytes;++vertexUploads_;
+            if (storedUpload) frameUploadBytes_+=bytes;
+            const auto emplaced=geometry_.emplace(g.vertices.get(),std::move(native)).first;
+            geomPtr=&emplaced->second;
+            if(emplaced->second.source) {
+                emplaced->second.source->gpuGeomLink.entry=geomPtr;
+                emplaced->second.source->gpuGeomLink.owner=instanceId_;
+            }
+            if(!storedUpload)immediateVertices_.push_back(g.vertices.get());
+            noteWorstUpload(millisBetween(uploadStart,Clock::now()),bytes,geomPtr->arenaPage!=UINT32_MAX?"vertex-arena":geomPtr->transientCapacity?"vertex-transient":"vertex");
         }
-        const size_t bytes=native.bytes();
-        // Evict only the least recently used resource. Clearing the whole
-        // cache at128 entries reuploaded the opening level every frame.
-        while (!geometry_.empty() && geometryBytes_+bytes>256*1024*1024) {
-            auto oldest=std::min_element(geometry_.begin(),geometry_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
-            transientBuffers_.recycle(oldest->second.buffer,oldest->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
-            geometryBytes_-=oldest->second.bytes();geometry_.erase(oldest);
-        }
-        geometryBytes_+=bytes;++vertexUploads_;
-        if (storedUpload) frameUploadBytes_+=bytes;
-        it=geometry_.emplace(g.vertices.get(),std::move(native)).first;
-        if(!storedUpload)immediateVertices_.push_back(g.vertices.get());
-        noteWorstUpload(millisBetween(uploadStart,Clock::now()),bytes,it->second.transientCapacity?"vertex-transient":"vertex");
     }
-    it->second.used=++resourceUse_;
-    const auto& indices=g.indices->indices;
+    geomFast_[fastPtrHash(g.vertices.get(),kGeomFastShift)]={g.vertices.get(),geomPtr,geomPtr->ringGeneration};
+    lastGeomKey_=g.vertices.get();lastGeomVal_=geomPtr;
+    if(geometryBytes_>192u*1024u*1024u)geomPtr->used=++resourceUse_;
     const auto clipMask=draw.clipPlanes.enabledMask();
     if(clipMask)for(unsigned plane=0;plane<draw.clipPlanes.planes.size();++plane)
         if(clipMask&(1u<<plane))for(float coefficient:draw.clipPlanes.planes[plane])
             if(!std::isfinite(coefficient))return rejected(11);
     const unsigned userClip=clipMask?(draw.clipPlanes.cullOnly()?2u:1u):0u;
+    static const bool depthPositionOnly=std::getenv("DARK_FULL_DEPTH_VERTEX")==nullptr;
+    const bool positionOnly=depthPositionOnly && !userClip && !fragFound;
+    const unsigned rasterVariant=positionOnly?3u:userClip?userClip:fragFound?frag->rasterVariant:0u;
     WorldVertexShaderD3D11* shaderPtr = nullptr;
-    if (lastShaderValid_ && lastShaderUserClip_==userClip && draw.options == lastShaderOptions_) {
-        shaderPtr = lastShader_;
-    } else {
-        const auto key=shaderKey(draw.options,userClip);auto& shader=cacheEntry(shaders_,std::string_view(key.data(),key.size()));
+    for(const auto& m : shaderMemo_) {
+        if(m.valid && m.rasterVariant==rasterVariant && draw.options == m.options) {
+            shaderPtr = m.shader; break;
+        }
+    }
+    if(!shaderPtr) {
+        const auto key=shaderKey(draw.options,rasterVariant);auto& shader=cacheEntry(shaders_,std::string_view(key.data(),key.size()));
         if (!shader) {
-            shader=std::make_unique<WorldVertexShaderD3D11>(device_.Get(),draw.options,true,userClip);
+            shader=std::make_unique<WorldVertexShaderD3D11>(device_.Get(),draw.options,true,userClip,positionOnly,materialMask(rasterVariant));
             vertexShaderCompileCount_+=shader->compiled();
         }
         shaderPtr = shader.get();
-        lastShaderOptions_ = draw.options; lastShaderUserClip_ = userClip;
-        lastShader_ = shaderPtr; lastShaderValid_ = true;
+        auto& slot=shaderMemo_[shaderMemoCursor_&31u];
+        ++shaderMemoCursor_;
+        slot.options=draw.options;slot.rasterVariant=rasterVariant;slot.shader=shaderPtr;slot.valid=true;
     }
     timing(profileGeometry_);
     Native::setRenderSamplePhase(Native::RenderSamplePhase::constants);
-    if (!shaderPtr->bind(context_.Get(),draw.constants,{},&it->second.metadata.indexBounds,
-                      bindingsValid_ && boundVertex_==shaderPtr)) return rejected(10);
+    const bool useRing=constantRing_.enabled();
+    const uint64_t ringGenStart=useRing?constantRing_.generation():0;
+    ConstantRingBuffer::BatchGuard ringBatch(useRing?&constantRing_:nullptr,16384);
+    ConstantRingBuffer::Slice vsBindSlice{};
+    if (!shaderPtr->bind(context_.Get(),draw.constants,{},&geomPtr->metadata.indexBounds,
+                      bindingsValid_ && boundVertex_==shaderPtr,
+                      useRing?&constantRing_:nullptr,&vsBindSlice)) return rejected(10);
     boundVertex_=shaderPtr;
     timing(profileBinding_);
     Native::setRenderSamplePhase(Native::RenderSamplePhase::states);
@@ -2860,16 +3922,30 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
                 } else bounds={0,0,0,0};
             }
             viewportValues[1]=Prompts::promptQuadTransform(clip,
-                std::span<const uint16_t>(indices).subspan(g.firstIndex,count),bounds);
+                std::span<const uint16_t>(g.indices->indices).subspan(g.firstIndex,count),bounds);
         }
     }
-    if(!viewportUploaded_ || std::memcmp(uploadedViewport_.data(),viewportValues.data(),sizeof(uploadedViewport_))) {
-        updateConstants(context_.Get(),viewportConstants_.Get(),viewportValues.data(),sizeof(uploadedViewport_));
-        uploadedViewport_=viewportValues;viewportUploaded_=true;
+    bool needVsViewportBind=false;
+    if(useRing) {
+        if(!viewportUploaded_ || !vsViewportSlice_.valid(constantRing_.generation()) ||
+           !equalBytes32(uploadedViewport_.data(),viewportValues.data())) {
+            vsViewportSlice_=constantRing_.write(viewportValues.data(),sizeof(uploadedViewport_));
+            ++worldConstantUpdates;
+            uploadedViewport_=viewportValues;viewportUploaded_=true;vsViewportBound_=false;
+        }
+        needVsViewportBind=!bindingsValid_ || !vsViewportBound_;
+    } else {
+        if(!viewportUploaded_ || !equalBytes32(uploadedViewport_.data(),viewportValues.data())) {
+            updateConstants(context_.Get(),viewportConstants_.Get(),viewportValues.data(),sizeof(uploadedViewport_));
+            uploadedViewport_=viewportValues;viewportUploaded_=true;
+        }
+        if(!bindingsValid_) {
+            ID3D11Buffer* viewportBuffer=viewportConstants_.Get();context_->VSSetConstantBuffers(2,1,&viewportBuffer);
+        }
     }
     if(!bindingsValid_) {
-        ID3D11Buffer* viewportBuffer=viewportConstants_.Get();context_->VSSetConstantBuffers(2,1,&viewportBuffer);
         pixelBuffersBound_=false;clipBufferBound_=false;
+        psFragmentBound_=false;psScalesBound_=false;psAlphaBound_=false;vsViewportBound_=false;
     }
     if(userClip) {
         ClipConstants clipValues{};clipValues.control[0]=clipMask;
@@ -2892,39 +3968,94 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
             clipBufferBound_=true;
         }
     }
-    auto cachedIndex=indices_.find(g.indices.get());
+    idxPtr=validIdxPtr;
+    if(staleIdx) {
+        if(lastIdxKey_==g.indices.get()) {lastIdxKey_=nullptr;lastIdxVal_=nullptr;}
+        if(auto& e=idxFast_[fastPtrHash(g.indices.get(),kIdxFastShift)];e.key==g.indices.get())e={};
+        immediateIndicesMap_.erase(g.indices.get());
+    }
     Native::setRenderSamplePhase(Native::RenderSamplePhase::indices);
-    if(cachedIndex==indices_.end()) {
+    if(!idxPtr) {
+        const auto& indices=g.indices->indices;
         const size_t bytes=indices.size()*sizeof(uint16_t);
         if(bytes>UINT_MAX)return rejected(5);
-        const bool storedIndices = (g.indices->address != 0 || g.indices->id != 0);
         if (storedIndices && !budgetFor(bytes)) return rejected(12);
         const auto uploadStart=Clock::now();
-        Indices native;native.source=ownerOf(g.indices);native.maximum=*std::max_element(indices.begin(),indices.end());
+        Indices native;native.source=ownerOf(g.indices);native.indexSize=uint32_t(indices.size());
+        native.maximum=*std::max_element(indices.begin(),indices.end());
         native.eyeLayers=WorldEyeGlow::layeredIndices(indices);
-        D3D11_BUFFER_DESC ib{};ib.ByteWidth=UINT(bytes);ib.BindFlags=D3D11_BIND_INDEX_BUFFER;ib.Usage=D3D11_USAGE_IMMUTABLE;
-        if(!g.indices->address && !g.indices->id)
-            native.transientCapacity=transientBuffers_.upload(indices.data(),ib.ByteWidth,ib.BindFlags,native.buffer);
-        else {
-            D3D11_SUBRESOURCE_DATA data{indices.data(),0,0};check(device_->CreateBuffer(&ib,&data,&native.buffer),"world IB");
+        if(!storedIndices && ibRing_.enabled() && bytes<=ibRing_.maxSingleUpload()) {
+            const auto alloc=ibRing_.write(indices.data(),UINT(bytes),16);
+            native.rawBuffer=alloc.buffer;native.ibOffset=alloc.offset;native.ringGeneration=alloc.generation;
+            idxPtr=&immediateIndicesMap_.emplace(g.indices.get(),std::move(native)).first->second;
+            ++indexUploads_;
+            noteWorstUpload(millisBetween(uploadStart,Clock::now()),bytes,"index-ring");
+        } else {
+            StaticBufferArena::Allocation arenaAlloc{};
+            if(useStaticArena && storedIndices)
+                arenaAlloc=ibArena_.allocate(device_.Get(),context_.Get(),indices.data(),UINT(bytes));
+            if(arenaAlloc.buffer) {
+                native.rawBuffer=arenaAlloc.buffer;
+                native.ibOffset=0;
+                native.baseIndex=arenaAlloc.byteOffset/sizeof(uint16_t);
+                native.arenaPage=arenaAlloc.pageIndex;
+                native.arenaBytes=arenaAlloc.alignedBytes;
+            } else {
+                D3D11_BUFFER_DESC ib{};ib.ByteWidth=UINT(bytes);ib.BindFlags=D3D11_BIND_INDEX_BUFFER;ib.Usage=D3D11_USAGE_IMMUTABLE;
+                if(!storedIndices)
+                    native.transientCapacity=transientBuffers_.upload(indices.data(),ib.ByteWidth,ib.BindFlags,native.buffer);
+                else {
+                    D3D11_SUBRESOURCE_DATA data{indices.data(),0,0};check(device_->CreateBuffer(&ib,&data,&native.buffer),"world IB");
+                }
+                native.rawBuffer=native.buffer.Get();
+            }
+            const size_t allocationBytes=native.bytes();
+            while(!indices_.empty() && indexBytes_+allocationBytes>64*1024*1024) {
+                auto oldest=std::min_element(indices_.begin(),indices_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
+                if(lastIdxKey_==oldest->first) {lastIdxKey_=nullptr;lastIdxVal_=nullptr;}
+                if(auto& e=idxFast_[fastPtrHash(oldest->first,kIdxFastShift)];e.key==oldest->first)e={};
+                if(oldest->second.source && oldest->second.source->gpuIdxLink.owner==instanceId_) {
+                    oldest->second.source->gpuIdxLink.owner=0;oldest->second.source->gpuIdxLink.entry=nullptr;
+                }
+                if(oldest->second.arenaPage!=UINT32_MAX) {
+                    if(boundIB_==oldest->second.rawBuffer) {boundIB_=nullptr;boundIBOffset_=0;boundIBFormat_=DXGI_FORMAT_UNKNOWN;}
+                    ibArena_.release(oldest->second.arenaPage,oldest->second.arenaBytes);
+                } else {
+                    transientBuffers_.recycle(oldest->second.buffer,oldest->second.transientCapacity,D3D11_BIND_INDEX_BUFFER);
+                }
+                indexBytes_-=oldest->second.bytes();indices_.erase(oldest);++staticEvictionGen_;
+            }
+            const auto emplaced=indices_.emplace(g.indices.get(),std::move(native)).first;indexBytes_+=allocationBytes;++indexUploads_;
+            idxPtr=&emplaced->second;
+            if(emplaced->second.source) {
+                emplaced->second.source->gpuIdxLink.entry=idxPtr;
+                emplaced->second.source->gpuIdxLink.owner=instanceId_;
+            }
+            if(!storedIndices)immediateIndices_.push_back(g.indices.get());
+            if (storedIndices) frameUploadBytes_+=allocationBytes;
+            noteWorstUpload(millisBetween(uploadStart,Clock::now()),allocationBytes,idxPtr->arenaPage!=UINT32_MAX?"index-arena":idxPtr->transientCapacity?"index-transient":"index");
         }
-        const size_t allocationBytes=native.bytes();
-        while(!indices_.empty() && indexBytes_+allocationBytes>64*1024*1024) {
-            auto oldest=std::min_element(indices_.begin(),indices_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
-            transientBuffers_.recycle(oldest->second.buffer,oldest->second.transientCapacity,D3D11_BIND_INDEX_BUFFER);
-            indexBytes_-=oldest->second.bytes();indices_.erase(oldest);
-        }
-        cachedIndex=indices_.emplace(g.indices.get(),std::move(native)).first;indexBytes_+=allocationBytes;++indexUploads_;
-        if(!storedIndices)immediateIndices_.push_back(g.indices.get());
-        if (storedIndices) frameUploadBytes_+=allocationBytes;
-        noteWorstUpload(millisBetween(uploadStart,Clock::now()),allocationBytes,cachedIndex->second.transientCapacity?"index-transient":"index");
     }
-    cachedIndex->second.used=++resourceUse_;
+    idxFast_[fastPtrHash(g.indices.get(),kIdxFastShift)]={g.indices.get(),idxPtr,idxPtr->ringGeneration};
+    lastIdxKey_=g.indices.get();lastIdxVal_=idxPtr;
+    if(indexBytes_>48u*1024u*1024u)idxPtr->used=++resourceUse_;
     // Most complete immutable index buffers fit this vertex stream. Keep the
     // subset fallback for shared IBs whose other draws use a larger VB.
-    if(cachedIndex->second.maximum>=it->second.metadata.count)
-        for(size_t i=g.firstIndex;i<g.firstIndex+count;++i)
-            if(indices[i]>=it->second.metadata.count)return rejected(9);
+    if(idxPtr->maximum>=geomPtr->metadata.count) {
+        bool validSub=false,foundSub=false;
+        for(const auto& sr:idxPtr->subrangeMax_) {
+            if(sr.valid && sr.first==g.firstIndex && sr.count==count) {
+                foundSub=true;validSub=sr.maxIdx<geomPtr->metadata.count;break;
+            }
+        }
+        if(!foundSub) {
+            const auto& indices=g.indices->indices;
+            const uint16_t subMax=*std::max_element(indices.begin()+g.firstIndex,indices.begin()+g.firstIndex+count);
+            idxPtr->subrangeMax_[idxPtr->subrangeNext_++&15u]={g.firstIndex,count,subMax,true};
+            validSub=subMax<geomPtr->metadata.count;
+        }
+        if(!validSub)return rejected(9);
+    }
     Native::setRenderSamplePhase(Native::RenderSamplePhase::states);
     auto width=draw.viewport[0]+draw.viewport[2],height=draw.viewport[1]+draw.viewport[3];
     // Allocation history can leave the two attachments at different extents.
@@ -2968,7 +4099,13 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     auto* depth=depthSurface?depthSurface->depth.Get():nullptr;
     ID3D11RenderTargetView* color=colorSurface?colorSurface->color.Get():nullptr;
     if(!bindingsValid_ || boundColor_!=color || boundDepth_!=depth) {
-        boundViews_.fill(nullptr);context_->PSSetShaderResources(0,16,boundViews_.data());
+        if(!bindingsValid_) {
+            boundViews_.fill(nullptr);context_->PSSetShaderResources(0,16,boundViews_.data());
+        } else {
+            unsigned first=16,last=0;
+            for(unsigned i=0;i<16;++i)if(boundViews_[i]) {if(first==16)first=i;last=i;boundViews_[i]=nullptr;}
+            if(first<16)context_->PSSetShaderResources(first,last-first+1,boundViews_.data()+first);
+        }
         context_->OMSetRenderTargets(color?1:0,color?&color:nullptr,depth);
         boundColor_=color;boundDepth_=depth;
     }
@@ -2986,6 +4123,8 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
         // DepthEnable is false; DV5 needs those writes to mask its second pass.
         D3D11_DEPTH_STENCIL_DESC ds{};ds.DepthEnable=(flags&6)!=0;ds.DepthWriteMask=(flags&4)?D3D11_DEPTH_WRITE_MASK_ALL:D3D11_DEPTH_WRITE_MASK_ZERO;
         ds.DepthFunc=(flags&2)?WorldRenderState::depthComparison(a[96]):D3D11_COMPARISON_ALWAYS;
+        if(ds.DepthEnable && ds.DepthFunc==D3D11_COMPARISON_EQUAL && !(flags&0x40000))
+            ds.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;
         ds.StencilEnable=(flags&0x4000)!=0;ds.StencilReadMask=a[125];ds.StencilWriteMask=a[126];
         ds.FrontFace=WorldRenderState::stencilFace(a+120);ds.BackFace=(flags&0x80)?WorldRenderState::stencilFace(a+122):ds.FrontFace;
         if(depthStates_.size()>512)depthStates_.clear();
@@ -3042,57 +4181,283 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     if(!bindingsValid_ || boundRaster_!=rasterState) {context_->RSSetState(rasterState);boundRaster_=rasterState;}
     const auto leftTop=word(a+112),rightBottom=word(a+116);
     D3D11_RECT rect{LONG((leftTop&65535)*scale_),LONG((leftTop>>16)*scale_),LONG((rightBottom&65535)*scale_),LONG((rightBottom>>16)*scale_)};
-    if(!bindingsValid_ || std::memcmp(&boundScissor_,&rect,sizeof(rect))) {context_->RSSetScissorRects(1,&rect);boundScissor_=rect;}
+    if(!bindingsValid_ || !equalBytes16(&boundScissor_,&rect)) {context_->RSSetScissorRects(1,&rect);boundScissor_=rect;}
     D3D11_VIEWPORT viewport{float(draw.viewport[0]*scale_),float(draw.viewport[1]*scale_),float(draw.viewport[2]*scale_),float(draw.viewport[3]*scale_),0,1};
     if(!bindingsValid_ || std::memcmp(&boundViewport_,&viewport,sizeof(viewport))) {context_->RSSetViewports(1,&viewport);boundViewport_=viewport;}
-    auto* pixel=!fragFound?nullptr:frag->shader.Get();
+    // Intel Gen9.5 D3D11 drivers can drop depth-only, depth-write-disabled
+    // draws (e.g. DepthFunc=ALWAYS) when no pixel shader is bound, causing
+    // active D3D11_QUERY_OCCLUSION queries to report zero samples. Binding a
+    // zero-output pixel shader preserves hardware occlusion counting without
+    // writing color or altering depth/stencil behavior.
+    const unsigned alphaFunction=(flags&1)?8u:unsigned(a[97]);
+    const bool useOpaque=fragFound && alphaFunction==8u && frag->opaqueShader && !draw.screenFog;
+    const bool additiveRgbOnly=stateMemo_.blend.RenderTarget[0].BlendEnable &&
+        stateMemo_.blend.RenderTarget[0].SrcBlend==D3D11_BLEND_ONE &&
+        stateMemo_.blend.RenderTarget[0].DestBlend==D3D11_BLEND_ONE &&
+        stateMemo_.blend.RenderTarget[0].BlendOp==D3D11_BLEND_OP_ADD &&
+        colorWriteMask==7u && !activeHistogram_.source;
+    const auto keepsStencil=[](const D3D11_DEPTH_STENCILOP_DESC& face) {
+        return face.StencilFailOp==D3D11_STENCIL_OP_KEEP && face.StencilDepthFailOp==D3D11_STENCIL_OP_KEEP &&
+            face.StencilPassOp==D3D11_STENCIL_OP_KEEP;
+    };
+    const bool useFastUnit=useOpaque && !anyNonZeroExponent && frag->fastUnitShader &&
+        (!frag->fastUnitRequiresAdditiveRgb || additiveRgbOnly) &&
+        (!frag->distanceLimitedLight || (ds.DepthWriteMask==D3D11_DEPTH_WRITE_MASK_ZERO &&
+            (!ds.StencilEnable || !ds.StencilWriteMask || (keepsStencil(ds.FrontFace) && keepsStencil(ds.BackFace)))));
+    auto* pixel=!fragFound?((activeHistogram_.source && activeHistogram_.query)?occlusionNullPixel_.Get():nullptr):
+        (useFastUnit?frag->fastUnitShader.Get():useOpaque?frag->opaqueShader.Get():frag->shader.Get());
     if(!bindingsValid_ || boundPixel_!=pixel) {context_->PSSetShader(pixel,nullptr,0);boundPixel_=pixel;}
+    static constexpr std::array<Native::EngineVector,16> kUnitScales=[]{
+        std::array<Native::EngineVector,16> u{};
+        for(auto& v:u)v={1.0f,1.0f,1.0f,1.0f};
+        return u;
+    }();
     if(fragFound) {
         struct AlphaTest {uint32_t function;float reference;uint32_t eyeFade;float eyeProjection;Native::EngineVector eyeRay;};
-        const float eye=eyeProjection(draw,g);
+        const float eye=(fragFeatures&kFeatEyeGlow)?eyeProjection(draw,g):0.0f;
         const auto ray=eye?WorldEyeGlow::ray(draw,scale_):Native::EngineVector{};
-        const AlphaTest alpha{(flags&1)?8u:unsigned(a[97]),float((unsigned(a[98])<<8)|a[99])/255.0f,
+        const AlphaTest alpha{alphaFunction,alphaFunction==8u?0.0f:float((unsigned(a[98])<<8)|a[99])/255.0f,
             unsigned(eye!=0)|(ray[0]!=0?2u:0u),eye?eye:1.0f,ray};
         boundEyeProjection_=eye;
         static_assert(sizeof(alpha)==sizeof(uploadedAlpha_));
-        if(!pixelConstantsUploaded_ || std::memcmp(uploadedAlpha_.data(),&alpha,sizeof(alpha))) {
-            updateConstants(context_.Get(),alphaTestConstants_.Get(),&alpha,sizeof(alpha));
-            std::memcpy(uploadedAlpha_.data(),&alpha,sizeof(alpha));
+        unsigned fragBlocks=frag->fragmentConstantBlocks;
+        if(useRing) {
+            if(!useOpaque) {
+                if(!pixelConstantsUploaded_ || !psAlphaSlice_.valid(constantRing_.generation()) ||
+                   !equalBytes32(uploadedAlpha_.data(),&alpha)) {
+                    psAlphaSlice_=constantRing_.write(&alpha,sizeof(alpha));
+                    ++worldConstantUpdates;
+                    std::memcpy(uploadedAlpha_.data(),&alpha,sizeof(alpha));
+                    psAlphaBound_=false;
+                }
+            }
+            const auto materialColor=(bloom_ && (fragFeatures&kFeatDarknessArm))?
+                darknessArmBloomColor(draw,bloom_):draw.fragmentConstants[0];
+            const auto& fragmentConstants=draw.fragmentConstants;
+            if(fragBlocks>0) {
+                const size_t copyCount=(std::min)(size_t(fragBlocks)*16u,fragmentConstants.size());
+                bool dirtyFrag=!pixelConstantsUploaded_ || fragBlocks>uploadedFragmentBlocks_ ||
+                    !psFragmentSlice_.valid(constantRing_.generation()) ||
+                    !equalBytes16(&uploadedFragment_[0],&materialColor);
+                if(!dirtyFrag && copyCount>1u) {
+                    if(!hasAtlasMax || copyCount<=4u) {
+                        dirtyFrag=!equalVectorsSimd(uploadedFragment_.data()+1,fragmentConstants.data()+1,unsigned(copyCount-1u));
+                    } else {
+                        dirtyFrag=!equalVectorsSimd(uploadedFragment_.data()+1,fragmentConstants.data()+1,3u) ||
+                                  !equalBytes16(&uploadedFragment_[4],&atlasMax) ||
+                                  (copyCount>5u && !equalVectorsSimd(uploadedFragment_.data()+5,fragmentConstants.data()+5,unsigned(copyCount-5u)));
+                    }
+                }
+                if(dirtyFrag) {
+                    std::copy_n(fragmentConstants.begin(),copyCount,uploadedFragment_.begin());
+                    if(size_t(fragBlocks)*16u>copyCount)
+                        std::fill(uploadedFragment_.begin()+copyCount,uploadedFragment_.begin()+size_t(fragBlocks)*16u,Native::EngineVector{});
+                    uploadedFragment_[0]=materialColor;
+                    if(hasAtlasMax && copyCount>4u)uploadedFragment_[4]=atlasMax;
+                    uploadedFragmentBlocks_=fragBlocks;
+                    psFragmentSlice_=constantRing_.write(uploadedFragment_.data(),fragBlocks*256u);
+                    ++worldConstantUpdates;
+                    psFragmentBound_=false;
+                }
+            }
+            if(!useFastUnit) {
+                if(!anyNonZeroExponent) {
+                    if(!psUnitScalesSlice_.valid(constantRing_.generation())) {
+                        psUnitScalesSlice_=constantRing_.write(kUnitScales.data(),sizeof(kUnitScales));
+                        ++worldConstantUpdates;
+                        uploadedScales_=kUnitScales;
+                    }
+                    if(!psScalesIsUnit_ || !psScalesSlice_.valid(constantRing_.generation()) ||
+                       psScalesSlice_.firstConstant!=psUnitScalesSlice_.firstConstant) {
+                        psScalesSlice_=psUnitScalesSlice_;
+                        psScalesIsUnit_=true;
+                        psScalesBound_=false;
+                    }
+                } else if(!pixelConstantsUploaded_ || !psScalesSlice_.valid(constantRing_.generation()) ||
+                          psScalesIsUnit_ ||
+                          std::memcmp(uploadedScales_.data(),scales.data(),sizeof(scales))) {
+                    psScalesSlice_=constantRing_.write(scales.data(),sizeof(scales));
+                    ++worldConstantUpdates;
+                    uploadedScales_=scales;
+                    psScalesIsUnit_=false;
+                    psScalesBound_=false;
+                }
+            }
+            if(constantRing_.generation()!=ringGenStart) {
+                // Rare wrap (once per ~16 MiB): refresh any slice checked before DISCARD.
+                const uint64_t gen=constantRing_.generation();
+                if(!vsBindSlice.valid(gen)) {
+                    shaderPtr->bind(context_.Get(),draw.constants,{},&geomPtr->metadata.indexBounds,
+                                    true,&constantRing_,&vsBindSlice);
+                }
+                if(!vsViewportSlice_.valid(gen)) {
+                    vsViewportSlice_=constantRing_.write(viewportValues.data(),sizeof(uploadedViewport_));
+                    ++worldConstantUpdates;
+                    vsViewportBound_=false;
+                    needVsViewportBind=true;
+                }
+                if(!useOpaque && !psAlphaSlice_.valid(gen)) {
+                    psAlphaSlice_=constantRing_.write(&alpha,sizeof(alpha));
+                    ++worldConstantUpdates;
+                    psAlphaBound_=false;
+                }
+                if(fragBlocks>0 && !psFragmentSlice_.valid(gen)) {
+                    psFragmentSlice_=constantRing_.write(uploadedFragment_.data(),fragBlocks*256u);
+                    ++worldConstantUpdates;
+                    psFragmentBound_=false;
+                }
+                if(!useFastUnit && !psScalesSlice_.valid(gen)) {
+                    if(!anyNonZeroExponent) {
+                        if(!psUnitScalesSlice_.valid(gen)) {
+                            psUnitScalesSlice_=constantRing_.write(kUnitScales.data(),sizeof(kUnitScales));
+                            ++worldConstantUpdates;
+                        }
+                        psScalesSlice_=psUnitScalesSlice_;
+                        psScalesIsUnit_=true;
+                    } else {
+                        psScalesSlice_=constantRing_.write(scales.data(),sizeof(scales));
+                        ++worldConstantUpdates;
+                        psScalesIsUnit_=false;
+                    }
+                    psScalesBound_=false;
+                }
+            }
+            ringBatch.finish();
+            if(vsBindSlice.numConstants!=0)constantRing_.bindVS(0,vsBindSlice);
+            if(needVsViewportBind || !vsViewportBound_) {
+                constantRing_.bindVS(2,vsViewportSlice_);vsViewportBound_=true;
+            }
+            const bool want0=(fragBlocks>0) && !psFragmentBound_;
+            const bool want1=!useFastUnit && !psScalesBound_;
+            const bool want2=!useOpaque && !psAlphaBound_;
+            if(want0 || want1 || want2) {
+                const UINT firstC[3]{psFragmentSlice_.firstConstant,psScalesSlice_.firstConstant,psAlphaSlice_.firstConstant};
+                const UINT numC[3]{psFragmentSlice_.numConstants,psScalesSlice_.numConstants,psAlphaSlice_.numConstants};
+                const bool slotValid[3]{
+                    fragBlocks>0 && psFragmentSlice_.valid(constantRing_.generation()),
+                    !useFastUnit && psScalesSlice_.valid(constantRing_.generation()),
+                    !useOpaque && psAlphaSlice_.valid(constantRing_.generation())
+                };
+                const unsigned first=want0?0u:(want1?1u:2u);
+                const unsigned last=want2?2u:(want1?1u:0u);
+                bool contiguous=true;
+                for(unsigned s=first;s<=last;++s)contiguous&=slotValid[s];
+                if(contiguous) {
+                    constantRing_.bindPSRange(first,last-first+1u,firstC+first,numC+first);
+                    for(unsigned s=first;s<=last;++s) {
+                        if(s==0)psFragmentBound_=true;else if(s==1)psScalesBound_=true;else psAlphaBound_=true;
+                    }
+                } else {
+                    if(want0) {constantRing_.bindPS(0,psFragmentSlice_);psFragmentBound_=true;}
+                    if(want1) {constantRing_.bindPS(1,psScalesSlice_);psScalesBound_=true;}
+                    if(want2) {constantRing_.bindPS(2,psAlphaSlice_);psAlphaBound_=true;}
+                }
+            }
+        } else {
+            if(!pixelConstantsUploaded_ || !equalBytes32(uploadedAlpha_.data(),&alpha)) {
+                updateConstants(context_.Get(),alphaTestConstants_.Get(),&alpha,sizeof(alpha));
+                std::memcpy(uploadedAlpha_.data(),&alpha,sizeof(alpha));
+            }
+            const auto materialColor=(bloom_ && (fragFeatures&kFeatDarknessArm))?
+                darknessArmBloomColor(draw,bloom_):draw.fragmentConstants[0];
+            const auto& fragmentConstants=draw.fragmentConstants;
+            bool dirtyNonRing=!pixelConstantsUploaded_ || !equalBytes16(&uploadedFragment_[0],&materialColor);
+            if(!dirtyNonRing) {
+                if(!hasAtlasMax) {
+                    dirtyNonRing=!equalVectorsSimd(uploadedFragment_.data()+1,fragmentConstants.data()+1,255u);
+                } else {
+                    dirtyNonRing=!equalVectorsSimd(uploadedFragment_.data()+1,fragmentConstants.data()+1,3u) ||
+                                 !equalBytes16(&uploadedFragment_[4],&atlasMax) ||
+                                 !equalVectorsSimd(uploadedFragment_.data()+5,fragmentConstants.data()+5,251u);
+                }
+            }
+            if(dirtyNonRing) {
+                std::copy(fragmentConstants.begin(),fragmentConstants.end(),uploadedFragment_.begin());
+                uploadedFragment_[0]=materialColor;
+                if(hasAtlasMax)uploadedFragment_[4]=atlasMax;
+                updateConstants(context_.Get(),fragmentConstants_.Get(),uploadedFragment_.data(),sizeof(uploadedFragment_));
+            }
+            if(!anyNonZeroExponent)scales=kUnitScales;
+            if(!pixelConstantsUploaded_ || std::memcmp(uploadedScales_.data(),scales.data(),sizeof(scales))) {
+                updateConstants(context_.Get(),textureScales_.Get(),scales.data(),sizeof(scales));
+                uploadedScales_=scales;
+            }
         }
-        const auto materialColor=darknessArmBloomColor(draw,bloom_);
-        const auto& fragmentConstants=atlasFragmentConstants?*atlasFragmentConstants:draw.fragmentConstants;
-        if(!pixelConstantsUploaded_ || std::memcmp(&uploadedFragment_[0],&materialColor,sizeof(materialColor)) ||
-           std::memcmp(uploadedFragment_.data()+1,fragmentConstants.data()+1,
-               sizeof(fragmentConstants)-sizeof(materialColor))) {
-            // Captured decals can supply more than16 fragment vectors. The remaining
-            // bank is permanently zero; don't rebuild/compare it every draw.
-            std::copy(fragmentConstants.begin(),fragmentConstants.end(),uploadedFragment_.begin());
-            uploadedFragment_[0]=materialColor;
-            updateConstants(context_.Get(),fragmentConstants_.Get(),uploadedFragment_.data(),sizeof(uploadedFragment_));
-        }
-        if(!pixelConstantsUploaded_ || std::memcmp(uploadedScales_.data(),scales.data(),sizeof(scales))) {
-            updateConstants(context_.Get(),textureScales_.Get(),scales.data(),sizeof(scales));
-            uploadedScales_=scales;
-        }
-        if(!pixelConstantsUploaded_ || std::memcmp(uploadedColorLookup_.data(),&colorLookup,sizeof(colorLookup))) {
+        if(!pixelConstantsUploaded_ || !equalBytes16(uploadedColorLookup_.data(),&colorLookup)) {
             updateConstants(context_.Get(),colorLookupConstants_.Get(),&colorLookup,sizeof(colorLookup));
             std::memcpy(uploadedColorLookup_.data(),&colorLookup,sizeof(colorLookup));
         }
-        if(!pixelConstantsUploaded_ || std::memcmp(uploadedBloom_.data(),&bloomControl,sizeof(bloomControl))) {
+        if(!pixelConstantsUploaded_ || !equalBytes16(uploadedBloom_.data(),&bloomControl)) {
             updateConstants(context_.Get(),bloomConstants_.Get(),&bloomControl,sizeof(bloomControl));
             std::memcpy(uploadedBloom_.data(),&bloomControl,sizeof(bloomControl));
         }
-        if(!pixelConstantsUploaded_ || std::memcmp(uploadedShadow_.data(),&shadowControl,sizeof(shadowControl))) {
+        if(!pixelConstantsUploaded_ || !equalBytes16(uploadedShadow_.data(),&shadowControl)) {
             updateConstants(context_.Get(),shadowConstants_.Get(),&shadowControl,sizeof(shadowControl));
             std::memcpy(uploadedShadow_.data(),&shadowControl,sizeof(shadowControl));
         }
         pixelConstantsUploaded_=true;
         if(!pixelBuffersBound_) {
-            ID3D11Buffer* buffers[]{fragmentConstants_.Get(),textureScales_.Get(),alphaTestConstants_.Get(),colorLookupConstants_.Get(),bloomConstants_.Get(),shadowConstants_.Get()};
-            context_->PSSetConstantBuffers(0,6,buffers);pixelBuffersBound_=true;
+            if(useRing) {
+                ID3D11Buffer* tailBuffers[]{colorLookupConstants_.Get(),bloomConstants_.Get(),shadowConstants_.Get()};
+                context_->PSSetConstantBuffers(3,3,tailBuffers);
+            } else {
+                ID3D11Buffer* buffers[]{fragmentConstants_.Get(),textureScales_.Get(),alphaTestConstants_.Get(),colorLookupConstants_.Get(),bloomConstants_.Get(),shadowConstants_.Get()};
+                context_->PSSetConstantBuffers(0,6,buffers);
+            }
+            pixelBuffersBound_=true;
         }
-        if(!bindingsValid_ || boundViews_!=views) {context_->PSSetShaderResources(0,16,views.data());boundViews_=views;}
-        if(!bindingsValid_ || boundSamplers_!=samplers) {context_->PSSetSamplers(0,16,samplers.data());boundSamplers_=samplers;}
+        if(!bindingsValid_) {
+            context_->PSSetShaderResources(0,16,views.data());boundViews_=views;
+            context_->PSSetSamplers(0,16,samplers.data());boundSamplers_=samplers;
+        } else {
+            uint16_t dirtySrv=0,dirtySmp=0;
+            for(unsigned texMask=frag->textures;texMask;texMask&=texMask-1) {
+                const unsigned i=unsigned(std::countr_zero(texMask));
+                if(boundViews_[i]!=views[i]) {boundViews_[i]=views[i];dirtySrv|=uint16_t(1u<<i);}
+                if(boundSamplers_[i]!=samplers[i]) {boundSamplers_[i]=samplers[i];dirtySmp|=uint16_t(1u<<i);}
+            }
+            auto flushDirtySlotRuns=[](uint16_t mask,auto&& emit) {
+                while(mask) {
+                    const unsigned start=unsigned(std::countr_zero(mask));
+                    unsigned end=start;
+                    while(end<15u) {
+                        const uint32_t rest=uint32_t(mask)>>(end+1u);
+                        if(!rest)break;
+                        const unsigned gap=unsigned(std::countr_zero(rest));
+                        if(gap>=4u)break;
+                        end+=1u+gap;
+                    }
+                    const uint32_t keep=(end<15u)?(~((1u<<(end+1u))-1u)):0u;
+                    mask=uint16_t(mask&keep);
+                    emit(start,end-start+1u);
+                }
+            };
+            flushDirtySlotRuns(dirtySrv,[&](unsigned first,unsigned count) {
+                context_->PSSetShaderResources(first,count,boundViews_.data()+first);
+            });
+            flushDirtySlotRuns(dirtySmp,[&](unsigned first,unsigned count) {
+                context_->PSSetSamplers(first,count,boundSamplers_.data()+first);
+            });
+        }
+    } else {
+        if(useRing) {
+            if(constantRing_.generation()!=ringGenStart) {
+                const uint64_t gen=constantRing_.generation();
+                if(!vsBindSlice.valid(gen)) {
+                    shaderPtr->bind(context_.Get(),draw.constants,{},&geomPtr->metadata.indexBounds,
+                                    true,&constantRing_,&vsBindSlice);
+                }
+                if(!vsViewportSlice_.valid(gen)) {
+                    vsViewportSlice_=constantRing_.write(viewportValues.data(),sizeof(uploadedViewport_));
+                    ++worldConstantUpdates;
+                    vsViewportBound_=false;
+                    needVsViewportBind=true;
+                }
+            }
+            ringBatch.finish();
+            if(vsBindSlice.numConstants!=0)constantRing_.bindVS(0,vsBindSlice);
+            if(needVsViewportBind || !vsViewportBound_) {constantRing_.bindVS(2,vsViewportSlice_);vsViewportBound_=true;}
+        }
     }
     // Opt-in, bounded inspection of the actual context bindings. Captured
     // guest samplers alone cannot establish which filtering reached a draw.
@@ -3120,13 +4485,28 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
                 unsigned((captureResolvedMask&(1u<<slot))!=0));
         }
     }
-    ID3D11Buffer* vb=it->second.buffer.Get();UINT stride=sizeof(Native::WorldVertex),offset=0;
-    if(!bindingsValid_ || boundVB_!=vb) {context_->IASetVertexBuffers(0,1,&vb,&stride,&offset);boundVB_=vb;}
-    auto* ib=cachedIndex->second.buffer.Get();
-    if(!bindingsValid_ || boundIB_!=ib) {context_->IASetIndexBuffer(ib,DXGI_FORMAT_R16_UINT,0);boundIB_=ib;}
+    static const bool fogVerifyMode=[]{const char* value=std::getenv("DARK_SCREEN_FOG_VERIFY");return value && *value=='1';}();
+    const bool fogVerify=(draw.screenFog&4)!=0 && !fogVerifyReplay_;
+    static constexpr std::array<Native::EngineVector,1> identityQuad{Native::EngineVector{1,0,0,0}};
+    const bool canDefer=deferOut!=nullptr && repeatShortPath==1 && !draw.screenFog && !fogVerify && !fogVerifyOpen_ &&
+        !fogVerifyMode && !promptSlots && !diagnostics_ && !inspectFrame_ && !captureFrame_ &&
+        !(fragFeatures&kFeatEyeGlow) && (count%3u)==0 &&
+        !((fragFeatures&kFeatGaussClamped) && (draw.viewport[2]%8 || draw.viewport[3]%8)) &&
+        !std::memcmp(&viewportValues[1],identityQuad.data(),sizeof(identityQuad)) &&
+        (!hasColor || !colorWriteMask || (blurRectEmpty(colorSurface->logicalBlurRegion) &&
+         !((fragFeatures&kFeatGaussClamped) && bloomControl.snap)));
     if(!bindingsValid_) {
         context_->GSSetShader(nullptr,nullptr,0);context_->HSSetShader(nullptr,nullptr,0);context_->DSSetShader(nullptr,nullptr,0);
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    }
+    ID3D11Buffer* vb=geomPtr->rawBuffer;UINT offset=geomPtr->vbOffset;
+    auto* ib=idxPtr->rawBuffer;UINT ibOffset=idxPtr->ibOffset;
+    if(!canDefer) {
+        bindWorldVertices(vb,offset);
+        if(!bindingsValid_ || boundIB_!=ib || boundIBOffset_!=ibOffset || boundIBFormat_!=DXGI_FORMAT_R16_UINT) {
+            context_->IASetIndexBuffer(ib,DXGI_FORMAT_R16_UINT,ibOffset);
+            boundIB_=ib;boundIBOffset_=ibOffset;boundIBFormat_=DXGI_FORMAT_R16_UINT;
+        }
     }
     // Task-54 bounded smoke evidence. Explicit-inspection only: the
     // inspectFrame_ gate skips all hashing/allocation/logging on normal
@@ -3179,16 +4559,39 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     if(measure)context_->Begin(queries_[material].Get());
     // Screen-space depth fog: this draw stands for its whole run. If the pass
     // cannot be set up, its own geometry is still drawn as captured.
-    static const bool fogVerifyMode=[]{const char* value=std::getenv("DARK_SCREEN_FOG_VERIFY");return value && *value=='1';}();
     if(fogVerifyMode && !fogVerifyReplay_) {
         const bool fogDraw=color && draw.fragmentName=="XREngine_DepthFog";
         if(fogDraw && !fogVerifyOpen_)beginFogVerify(draw);
         fogVerifyOpen_=fogDraw;
         if(fogDraw && fogVerifySampled_ && draw.fogVerifyStay && !(draw.screenFog&4) && fogVerifyStay_.size()<4096)fogVerifyStay_.push_back(draw);
     }
-    const bool fogVerify=(draw.screenFog&4)!=0 && !fogVerifyReplay_;
+    const GpuPassBucket drawBucket=(draw.material==Native::WorldMaterial::depth || colorWriteMask==0)
+        ?GpuPassBucket::DepthPrepass:(fragFound?frag->bucket:GpuPassBucket::OtherWorld);
+    lastDrawBucket_=drawBucket;
+    if(gpuPassProfiler_.active() && drawBucket==GpuPassBucket::DepthPrepass) {
+        if(draw.material==Native::WorldMaterial::depth) {
+            if(fragFound)++depthPrepassProfile_.depthMatWithFrag;
+            else ++depthPrepassProfile_.depthMatNoFrag;
+        } else {
+            if(!fragFound)++depthPrepassProfile_.colorMask0NoFrag;
+            else if(alphaFunction==8u && !stateMemo_.blend.AlphaToCoverageEnable && !draw.screenFog && !frag->hasShaderDiscard) {
+                ++depthPrepassProfile_.colorMask0FragOpaque;
+                ++colorMask0FragNames_[draw.fragmentName];
+            } else {
+                ++depthPrepassProfile_.colorMask0FragAlphaOrClip;
+            }
+            if(ds.StencilEnable)++depthPrepassProfile_.colorMask0Stencil;
+            if(activeHistogram_.source && activeHistogram_.query)++depthPrepassProfile_.colorMask0Hist;
+        }
+    }
     bool screenFog=draw.screenFog && !fogVerify && drawScreenFog(draw,fragmentFlags,ds,a[124],raster,color,false);
-    if(!screenFog)context_->DrawIndexed(count,g.firstIndex,0);
+    if(!screenFog && !canDefer) {
+        if(gpuPassProfiler_.sampling()) {
+            gpuPassProfiler_.enterBucket(drawBucket,1);
+            if(drawBucket==GpuPassBucket::OtherWorld)gpuPassProfiler_.noteOtherWorld(effectiveView,1);
+        }
+        context_->DrawIndexed(count,idxPtr->baseIndex+g.firstIndex,geomPtr->baseVertex);
+    }
     if(fogVerify) {
         if(fogVerifySampled_ && color) {
             finishFogVerify(draw,fragmentFlags,ds,a[124],raster,color);
@@ -3199,8 +4602,12 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     if(measure) {context_->End(queries_[material].Get());queryPending_[material]=true;queryOrdinals_[material]=ordinal;}
     if(hasColor) {
         auto& output=*colorSurface;output.resolveDirty=bool(output.multisample);
+        if(colorWriteMask || screenFog) {
+            output.cleanColor=false;
+            if(motionMapSkipped_ && colorKey==motionMapColorKey_)motionMapSkipped_=false;
+        }
         if(colorWriteMask &&
-           (!blurRectEmpty(output.logicalBlurRegion) || (fragmentName=="XREngine_GaussClamped" && bloomControl.snap))) {
+           (!blurRectEmpty(output.logicalBlurRegion) || ((fragFeatures&kFeatGaussClamped) && bloomControl.snap))) {
             // Prompt replacement can enlarge the rasterized quad. Its original
             // geometry bounds are no longer a conservative write footprint.
             const auto* quad=viewportValues[1][3]!=0?nullptr:checkedPostQuad();
@@ -3211,13 +4618,21 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
             invalidateBlurRect(output.logicalBlurRegion,written);
             // Repeated logical cells require full color writes, an affine flat
             // quad and no conditional coverage, blending, bias or user clipping.
-            if(quad && fragmentName=="XREngine_GaussClamped" && bloomControl.snap &&
+            if(quad && (fragFeatures&kFeatGaussClamped) && bloomControl.snap &&
                !(flags&(1u|6u|8u|0x800u|0x4000u|0x40000u)) && a[97]==8 &&
                colorWriteMask==15 && !blurRectEmpty(written))
                 output.logicalBlurRegion=written;
         }
     }
-    if(depth) {auto& output=*depthSurface;output.resolveDirty=output.stencilDirty=bool(output.multisample);}
+    if(depth) {
+        auto& output=*depthSurface;
+        const bool wroteDepth=ds.DepthWriteMask!=D3D11_DEPTH_WRITE_MASK_ZERO;
+        const bool wroteStencil=(ds.StencilEnable && ds.StencilWriteMask!=0) || screenFog;
+        if(wroteDepth)output.cleanDepth=false;
+        if(wroteStencil)output.cleanStencil=false;
+        output.resolveDirty|=bool(output.multisample) && wroteDepth;
+        output.stencilDirty|=bool(output.multisample) && wroteStencil;
+    }
     if(otherWorldPass)captureOtherWorldDraw(draw,command,smokeOrdinal,otherWorldPass,true);
     if(captureFinal)captureFinalCompositeDraw(draw,command,smokeOrdinal,true);
     if(captureReflection)captureReflectionDraw(draw,command,smokeOrdinal,reflectionPass,true);
@@ -3256,20 +4671,440 @@ bool WorldRendererD3D11::draw(const Native::WorldDraw& draw,const Native::WorldG
     // Next: a repeat of this WorldDraw needs only its geometry, unless this
     // draw depended on its geometry beyond the buffers (prompt quad, blur
     // footprint) or left bindings stale (fog).
-    static constexpr std::array<Native::EngineVector,1> identityQuad{Native::EngineVector{1,0,0,0}};
     // A later element may be a quad even when this anchor was a triangle.
     // Substituted prompts must prepare their own geometry-dependent transform.
     if(repeatShortPath && bindingsValid_ && !promptSlots && !screenFog && !fogVerify && !fogVerifyOpen_ && !measure && !inspectLighting &&
        // An unmatched anchor may be followed by an atlas quad, or vice versa.
        // Reclassify both directions, including scale1 where bloomSnap is off.
-       !(fragmentName=="XREngine_GaussClamped" && (draw.viewport[2]%8 || draw.viewport[3]%8)) &&
-       !inspectFrame_ && !captureFrame_ && !std::memcmp(&viewportValues[1],identityQuad.data(),sizeof(identityQuad)) &&
+       !((fragFeatures&kFeatGaussClamped) && (draw.viewport[2]%8 || draw.viewport[3]%8)) &&
+       !inspectFrame_ && !captureFrame_ && equalBytes16(&viewportValues[1],identityQuad.data()) &&
        (!hasColor || !colorWriteMask || (blurRectEmpty(colorSurface->logicalBlurRegion) &&
-        !(fragmentName=="XREngine_GaussClamped" && bloomControl.snap)))) {
+        !((fragFeatures&kFeatGaussClamped) && bloomControl.snap)))) {
         shortPathDraw_=&draw;shortPathFormats_=g.vertices->formats;
+        shortPathBucket_=drawBucket;
+        shortPathEyeGlow_=(fragFeatures&kFeatEyeGlow)!=0;
+    }
+    if(canDefer) {
+        const bool isStatic=geomPtr->ringGeneration==0 && idxPtr->ringGeneration==0 &&
+            (g.vertices->address || g.vertices->id) && (g.indices->address || g.indices->id);
+        *deferOut={true,isStatic,vb,offset,geomPtr->baseVertex,ib,ibOffset,
+                   idxPtr->baseIndex+g.firstIndex,count,g.indices->indices.data()+g.firstIndex};
     }
     timing(profileSubmit_);++profileDraws_;++workTotals_.draws;
     Native::recordWorldSubmission(draw.material);return true;
+}
+void WorldRendererD3D11::resetRunBatchCache() noexcept {
+    if(batchIbArena_.owns(boundIB_)) {
+        boundIB_=nullptr;boundIBOffset_=0;boundIBFormat_=DXGI_FORMAT_UNKNOWN;
+    }
+    batchIbArena_.clear();
+    std::fill(runCacheBuckets_.begin(),runCacheBuckets_.end(),RunCacheBucket{});
+    runKeyPool_.clear();
+    runCallPool_.clear();
+    runCacheEvictionGen_=staticEvictionGen_;
+    batchIbArenaFullMisses_=0;
+    ++runCacheResets_;
+}
+bool WorldRendererD3D11::drawWorldRun(const Native::WorldDraw& draw,const Native::WorldGeometry* anchorRepeat,
+                                      const SimpleMesh* repeats,size_t repeatCount,bool anchorContinues) {
+    auto logReject=[&](const Native::WorldDraw& d) {
+        static unsigned failures=0;
+        if(failures++<20)
+            std::fprintf(stderr,"[EngineWorldDrawRejected] material=%u program=%s flags=%u\n",
+                unsigned(d.material),d.fragmentName.c_str(),d.fragmentFlags);
+    };
+    if(!repeatBatchDraw || repeatShortPath!=1 || inspectFrame_ || captureFrame_ || diagnostics_ || !repeatCount) {
+        bool lastOk=this->draw(draw,anchorRepeat,anchorContinues);
+        if(!lastOk)logReject(draw);
+        for(size_t r=0;r<repeatCount;++r) {
+            const bool ok=this->draw(draw,&repeats[r].repeat,lastOk);
+            if(!ok)logReject(draw);
+            lastOk=ok;
+        }
+        return lastOk;
+    }
+    if(runCacheEvictionGen_!=staticEvictionGen_)resetRunBatchCache();
+    DeferredDraw anchor{};
+    bool lastOk=anchorContinues?drawImpl(draw,anchorRepeat,true,nullptr):drawImpl(draw,anchorRepeat,false,&anchor);
+    if(!lastOk)logReject(draw);
+    const unsigned material=unsigned(draw.material);
+    const Native::WorldGeometry& anchorG=anchorRepeat?*anchorRepeat:draw.geometry;
+    bool cacheEligible=runBatchCacheEnabled && !anchorContinues && lastOk && anchor.deferred && anchor.isStatic &&
+        shortPathDraw_==&draw && bindingsValid_ && !shortPathEyeGlow_ && !draw.options.weights &&
+        repeatCount<=512u && geometryBytes_<=192u*1024u*1024u && indexBytes_<=48u*1024u*1024u &&
+        anchorG.vertices && anchorG.indices && !runCacheBuckets_.empty();
+    uint64_t runHash=0;
+    size_t cacheBucket=0;
+    RunCacheSlot* promoteSlot=nullptr;
+    const uint32_t curEvictionGen=uint32_t(staticEvictionGen_);
+    if(cacheEligible) {
+        auto mix64=[](uint64_t x) noexcept -> uint64_t {
+            x^=x>>30;x*=0xBF58476D1CE4E5B9ull;x^=x>>27;x*=0x94D049BB133111EBull;x^=x>>31;
+            return x;
+        };
+        uint64_t fmt0=0,fmt1=0;
+        std::memcpy(&fmt0,shortPathFormats_.data(),8);
+        std::memcpy(&fmt1,shortPathFormats_.data()+8,8);
+        uint64_t h=mix64(uint64_t(repeatCount)^fmt0^(fmt1*0x9E3779B97F4A7C15ull));
+        auto foldGeom=[&](const Native::WorldGeometry& g) noexcept {
+            h^=mix64(reinterpret_cast<uintptr_t>(g.vertices.get()));
+            h=mix64(h+reinterpret_cast<uintptr_t>(g.indices.get()));
+            h^=mix64((uint64_t(g.firstIndex)<<32)|uint64_t(g.indexCount));
+        };
+        foldGeom(anchorG);
+        for(size_t r=0;r<repeatCount;++r) {
+            if(r+2<repeatCount)
+                _mm_prefetch(reinterpret_cast<const char*>(&repeats[r+2]),_MM_HINT_T0);
+            const auto& g=repeats[r].repeat;
+            if(!g.vertices || !g.indices) {cacheEligible=false;break;}
+            foldGeom(g);
+        }
+        if(cacheEligible) {
+            runHash=h;
+            cacheBucket=size_t(h)&(kRunCacheBuckets-1u);
+            auto& bucket=runCacheBuckets_[cacheBucket];
+            for(unsigned w=0;w<2u;++w) {
+                auto& s=bucket.ways[w];
+                if(s.state==2 && s.hash==h && s.evictionGen==curEvictionGen &&
+                   s.repeatCount==uint16_t(repeatCount)) {
+                    const RunKeyItem* keys=runKeyPool_.data()+s.keyBegin;
+                    bool keysMatch=equalBytes16(&keys[0],shortPathFormats_.data()) &&
+                        keys[1].vertices==anchorG.vertices.get() &&
+                        keys[1].indices==anchorG.indices.get() &&
+                        keys[1].firstIndex==anchorG.firstIndex &&
+                        keys[1].indexCount==anchorG.indexCount;
+                    if(keysMatch) {
+                        for(size_t r=0;r<repeatCount;++r) {
+                            const auto& g=repeats[r].repeat;
+                            const auto& k=keys[2u+r];
+                            if(k.vertices!=g.vertices.get() || k.indices!=g.indices.get() ||
+                               k.firstIndex!=g.firstIndex || k.indexCount!=g.indexCount) {
+                                keysMatch=false;break;
+                            }
+                        }
+                    }
+                    if(keysMatch) {
+                        Native::setRenderSamplePhase(Native::RenderSamplePhase::submit);
+                        if(gpuPassProfiler_.sampling()) {
+                            gpuPassProfiler_.enterBucket(shortPathBucket_,uint32_t(repeatCount));
+                            if(shortPathBucket_==GpuPassBucket::OtherWorld)
+                                gpuPassProfiler_.noteOtherWorld(draw.fragmentName,uint32_t(repeatCount));
+                        }
+                        const uint32_t callEnd=s.callBegin+uint32_t(s.callCount);
+                        for(uint32_t ci=s.callBegin;ci<callEnd;++ci) {
+                            const auto& c=runCallPool_[ci];
+                            bindWorldVertices(c.vb,c.vbOffset);
+                            if(!bindingsValid_ || boundIB_!=c.ib || boundIBOffset_!=c.ibOffset || boundIBFormat_!=c.ibFormat) {
+                                context_->IASetIndexBuffer(c.ib,c.ibFormat,c.ibOffset);
+                                boundIB_=c.ib;boundIBOffset_=c.ibOffset;boundIBFormat_=c.ibFormat;
+                            }
+                            context_->DrawIndexed(c.indexCount,c.startIndex,c.baseVertex);
+                            ++repeatBatchCalls_;
+                            if(c.isContiguous)++repeatBatchContiguous_;
+                            if(c.isRebased) {++repeatBatchRebased_;repeatBatchIndices_+=c.indexCount;}
+                        }
+                        drawOrdinals_[material]+=repeatCount;
+                        profileDraws_+=repeatCount;
+                        workTotals_.draws+=repeatCount;
+                        shortPathDraws_+=repeatCount;
+                        repeatBatchDraws_+=repeatCount;
+                        ++runCacheHits_;
+                        Native::recordWorldSubmissions(draw.material,repeatCount);
+                        if((++repeatBatchRuns_&0x3FFFFu)==0x10000u)
+                            std::fprintf(stderr,"[RepeatBatch] runs=%llu draws=%llu calls=%llu contiguous=%llu rebased=%llu rebasedIndices=%llu cacheHits=%llu promotes=%llu resets=%llu\n",
+                                static_cast<unsigned long long>(repeatBatchRuns_),static_cast<unsigned long long>(repeatBatchDraws_),
+                                static_cast<unsigned long long>(repeatBatchCalls_),static_cast<unsigned long long>(repeatBatchContiguous_),
+                                static_cast<unsigned long long>(repeatBatchRebased_),static_cast<unsigned long long>(repeatBatchIndices_),
+                                static_cast<unsigned long long>(runCacheHits_),static_cast<unsigned long long>(runCachePromotes_),
+                                static_cast<unsigned long long>(runCacheResets_));
+                        return true;
+                    }
+                }
+            }
+            for(unsigned w=0;w<2u;++w) {
+                auto& s=bucket.ways[w];
+                if(s.state==1 && s.hash==h && s.evictionGen==curEvictionGen &&
+                   s.repeatCount==uint16_t(repeatCount)) {
+                    promoteSlot=&s;
+                    break;
+                }
+            }
+        }
+    }
+    pendingBatch_.clear();
+    pendingVB_=nullptr;pendingVBOffset_=0;pendingIndices_=0;pendingContiguous_=true;
+    bool allStaticShort=cacheEligible;
+    if(promoteSlot)runCallsScratch_.clear();
+    size_t fallbackShortBatch=0;
+    auto flushFallbackCounters=[&] {
+        if(!fallbackShortBatch)return;
+        drawOrdinals_[material]+=fallbackShortBatch;
+        profileDraws_+=fallbackShortBatch;
+        workTotals_.draws+=fallbackShortBatch;
+        shortPathDraws_+=fallbackShortBatch;
+        repeatBatchDraws_+=fallbackShortBatch;
+        Native::recordWorldSubmissions(draw.material,fallbackShortBatch);
+        fallbackShortBatch=0;
+    };
+    auto flushBatch=[&] {
+        flushFallbackCounters();
+        const size_t n=pendingBatch_.size();
+        if(!n)return;
+        Native::setRenderSamplePhase(Native::RenderSamplePhase::submit);
+        if(gpuPassProfiler_.sampling()) {
+            gpuPassProfiler_.enterBucket(lastDrawBucket_,uint32_t(n));
+            if(lastDrawBucket_==GpuPassBucket::OtherWorld)
+                gpuPassProfiler_.noteOtherWorld(draw.fragmentName,uint32_t(n));
+        }
+        ID3D11Buffer* vb=pendingVB_;
+        UINT vbOffset=pendingVBOffset_;
+        bindWorldVertices(vb,vbOffset);
+        if(n==1 || pendingContiguous_) {
+            ID3D11Buffer* ib=pendingBatch_[0].ib;
+            const UINT ibOffset=pendingBatch_[0].ibOffset;
+            if(!bindingsValid_ || boundIB_!=ib || boundIBOffset_!=ibOffset || boundIBFormat_!=DXGI_FORMAT_R16_UINT) {
+                context_->IASetIndexBuffer(ib,DXGI_FORMAT_R16_UINT,ibOffset);
+                boundIB_=ib;boundIBOffset_=ibOffset;boundIBFormat_=DXGI_FORMAT_R16_UINT;
+            }
+            context_->DrawIndexed(pendingIndices_,pendingBatch_[0].baseIndex,pendingBatch_[0].baseVertex);
+            if(n>1)++repeatBatchContiguous_;
+            if(promoteSlot && allStaticShort) {
+                if(runCallsScratch_.size()<16u)
+                    runCallsScratch_.push_back({vb,vbOffset,pendingBatch_[0].baseVertex,ib,ibOffset,
+                        pendingBatch_[0].baseIndex,pendingIndices_,DXGI_FORMAT_R16_UINT,n>1,false});
+                else allStaticShort=false;
+            }
+        } else {
+            bool emittedToArena=false;
+            if(promoteSlot && allStaticShort && batchIbArena_.enabled()) {
+                if(runCallsScratch_.size()<16u && batchIbArena_.canAllocate(pendingIndices_*4u)) {
+                    rebaseScratch_.resize(pendingIndices_);
+                    uint32_t* dst=rebaseScratch_.data();
+                    for(const auto& d:pendingBatch_) {
+                        rebaseIndicesU16ToU32Simd(dst,d.srcIndices,d.count,uint32_t(d.baseVertex));
+                        dst+=d.count;
+                    }
+                    const auto alloc=batchIbArena_.allocate(device_.Get(),context_.Get(),rebaseScratch_.data(),pendingIndices_*4u);
+                    if(alloc.buffer) {
+                        const UINT startIndex=alloc.byteOffset>>2;
+                        if(!bindingsValid_ || boundIB_!=alloc.buffer || boundIBOffset_!=0 || boundIBFormat_!=DXGI_FORMAT_R32_UINT) {
+                            context_->IASetIndexBuffer(alloc.buffer,DXGI_FORMAT_R32_UINT,0);
+                            boundIB_=alloc.buffer;boundIBOffset_=0;boundIBFormat_=DXGI_FORMAT_R32_UINT;
+                        }
+                        context_->DrawIndexed(pendingIndices_,startIndex,0);
+                        ++repeatBatchRebased_;
+                        repeatBatchIndices_+=pendingIndices_;
+                        runCallsScratch_.push_back({vb,vbOffset,0,alloc.buffer,0,startIndex,pendingIndices_,
+                            DXGI_FORMAT_R32_UINT,false,true});
+                        emittedToArena=true;
+                    } else {
+                        ++batchIbArenaFullMisses_;
+                        allStaticShort=false;
+                    }
+                } else {
+                    if(runCallsScratch_.size()<16u)++batchIbArenaFullMisses_;
+                    allStaticShort=false;
+                }
+            }
+            if(!emittedToArena && batchIbRing_.enabled()) {
+                uint32_t startIndex=0;
+                if(uint32_t* dst=batchIbRing_.map(pendingIndices_,startIndex)) {
+                    for(const auto& d:pendingBatch_) {
+                        rebaseIndicesU16ToU32Simd(dst,d.srcIndices,d.count,uint32_t(d.baseVertex));
+                        dst+=d.count;
+                    }
+                    batchIbRing_.unmap();
+                    ID3D11Buffer* ringBuf=batchIbRing_.buffer();
+                    if(!bindingsValid_ || boundIB_!=ringBuf || boundIBOffset_!=0 || boundIBFormat_!=DXGI_FORMAT_R32_UINT) {
+                        context_->IASetIndexBuffer(ringBuf,DXGI_FORMAT_R32_UINT,0);
+                        boundIB_=ringBuf;boundIBOffset_=0;boundIBFormat_=DXGI_FORMAT_R32_UINT;
+                    }
+                    context_->DrawIndexed(pendingIndices_,startIndex,0);
+                    ++repeatBatchRebased_;
+                    repeatBatchIndices_+=pendingIndices_;
+                } else {
+                    for(const auto& d:pendingBatch_) {
+                        if(!bindingsValid_ || boundIB_!=d.ib || boundIBOffset_!=d.ibOffset || boundIBFormat_!=DXGI_FORMAT_R16_UINT) {
+                            context_->IASetIndexBuffer(d.ib,DXGI_FORMAT_R16_UINT,d.ibOffset);
+                            boundIB_=d.ib;boundIBOffset_=d.ibOffset;boundIBFormat_=DXGI_FORMAT_R16_UINT;
+                        }
+                        context_->DrawIndexed(d.count,d.baseIndex,d.baseVertex);
+                    }
+                }
+            } else if(!emittedToArena) {
+                for(const auto& d:pendingBatch_) {
+                    if(!bindingsValid_ || boundIB_!=d.ib || boundIBOffset_!=d.ibOffset || boundIBFormat_!=DXGI_FORMAT_R16_UINT) {
+                        context_->IASetIndexBuffer(d.ib,DXGI_FORMAT_R16_UINT,d.ibOffset);
+                        boundIB_=d.ib;boundIBOffset_=d.ibOffset;boundIBFormat_=DXGI_FORMAT_R16_UINT;
+                    }
+                    context_->DrawIndexed(d.count,d.baseIndex,d.baseVertex);
+                }
+            }
+        }
+        ++repeatBatchCalls_;
+        pendingBatch_.clear();
+        pendingVB_=nullptr;pendingVBOffset_=0;pendingIndices_=0;pendingContiguous_=true;
+    };
+    if(anchor.deferred) {
+        pendingBatch_.push_back(anchor);
+        pendingVB_=anchor.vb;pendingVBOffset_=anchor.vbOffset;
+        pendingIndices_=anchor.count;pendingContiguous_=true;
+    }
+    uint64_t vbGen=vbRing_.generation(),ibGen=ibRing_.generation();
+    const Native::StoredGeometry* prevVertKey=nullptr;
+    Geometry* prevGeomVal=nullptr;
+    const Native::StoredGeometry* prevIdxKey=nullptr;
+    Indices* prevIdxVal=nullptr;
+    constexpr uint32_t kMaxRebaseSingle=2048u;
+    constexpr uint32_t kMaxBatchIndices=65536u;
+    for(size_t r=0;r<repeatCount;++r) {
+        if(r+1<repeatCount) {
+            const auto& nr=repeats[r+1].repeat;
+            _mm_prefetch(reinterpret_cast<const char*>(nr.vertices.get()),_MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(nr.indices.get()),_MM_HINT_T0);
+            if(r+2<repeatCount)
+                _mm_prefetch(reinterpret_cast<const char*>(repeats[r+2].repeat.indices.get()),_MM_HINT_T0);
+        }
+        const auto& g=repeats[r].repeat;
+        if(lastOk && shortPathDraw_==&draw && bindingsValid_ && !shortPathEyeGlow_ && g && boundVertex_ &&
+           g.indexCount && (g.indexCount%3u)==0) {
+            Native::setRenderSamplePhase(Native::RenderSamplePhase::geometry);
+            const auto count=g.indexCount;
+            Geometry* geomPtr=nullptr;
+            if(g.vertices.get()==prevVertKey)geomPtr=prevGeomVal;
+            else if(g.vertices->gpuGeomLink.owner==instanceId_)geomPtr=static_cast<Geometry*>(g.vertices->gpuGeomLink.entry);
+            else if(lastGeomKey_==g.vertices.get())geomPtr=lastGeomVal_;
+            else if(const auto& gf=geomFast_[fastPtrHash(g.vertices.get(),kGeomFastShift)];
+                    gf.key==g.vertices.get() && (!gf.ringGeneration || gf.ringGeneration==vbGen))
+                geomPtr=gf.val;
+            else {
+                if(auto it=geometry_.find(g.vertices.get());it!=geometry_.end())geomPtr=&it->second;
+                else if(auto it2=immediateGeometry_.find(g.vertices.get());it2!=immediateGeometry_.end())geomPtr=&it2->second;
+                if(geomPtr)geomFast_[fastPtrHash(g.vertices.get(),kGeomFastShift)]={g.vertices.get(),geomPtr,geomPtr->ringGeneration};
+            }
+            if(geomPtr && (!geomPtr->ringGeneration || geomPtr->ringGeneration==vbGen) && geomPtr->formats==shortPathFormats_) {
+                Indices* idxPtr=nullptr;
+                if(g.indices.get()==prevIdxKey)idxPtr=prevIdxVal;
+                else if(g.indices->gpuIdxLink.owner==instanceId_)idxPtr=static_cast<Indices*>(g.indices->gpuIdxLink.entry);
+                else if(lastIdxKey_==g.indices.get())idxPtr=lastIdxVal_;
+                else if(const auto& ixf=idxFast_[fastPtrHash(g.indices.get(),kIdxFastShift)];
+                        ixf.key==g.indices.get() && (!ixf.ringGeneration || ixf.ringGeneration==ibGen))
+                    idxPtr=ixf.val;
+                else {
+                    if(auto it=indices_.find(g.indices.get());it!=indices_.end())idxPtr=&it->second;
+                    else if(auto it2=immediateIndicesMap_.find(g.indices.get());it2!=immediateIndicesMap_.end())idxPtr=&it2->second;
+                    if(idxPtr)idxFast_[fastPtrHash(g.indices.get(),kIdxFastShift)]={g.indices.get(),idxPtr,idxPtr->ringGeneration};
+                }
+                if(idxPtr && (!idxPtr->ringGeneration || idxPtr->ringGeneration==ibGen) &&
+                   g.firstIndex<=idxPtr->indexSize && count<=idxPtr->indexSize-g.firstIndex &&
+                   (!draw.options.weights || boundVertex_->indexBoundsValid(draw.constants,geomPtr->metadata.indexBounds))) {
+                    bool idxValid=true;
+                    if(idxPtr->maximum>=geomPtr->metadata.count) {
+                        bool foundSub=false;
+                        for(const auto& sr:idxPtr->subrangeMax_) {
+                            if(sr.valid && sr.first==g.firstIndex && sr.count==count) {
+                                foundSub=true;idxValid=sr.maxIdx<geomPtr->metadata.count;break;
+                            }
+                        }
+                        if(!foundSub) {
+                            const auto& indices=g.indices->indices;
+                            const uint16_t subMax=*std::max_element(indices.begin()+g.firstIndex,indices.begin()+g.firstIndex+count);
+                            idxPtr->subrangeMax_[idxPtr->subrangeNext_++&15u]={g.firstIndex,count,subMax,true};
+                            idxValid=subMax<geomPtr->metadata.count;
+                        }
+                    }
+                    if(idxValid) {
+                        prevVertKey=g.vertices.get();prevGeomVal=geomPtr;
+                        prevIdxKey=g.indices.get();prevIdxVal=idxPtr;
+                        if(geomPtr->ringGeneration || idxPtr->ringGeneration ||
+                           (!g.vertices->address && !g.vertices->id) ||
+                           (!g.indices->address && !g.indices->id))
+                            allStaticShort=false;
+                        if(geometryBytes_>192u*1024u*1024u)geomPtr->used=++resourceUse_;
+                        if(indexBytes_>48u*1024u*1024u)idxPtr->used=++resourceUse_;
+                        ++fallbackShortBatch;
+                        const DeferredDraw item{true,false,geomPtr->rawBuffer,geomPtr->vbOffset,geomPtr->baseVertex,
+                            idxPtr->rawBuffer,idxPtr->ibOffset,idxPtr->baseIndex+g.firstIndex,count,
+                            idxPtr->source->indices.data()+g.firstIndex};
+                        const bool sameVB=!pendingBatch_.empty() && item.vb==pendingVB_ && item.vbOffset==pendingVBOffset_;
+                        const bool isContig=sameVB && pendingContiguous_ &&
+                            item.ib==pendingBatch_.back().ib && item.ibOffset==pendingBatch_.back().ibOffset &&
+                            item.baseVertex==pendingBatch_.back().baseVertex &&
+                            item.baseIndex==pendingBatch_.back().baseIndex+pendingBatch_.back().count;
+                        const bool canAppend=pendingBatch_.empty() || isContig ||
+                            (sameVB && pendingIndices_+item.count<=kMaxBatchIndices && item.count<=kMaxRebaseSingle &&
+                             (pendingBatch_.size()>1 || pendingBatch_[0].count<=kMaxRebaseSingle));
+                        if(!canAppend)flushBatch();
+                        if(pendingBatch_.empty()) {
+                            pendingVB_=item.vb;pendingVBOffset_=item.vbOffset;pendingContiguous_=true;
+                        } else {
+                            pendingContiguous_=isContig;
+                        }
+                        pendingBatch_.push_back(item);
+                        pendingIndices_+=item.count;
+                        lastOk=true;
+                        continue;
+                    }
+                }
+            }
+        }
+        allStaticShort=false;
+        flushBatch();
+        prevVertKey=nullptr;prevGeomVal=nullptr;
+        prevIdxKey=nullptr;prevIdxVal=nullptr;
+        lastOk=drawImpl(draw,&g,false,nullptr);
+        if(!lastOk)logReject(draw);
+        vbGen=vbRing_.generation();ibGen=ibRing_.generation();
+    }
+    flushBatch();
+    if(allStaticShort && cacheEligible && runCacheEvictionGen_==staticEvictionGen_) {
+        if(promoteSlot && !runCallsScratch_.empty() && runCallsScratch_.size()<=16u) {
+            const uint32_t keyBegin=uint32_t(runKeyPool_.size());
+            RunKeyItem fmtHdr{};
+            static_assert(sizeof(RunKeyItem)>=16);
+            std::memcpy(&fmtHdr,shortPathFormats_.data(),16);
+            runKeyPool_.push_back(fmtHdr);
+            runKeyPool_.push_back({anchorG.vertices.get(),anchorG.indices.get(),anchorG.firstIndex,anchorG.indexCount});
+            for(size_t r=0;r<repeatCount;++r) {
+                const auto& g=repeats[r].repeat;
+                runKeyPool_.push_back({g.vertices.get(),g.indices.get(),g.firstIndex,g.indexCount});
+            }
+            const uint32_t callBegin=uint32_t(runCallPool_.size());
+            runCallPool_.insert(runCallPool_.end(),runCallsScratch_.begin(),runCallsScratch_.end());
+            promoteSlot->hash=runHash;
+            promoteSlot->evictionGen=curEvictionGen;
+            promoteSlot->keyBegin=keyBegin;
+            promoteSlot->callBegin=callBegin;
+            promoteSlot->repeatCount=uint16_t(repeatCount);
+            promoteSlot->callCount=uint8_t(runCallsScratch_.size());
+            promoteSlot->state=2;
+            ++runCachePromotes_;
+        } else if(!promoteSlot) {
+            auto& bucket=runCacheBuckets_[cacheBucket];
+            unsigned victim=2u;
+            for(unsigned w=0;w<2u;++w) {
+                if(bucket.ways[w].state==0 || bucket.ways[w].evictionGen!=curEvictionGen) {victim=w;break;}
+            }
+            if(victim==2u) {
+                for(unsigned w=0;w<2u;++w)if(bucket.ways[w].state==1) {victim=w;break;}
+            }
+            if(victim==2u) {
+                victim=bucket.victim&1u;
+                bucket.victim^=1u;
+            }
+            bucket.ways[victim]={runHash,curEvictionGen,0,0,uint16_t(repeatCount),0,1};
+        }
+    }
+    if(prevVertKey) {lastGeomKey_=prevVertKey;lastGeomVal_=prevGeomVal;}
+    if(prevIdxKey) {lastIdxKey_=prevIdxKey;lastIdxVal_=prevIdxVal;}
+    if((++repeatBatchRuns_&0x3FFFFu)==0x10000u)
+        std::fprintf(stderr,"[RepeatBatch] runs=%llu draws=%llu calls=%llu contiguous=%llu rebased=%llu rebasedIndices=%llu cacheHits=%llu promotes=%llu resets=%llu\n",
+            static_cast<unsigned long long>(repeatBatchRuns_),static_cast<unsigned long long>(repeatBatchDraws_),
+            static_cast<unsigned long long>(repeatBatchCalls_),static_cast<unsigned long long>(repeatBatchContiguous_),
+            static_cast<unsigned long long>(repeatBatchRebased_),static_cast<unsigned long long>(repeatBatchIndices_),
+            static_cast<unsigned long long>(runCacheHits_),static_cast<unsigned long long>(runCachePromotes_),
+            static_cast<unsigned long long>(runCacheResets_));
+    return lastOk;
 }
 // Task-54 opt-in smoke evidence. Called only for accepted blended draws of
 // XRUtil_RenderSurface / XRShader_FP20_NDSEATP while inspectFrame_ is set,
@@ -3454,15 +5289,66 @@ void WorldRendererD3D11::printPerformance() {
     std::fprintf(stderr,"[RenderClear] fullRegions=%llu partialRegions=%llu emptyRegions=%llu\n",fullClearRegions_,partialClearRegions_,emptyClearRegions_);
     std::fprintf(stderr,"[RenderBudget] deferred=%llu budgetMiB=%zu worstDecodeMs=%.3f worstDecodeBytes=%zu worstUploadMs=%.3f worstUploadBytes=%zu worstKind=%s\n",budgetDeferred_,kFrameUploadBudgetBytes/(1024*1024),worstDecodeMs_,worstDecodeBytes_,worstUploadMs_,worstUploadBytes_,worstUploadKind_);
     worstDecodeMs_=0;worstDecodeBytes_=0;worstUploadMs_=0;worstUploadBytes_=0;worstUploadKind_="";
+    gpuPassProfiler_.reportAndReset();
+    if(gpuPassProfiler_.active()) {
+        if(!resolveProfile_.empty()) {
+            std::vector<ResolveProfileEntry> sorted;
+            sorted.reserve(resolveProfile_.size());
+            for(const auto& [k,v]:resolveProfile_)sorted.push_back(v);
+            std::sort(sorted.begin(),sorted.end(),[](const ResolveProfileEntry& a,const ResolveProfileEntry& b){
+                return a.pixels>b.pixels;
+            });
+            std::fprintf(stderr,"[ResolveProfile]");
+            const size_t limit=(std::min)(sorted.size(),size_t(8));
+            for(size_t i=0;i<limit;++i) {
+                const auto& e=sorted[i];
+                std::fprintf(stderr," fmt=%u(d=%u,e=%u,f=%u,full=%u,clr=%u,size=%ux%u):n=%u,MP=%.2f",
+                    e.destFmt,unsigned(e.depth),unsigned(e.expNonZero),unsigned(e.faces),
+                    unsigned(e.fullRect),unsigned(e.clearFlags),unsigned(e.width),unsigned(e.height),
+                    e.count,double(e.pixels)/1000000.0);
+            }
+            std::fputc('\n',stderr);
+            resolveProfile_.clear();
+        }
+        const auto& dp=depthPrepassProfile_;
+        if(dp.depthMatNoFrag || dp.depthMatWithFrag || dp.colorMask0NoFrag || dp.colorMask0FragOpaque || dp.colorMask0FragAlphaOrClip) {
+            std::fprintf(stderr,"[DepthPrepassProfile] depthMatNoFrag=%llu depthMatWithFrag=%llu cm0NoFrag=%llu cm0FragOpaque=%llu cm0FragAlphaClip=%llu cm0Stencil=%llu cm0Hist=%llu",
+                dp.depthMatNoFrag,dp.depthMatWithFrag,dp.colorMask0NoFrag,dp.colorMask0FragOpaque,
+                dp.colorMask0FragAlphaOrClip,dp.colorMask0Stencil,dp.colorMask0Hist);
+            if(!colorMask0FragNames_.empty()) {
+                std::vector<std::pair<std::string,uint32_t>> topNames(colorMask0FragNames_.begin(),colorMask0FragNames_.end());
+                std::sort(topNames.begin(),topNames.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+                const size_t nlimit=(std::min)(topNames.size(),size_t(4));
+                for(size_t i=0;i<nlimit;++i)
+                    std::fprintf(stderr," %s=%u",topNames[i].first.c_str(),topNames[i].second);
+            }
+            std::fputc('\n',stderr);
+            depthPrepassProfile_={};
+            colorMask0FragNames_.clear();
+        }
+    }
 }
 bool WorldRendererD3D11::applyImageBudget(size_t budget) {
     if(budget==imageBudget_)return false;
     imageBudget_=budget;
     while(!images_.empty() && imageBytes_>imageBudget_) {
         const auto oldest=std::min_element(images_.begin(),images_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
+        imageMemo_.fill({});
+        if(auto& e=imageFast_[fastPtrHash(oldest->first,kImageFastShift)];e.key==oldest->first)e={};
+        if(oldest->second.source && oldest->second.source->gpuImgLink.owner==instanceId_) {
+            oldest->second.source->gpuImgLink.owner=0;oldest->second.source->gpuImgLink.entry=nullptr;
+        }
         imageBytes_-=oldest->second.bytes;images_.erase(oldest);
     }
     return true;
+}
+WorldRendererD3D11::~WorldRendererD3D11() {
+    for(const auto& [k,e]:geometry_)
+        if(e.source && e.source->gpuGeomLink.owner==instanceId_) {e.source->gpuGeomLink.owner=0;e.source->gpuGeomLink.entry=nullptr;}
+    for(const auto& [k,e]:indices_)
+        if(e.source && e.source->gpuIdxLink.owner==instanceId_) {e.source->gpuIdxLink.owner=0;e.source->gpuIdxLink.entry=nullptr;}
+    for(const auto& [k,e]:images_)
+        if(e.source && e.source->gpuImgLink.owner==instanceId_) {e.source->gpuImgLink.owner=0;e.source->gpuImgLink.entry=nullptr;}
 }
 void WorldRendererD3D11::refreshImageBudget() {
     if(!TextureBudgetPolicy::sampleDue(GetTickCount64(),nextImageBudgetSample_))return;
@@ -3471,16 +5357,28 @@ void WorldRendererD3D11::refreshImageBudget() {
     const auto chosen=TextureBudgetPolicy::refreshBudget(imageBudget_,imageHardwareBudget_,memorySuccess,memory.ullAvailPhys);
     const auto previous=imageBudget_;
     if(!applyImageBudget(chosen))return;
-    std::fprintf(stderr,"[TextureBudget] phase=refresh dedicatedBytes=%llu memorySuccess=%u totalPhys=%llu availPhys=%llu memoryLoad=%lu hardwareCapMiB=%zu hostCapMiB=%zu previousMiB=%zu selectedMiB=%zu\n",
-        static_cast<unsigned long long>(imageDedicatedBytes_),unsigned(memorySuccess),memory.ullTotalPhys,memory.ullAvailPhys,
+    std::fprintf(stderr,"[TextureBudget] phase=refresh dedicatedBytes=%llu sharedBytes=%llu uma=%u memorySuccess=%u totalPhys=%llu availPhys=%llu memoryLoad=%lu hardwareCapMiB=%zu hostCapMiB=%zu previousMiB=%zu selectedMiB=%zu\n",
+        static_cast<unsigned long long>(imageDedicatedBytes_),static_cast<unsigned long long>(imageSharedBytes_),
+        unsigned(imageUnifiedMemory_),unsigned(memorySuccess),memory.ullTotalPhys,memory.ullAvailPhys,
         memory.dwMemoryLoad,imageHardwareBudget_/TextureBudgetPolicy::MiB,
         TextureBudgetPolicy::hostCap(memory.ullAvailPhys)/TextureBudgetPolicy::MiB,
         previous/TextureBudgetPolicy::MiB,imageBudget_/TextureBudgetPolicy::MiB);
 }
 void WorldRendererD3D11::beginFrame() {
     Native::setRenderSamplePhase(Native::RenderSamplePhase::frame);
+    gpuPassProfiler_.beginFrame();
     frameUploadBytes_ = 0;
     transientBuffers_.beginFrame();
+    imageMemo_.fill({});
+    for(const auto& [k,v]:immediateGeometry_)
+        if(auto& e=geomFast_[fastPtrHash(k,kGeomFastShift)];e.key==k)e={};
+    immediateGeometry_.clear();
+    for(const auto& [k,v]:immediateIndicesMap_)
+        if(auto& e=idxFast_[fastPtrHash(k,kIdxFastShift)];e.key==k)e={};
+    immediateIndicesMap_.clear();
+    lastGeomKey_=nullptr;lastGeomVal_=nullptr;
+    lastIdxKey_=nullptr;lastIdxVal_=nullptr;
+    motionMapSkipped_=false;motionMapColorKey_=0;
     const auto graphics = Native::graphicsSettings();
     setSampleCount(Native::antialiasingSampleCount(graphics.antialiasing));
     bloom_ = graphics.bloom;
@@ -3489,11 +5387,17 @@ void WorldRendererD3D11::beginFrame() {
     // Orphans are resources that only these caches still hold. Walking every
     // entry of the three caches reads one shared reference count each, which
     // the engine thread keeps writing; the complete walk therefore runs every
-    // 16th frame, and at once while the image cache is nearly full.
-    const bool completeSweep=(orphanSweep_++&15)==0;
+    // 64th frame, and at once while the image cache is nearly full.
+    const bool completeSweep=(orphanSweep_++&63)==0;
     if(completeSweep || imageBytes_>imageBudget_-imageBudget_/8) {
         for(auto it=images_.begin();it!=images_.end();) {
-            if(it->second.source.use_count()==1) {imageBytes_-=it->second.bytes;it=images_.erase(it);} else ++it;
+            if(it->second.source.use_count()==1) {
+                if(auto& e=imageFast_[fastPtrHash(it->first,kImageFastShift)];e.key==it->first)e={};
+                if(it->second.source && it->second.source->gpuImgLink.owner==instanceId_) {
+                    it->second.source->gpuImgLink.owner=0;it->second.source->gpuImgLink.entry=nullptr;
+                }
+                imageBytes_-=it->second.bytes;it=images_.erase(it);
+            } else ++it;
         }
     }
     // Discard orphan images before pressure trims live LRU entries. No raw
@@ -3507,8 +5411,19 @@ void WorldRendererD3D11::beginFrame() {
     if(completeSweep) {
         immediateVertices_.clear();immediateIndices_.clear();
         for(auto it=geometry_.begin();it!=geometry_.end();) {
-            if(it->second.source.use_count()==1+int(indices_.contains(it->first))) {
-                transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
+            const auto refs=it->second.source.use_count();
+            if(refs==1 || (refs==2 && indices_.contains(it->first))) {
+                if(auto& e=geomFast_[fastPtrHash(it->first,kGeomFastShift)];e.key==it->first)e={};
+                if(it->second.source && it->second.source->gpuGeomLink.owner==instanceId_) {
+                    it->second.source->gpuGeomLink.owner=0;it->second.source->gpuGeomLink.entry=nullptr;
+                }
+                if(it->second.source && (it->second.source->address || it->second.source->id))++staticEvictionGen_;
+                if(it->second.arenaPage!=UINT32_MAX) {
+                    if(boundVB_==it->second.rawBuffer) {boundVB_=nullptr;boundVBOffset_=0;}
+                    releaseVertexAllocation(it->second.arenaPage,it->second.arenaBytes);
+                } else {
+                    transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
+                }
                 geometryBytes_-=it->second.bytes();it=geometry_.erase(it);
             } else {
                 if(immediate(*it->second.source))immediateVertices_.push_back(it->first);
@@ -3516,38 +5431,70 @@ void WorldRendererD3D11::beginFrame() {
             }
         }
         for(auto it=indices_.begin();it!=indices_.end();) {
-            if(it->second.source.use_count()==1+int(geometry_.contains(it->first))) {
-                transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_INDEX_BUFFER);
+            const auto refs=it->second.source.use_count();
+            if(refs==1 || (refs==2 && geometry_.contains(it->first))) {
+                if(auto& e=idxFast_[fastPtrHash(it->first,kIdxFastShift)];e.key==it->first)e={};
+                if(it->second.source && it->second.source->gpuIdxLink.owner==instanceId_) {
+                    it->second.source->gpuIdxLink.owner=0;it->second.source->gpuIdxLink.entry=nullptr;
+                }
+                if(it->second.source && (it->second.source->address || it->second.source->id))++staticEvictionGen_;
+                if(it->second.arenaPage!=UINT32_MAX) {
+                    if(boundIB_==it->second.rawBuffer) {boundIB_=nullptr;boundIBOffset_=0;boundIBFormat_=DXGI_FORMAT_UNKNOWN;}
+                    ibArena_.release(it->second.arenaPage,it->second.arenaBytes);
+                } else {
+                    transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_INDEX_BUFFER);
+                }
                 indexBytes_-=it->second.bytes();it=indices_.erase(it);
             } else {
                 if(immediate(*it->second.source))immediateIndices_.push_back(it->first);
                 ++it;
             }
         }
-        return;
+    } else {
+        // Vertices first, as in the complete walk: an object cached as both is
+        // released by the second list once the first has let go of it.
+        size_t kept=0;
+        for(const auto* key:immediateVertices_) {
+            const auto it=geometry_.find(key);
+            if(it==geometry_.end())continue;
+            if(it->second.source.use_count()==1+int(indices_.contains(key))) {
+                if(auto& e=geomFast_[fastPtrHash(key,kGeomFastShift)];e.key==key)e={};
+                if(it->second.source && it->second.source->gpuGeomLink.owner==instanceId_) {
+                    it->second.source->gpuGeomLink.owner=0;it->second.source->gpuGeomLink.entry=nullptr;
+                }
+                if(it->second.arenaPage!=UINT32_MAX) {
+                    if(boundVB_==it->second.rawBuffer) {boundVB_=nullptr;boundVBOffset_=0;}
+                    releaseVertexAllocation(it->second.arenaPage,it->second.arenaBytes);
+                } else {
+                    transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
+                }
+                geometryBytes_-=it->second.bytes();geometry_.erase(it);
+            } else immediateVertices_[kept++]=key;
+        }
+        immediateVertices_.resize(kept);
+        kept=0;
+        for(const auto* key:immediateIndices_) {
+            const auto it=indices_.find(key);
+            if(it==indices_.end())continue;
+            if(it->second.source.use_count()==1+int(geometry_.contains(key))) {
+                if(auto& e=idxFast_[fastPtrHash(key,kIdxFastShift)];e.key==key)e={};
+                if(it->second.source && it->second.source->gpuIdxLink.owner==instanceId_) {
+                    it->second.source->gpuIdxLink.owner=0;it->second.source->gpuIdxLink.entry=nullptr;
+                }
+                if(it->second.arenaPage!=UINT32_MAX) {
+                    if(boundIB_==it->second.rawBuffer) {boundIB_=nullptr;boundIBOffset_=0;boundIBFormat_=DXGI_FORMAT_UNKNOWN;}
+                    ibArena_.release(it->second.arenaPage,it->second.arenaBytes);
+                } else {
+                    transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_INDEX_BUFFER);
+                }
+                indexBytes_-=it->second.bytes();indices_.erase(it);
+            } else immediateIndices_[kept++]=key;
+        }
+        immediateIndices_.resize(kept);
     }
-    // Vertices first, as in the complete walk: an object cached as both is
-    // released by the second list once the first has let go of it.
-    size_t kept=0;
-    for(const auto* key:immediateVertices_) {
-        const auto it=geometry_.find(key);
-        if(it==geometry_.end())continue;
-        if(it->second.source.use_count()==1+int(indices_.contains(key))) {
-            transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
-            geometryBytes_-=it->second.bytes();geometry_.erase(it);
-        } else immediateVertices_[kept++]=key;
-    }
-    immediateVertices_.resize(kept);
-    kept=0;
-    for(const auto* key:immediateIndices_) {
-        const auto it=indices_.find(key);
-        if(it==indices_.end())continue;
-        if(it->second.source.use_count()==1+int(geometry_.contains(key))) {
-            transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_INDEX_BUFFER);
-            indexBytes_-=it->second.bytes();indices_.erase(it);
-        } else immediateIndices_[kept++]=key;
-    }
-    immediateIndices_.resize(kept);
+    if(runCacheEvictionGen_!=staticEvictionGen_ || runKeyPool_.size()>1048576u ||
+       runCallPool_.size()>262144u || batchIbArenaFullMisses_>=256u)
+        resetRunBatchCache();
 }
 ID3D11SamplerState* WorldRendererD3D11::sampler(const Native::WorldSampler& source) {
     D3D11_SAMPLER_DESC desc{};
@@ -3575,10 +5522,16 @@ void WorldRendererD3D11::retireSamplerStates() {
 ID3D11SamplerState* WorldRendererD3D11::slotSampler(unsigned slot,const Native::WorldSampler& source) {
     auto& memo=samplerMemo_[slot];
     const auto& last=memo.source;
-    if(memo.state && last.valid==source.valid && last.minLinear==source.minLinear && last.magLinear==source.magLinear &&
-       last.mipLinear==source.mipLinear && last.baseOnly==source.baseOnly && last.lodValid==source.lodValid &&
-       last.address==source.address && last.anisotropy==source.anisotropy && last.minLevel==source.minLevel &&
-       last.maxLevel==source.maxLevel && last.border==source.border && std::memcmp(&last.bias,&source.bias,sizeof(source.bias))==0) {
+    static_assert(offsetof(Native::WorldSampler,valid)==0);
+    static_assert(offsetof(Native::WorldSampler,border)==12);
+    static_assert(offsetof(Native::WorldSampler,bias)==16);
+    static_assert(sizeof(Native::WorldSampler)==20);
+    uint64_t l0,r0;uint32_t l1,r1,lb,rb;
+    std::memcpy(&l0,&last,8);std::memcpy(&r0,&source,8);
+    std::memcpy(&l1,reinterpret_cast<const char*>(&last)+8,4);
+    std::memcpy(&r1,reinterpret_cast<const char*>(&source)+8,4);
+    std::memcpy(&lb,&last.bias,4);std::memcpy(&rb,&source.bias,4);
+    if(memo.state && ((l0^r0)|(l1^r1)|(uint32_t(last.border)^uint32_t(source.border))|(lb^rb))==0) {
         if(displayMemoCheck) {
             // sampler() may empty the cache and with it this memo; compare first.
             auto* const expected=memo.state;
@@ -3592,5 +5545,21 @@ ID3D11SamplerState* WorldRendererD3D11::slotSampler(unsigned slot,const Native::
     auto* const state=sampler(source);
     memo.source=source;memo.state=state;
     return state;
+}
+ID3D11ShaderResourceView* WorldRendererD3D11::slotImage(unsigned slot,const std::shared_ptr<const ColorImage>& source) {
+    if(!source)return nullptr;
+    auto& memo=imageMemo_[slot];
+    if(memo.source==source.get() && memo.view) {
+        if(displayMemoCheck) {
+            auto* const expected=memo.view;
+            auto* const fresh=image(source);
+            if(memo.view)displayMemoChecked("image",fresh==expected);
+            else {memo.source=source.get();memo.view=fresh;}
+        }
+        return memo.view;
+    }
+    auto* const view=image(source);
+    memo.source=source.get();memo.view=view;
+    return view;
 }
 }

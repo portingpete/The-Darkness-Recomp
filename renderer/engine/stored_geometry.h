@@ -17,6 +17,8 @@ namespace DarkRecomp::Native {
 // in particular slot 9 is NORMAL, not COLOR. No shader meaning is inferred.
 struct StoredGeometry : std::enable_shared_from_this<StoredGeometry> {
     StoredGeometry() noexcept {} // Not an aggregate: its base cannot be list-initialized.
+    GpuCacheLink gpuGeomLink;
+    GpuCacheLink gpuIdxLink;
     uint32_t address = 0, id = 0, vertexCount = 0, stride = 0, conversionMask = 0;
     uint16_t maximumIndex = 0;
     std::array<uint8_t, 16> formats{};
@@ -116,6 +118,24 @@ public:
     // loads. Returns 0 ok (output filled), 1 empty (draw() would return empty), 2 fallback.
     int drawFast(uint8_t* base, uint32_t vertexId, uint32_t indexId, uint32_t firstIndex,
                  uint32_t indexCount, uint32_t boundIndexBuffer, StoredDraw& output) noexcept;
+    struct FastBatchInput {
+        uint32_t vertices;
+        uint32_t indices;
+        uint32_t firstIndex;
+        uint32_t indexCount;
+    };
+    struct FastBatchOutput {
+        const StoredGeometry* vertices;
+        const StoredGeometry* indices;
+        uint32_t firstIndex;
+        uint32_t indexCount;
+        uint32_t pinEpoch;
+        uint32_t boundIndexBuffer;
+    };
+    // Verifies a prefix of consecutive repeat elements sharing vertexId under
+    // one lock acquisition. Returns the number of consecutive verified items.
+    size_t drawFastBatch(uint8_t* base, uint32_t vertexId, const FastBatchInput* inputs,
+                         size_t count, FastBatchOutput* outputs) noexcept;
     std::shared_ptr<const StoredGeometry> vertexStream(uint8_t* base,uint32_t vertexId,uint32_t boundVertexBuffer) noexcept;
     // drawFast() hands out unowned references and keeps one owner per entry
     // and epoch. takePins() moves those owners to the caller, which keeps them

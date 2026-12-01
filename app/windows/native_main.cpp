@@ -31,6 +31,7 @@
 #include "runtime/native/developer_tools.h"
 #include "test_input_parser.h"
 #include "frame_metrics.h"
+#include "fps_counter.h"
 #include "frame_timeline.h"
 #include "renderer/d3d11/gpu_frame_timer.h"
 #include "runtime/native/frame_io_counters.h"
@@ -185,6 +186,9 @@ int wmain(int argc, wchar_t** argv) {
     bool overrideLanguage = false;
     bool overrideFps = false, overrideFullscreen = false, overrideRenderHeight = false;
     bool overrideVsync = false, verticalSync = false;
+    bool overrideShowFps = false, showFps = false;
+    bool disableBloom = false;
+    uint32_t overrideAnisotropy = 0;
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
         if (arg == L"--game-dir" && i + 1 < argc) {
@@ -240,6 +244,14 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--windowed") { fullscreen = false; overrideFullscreen = true; }
         else if (arg == L"--vsync") { verticalSync = true; overrideVsync = true; }
         else if (arg == L"--no-vsync") { verticalSync = false; overrideVsync = true; }
+        else if (arg == L"--show-fps") { showFps = true; overrideShowFps = true; }
+        else if (arg == L"--no-show-fps") { showFps = false; overrideShowFps = true; }
+        else if (arg == L"--no-bloom") disableBloom = true;
+        else if (arg == L"--anisotropy" && i + 1 < argc) {
+            if (!parseDisplayDimension(argv[++i], overrideAnisotropy) || !validAnisotropyLevels(overrideAnisotropy)) {
+                fputs("Anisotropy must be 1 (Original), 2, 4, 8 or 16.\n", stderr); return 1;
+            }
+        }
         else if (arg == L"--language" && i + 1 < argc) {
             if (!parseGameLanguage(argv[++i], commandLineLanguage)) {
                 fputs("Language must be auto, en, de, fr, es or it.\n", stderr); return 1;
@@ -294,8 +306,9 @@ int wmain(int argc, wchar_t** argv) {
             fputs("  --test-quit-file: the path must not exist at startup. Create it with exactly quit followed by LF or CRLF to request normal window shutdown after two matching background reads. This works independently of --test-input.\n", stderr);
             fputs("  --texture-pack <directory> opts into content-keyed RGBA8 DDS world texture replacements. --dump-textures <new directory> exports eligible originals for authoring (bounded to256 files/128MiB). Omitted leaves original textures.\n",stderr);
             fputs("  Display: --fullscreen or --windowed; --width W --height H selects window/aspect size; --render-height H controls internal resolution (180..2160, default 720). Alt+Enter toggles borderless fullscreen; enable the F6 resolution shortcut in the F5 developer panel to switch live 720p/1440p when started with a 720-high guest mode (disabled by default).\n", stderr);
-            fputs("  Options > Video Settings contains native PC graphics controls. Saved settings apply unless explicitly overridden. --vsync / --no-vsync overrides vertical sync; --fov 0 (Original) or 60..120 overrides horizontal FOV at 16:9 for this run.\n", stderr);
+            fputs("  Options > Video Settings contains native PC graphics controls. Saved settings apply unless explicitly overridden. --vsync / --no-vsync overrides vertical sync; --show-fps / --no-show-fps overrides the on-screen FPS counter (F3 toggles it live); --fov 0 (Original) or 60..120 overrides horizontal FOV at 16:9 for this run.\n", stderr);
             fputs("  --draw-distance N skips generic and physics objects beyond N world units for this run (0 = Original; default 1500; saved as [Display] DrawDistance).\n", stderr);
+            fputs("  --no-bloom disables bloom for this run. --anisotropy N selects original filtering (1) or 2x, 4x, 8x or 16x anisotropic filtering.\n", stderr);
             fputs("  --trace-frame-hitches records bounded slow-frame stage timings without enabling per-draw profiling or instruction sampling.\n", stderr);
             fputs("  --sample-renderer samples only active rendering on this game's display thread; opt-in diagnostics add overhead.\n", stderr);
             fputs("  --frame-timeline <new CSV path> records one row per presented frame (display stages, engine frame timing, GPU time, uploads, file reads); F9 adds a marker. See Launch.cmd frame-drops.\n", stderr);
@@ -349,8 +362,14 @@ int wmain(int argc, wchar_t** argv) {
         if (overrideFullscreen) activeGraphics.fullscreen = fullscreen;
         if (overrideRenderHeight) activeGraphics.renderHeight = renderHeight;
         if (overrideVsync) activeGraphics.verticalSync = verticalSync;
+        if (overrideShowFps) activeGraphics.showFps = showFps;
+        if (disableBloom) activeGraphics.bloom = false;
+        if (overrideAnisotropy) activeGraphics.anisotropyLevels = overrideAnisotropy;
         const bool stretchToFill = activeGraphics.aspectMode == DarkRecomp::Native::DisplayAspectMode::Stretch4x3;
         setGraphicsSettings(activeGraphics);
+        std::printf("[GraphicsSettings] bloom=%u motionBlur=%u anisotropy=%u antialiasing=%u\n",
+            unsigned(activeGraphics.bloom),unsigned(activeGraphics.motionBlur),activeGraphics.anisotropyLevels,
+            unsigned(activeGraphics.antialiasing));
         initializeVideoSettingsMenu();
         initializeMenuPointer();
         nativeInput().setKeyboardBindings(DarkRecomp::loadKeyboardBindings(settingsPath));
@@ -637,6 +656,9 @@ int wmain(int argc, wchar_t** argv) {
         NativeCpuSampler sampler(guest.native_handle(),sampleEngine,sampleWorkers,sampleRendererCpu);
         MSG message{};
         FrameMetrics performance;
+        FpsCounter fpsCounter;
+        fpsCounter.reset();
+        if (activeGraphics.showFps && preview) preview->setFpsOverlayText(fpsCounter.text());
         uint64_t unchangedDisplaySkips = 0;
         uint64_t texturePreloadPrepared=0,texturePreloadBytes=0,texturePreloadFailures=0;
         double texturePreloadMs=0,texturePreloadMaxMs=0;
@@ -702,6 +724,16 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 if (achievements.handleMessage(message)) continue;
                 if (developerTools.handleMessage(message)) continue;
+                if (message.hwnd == window && message.message == WM_KEYDOWN && message.wParam == VK_F3 &&
+                    !(message.lParam & (LPARAM(1) << 30))) {
+                    auto toggled = graphicsSettings();
+                    toggled.showFps = !toggled.showFps;
+                    setGraphicsSettings(toggled);
+                    const bool saved = DarkRecomp::saveShowFps(settingsPath, toggled.showFps);
+                    reportDisplaySettingsSave(saved);
+                    if (!saved) std::fputs("[Settings] Could not save the FPS counter preference.\n", stderr);
+                    std::printf("[FpsCounter] showFps=%u\n", unsigned(toggled.showFps));
+                }
                 if(manualShadowCapture && message.hwnd==window && message.message==WM_KEYDOWN &&
                    message.wParam==VK_F8 && !(message.lParam&(LPARAM(1)<<30))) {
                     if(preview && !shadowCapturePending && !shadowCaptureActive && shadowCaptureCount<2) {
@@ -826,6 +858,14 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     const auto selected = graphicsSettings();
                     if (selected != activeGraphics) displayReuse.invalidate();
+                    if (selected.showFps != activeGraphics.showFps) {
+                        if (selected.showFps) {
+                            fpsCounter.reset();
+                            if (preview) preview->setFpsOverlayText(fpsCounter.text());
+                        } else if (preview) {
+                            preview->setFpsOverlayText({});
+                        }
+                    }
                     if (selected.frameRateLimit != activeGraphics.frameRateLimit)
                         framePacer.setFrameRate(selected.frameRateLimit);
                     if (selected.fullscreen != displayWindow.fullscreen()) {
@@ -1177,6 +1217,13 @@ int wmain(int argc, wchar_t** argv) {
             const bool isAccepted = shouldPresent && frameRendered && presentStatus == S_OK;
             if(isAccepted)
                 performance.frame(frameWorld,frameRenderMs,presentEnd);
+            if (activeGraphics.showFps && preview) {
+                const bool updated = isAccepted ? fpsCounter.onFrame(presentEnd) : fpsCounter.onTick(presentEnd);
+                if (updated) {
+                    preview->setFpsOverlayText(fpsCounter.text());
+                    displayReuse.invalidate();
+                }
+            }
             if (outlierOn) {
                 FrameOutlierTrace::LoopStages stages;
                 stages.pump = FrameMetrics::ms(loopTop, afterPump);

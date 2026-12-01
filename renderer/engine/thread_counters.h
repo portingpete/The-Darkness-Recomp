@@ -25,6 +25,12 @@ public:
             if(shared_)value.fetch_add(1,std::memory_order_relaxed);
             else value.store(value.load(std::memory_order_relaxed)+1,std::memory_order_relaxed);
         }
+        void add(size_t counter,uint64_t delta) const noexcept {
+            if(!delta)return;
+            auto& value=lane_->values[counter];
+            if(shared_)value.fetch_add(delta,std::memory_order_relaxed);
+            else value.store(value.load(std::memory_order_relaxed)+delta,std::memory_order_relaxed);
+        }
     };
     Writer acquireWriter() noexcept {
         auto next=next_.load(std::memory_order_relaxed);

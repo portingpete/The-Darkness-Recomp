@@ -16,6 +16,7 @@ Native::GraphicsSettings loadGraphicsSettings(const std::filesystem::path& path)
 // display settings preserves it.
 unsigned loadDrawDistance(const std::filesystem::path& path) noexcept;
 bool saveDrawDistance(const std::filesystem::path& path, unsigned units) noexcept;
+bool saveShowFps(const std::filesystem::path& path, bool enabled) noexcept;
 bool saveDisplaySettings(const std::filesystem::path& path, float fov,
                          const Native::GraphicsSettings& settings) noexcept;
 // Save an explicit language selection together with display preferences.

@@ -34,6 +34,7 @@
 #include <deque>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -166,7 +167,20 @@ struct CachedVideo {
     std::shared_ptr<const VideoFrame> image;
 };
 std::unordered_map<uint32_t, CachedVideo> videos;
-std::vector<SimpleMesh> pending, recycledFrame;
+std::vector<SimpleMesh> pending;
+std::vector<std::vector<SimpleMesh>> recycledFrames;
+void returnRecycledFrameLocked(std::vector<SimpleMesh>&& frame) {
+    if (!frame.capacity()) return;
+    constexpr size_t kMaxRecycledFrames = 3;
+    if (recycledFrames.size() < kMaxRecycledFrames) {
+        recycledFrames.push_back(std::move(frame));
+        return;
+    }
+    auto smallest = std::min_element(recycledFrames.begin(), recycledFrames.end(),
+        [](const auto& a, const auto& b) { return a.capacity() < b.capacity(); });
+    if (smallest != recycledFrames.end() && frame.capacity() > smallest->capacity())
+        frame.swap(*smallest);
+}
 struct ReadyPreviewPart { std::vector<SimpleMesh> commands; PreviewFramePart part; };
 std::deque<ReadyPreviewPart> readyParts; // published, not yet taken; frameReady == !empty()
 std::atomic<uint64_t> frameBufferReuses{};
@@ -246,15 +260,16 @@ struct RepeatAnchor:QueuedWorld {bool valid=false;uint64_t record=0,prepares=0;}
 thread_local RepeatAnchor repeatAnchor;
 // Record thread only. One predicted repeat in 64 is captured in full and
 // compared with its anchor; a difference turns repeats off for the session.
-struct RecordRepeatCounts {uint64_t repeats=0,anchors=0,declined=0,audits=0,agreed=0,mismatches=0;unsigned audit=0;bool failed=false;};
+struct RecordRepeatCounts {uint64_t repeats=0,anchors=0,declined=0,audits=0,agreed=0,streamInvalidated=0,mismatches=0;unsigned audit=0;bool failed=false;};
 RecordRepeatCounts recordRepeatCounts;
 void printRecordRepeat() {
     const auto& c=recordRepeatCounts;
     if(recordRepeatMode!=1)return;
-    std::fprintf(stderr,"[RecordRepeat] active=%d repeats=%llu anchors=%llu declined=%llu audits=%llu agreed=%llu mismatches=%llu\n",
+    std::fprintf(stderr,"[RecordRepeat] active=%d repeats=%llu anchors=%llu declined=%llu audits=%llu agreed=%llu streamInvalidated=%llu mismatches=%llu\n",
         int(!c.failed),static_cast<unsigned long long>(c.repeats),static_cast<unsigned long long>(c.anchors),
         static_cast<unsigned long long>(c.declined),static_cast<unsigned long long>(c.audits),
-        static_cast<unsigned long long>(c.agreed),static_cast<unsigned long long>(c.mismatches));
+        static_cast<unsigned long long>(c.agreed),static_cast<unsigned long long>(c.streamInvalidated),
+        static_cast<unsigned long long>(c.mismatches));
 }
 // DARK_DRAW_PIN_CHECK=1: before a part is published, confirm that everything
 // its world draws refer to without owning has its owner in this epoch's set
@@ -1008,6 +1023,11 @@ std::shared_ptr<const ColorImage> previewCapturedTexture(uint32_t id,uint32_t re
     const auto it=colorTextures.find(id);
     return it!=colorTextures.end() && it->second.resource==resource?it->second.image:nullptr;
 }
+void previewTouchTextureGeneration(uint32_t id) {
+    if (!active || !id) return;
+    std::lock_guard lock(queueMutex);
+    bumpColorId(id);
+}
 void previewPublishTexture(uint32_t id,uint32_t resource,std::shared_ptr<const ColorImage> image) {
     if(!active || !id || !resource || !image || !image->valid())return;
     std::lock_guard lock(queueMutex);
@@ -1505,6 +1525,10 @@ inline bool screenFogObserveRepeat(const WorldDraw& state, uint64_t geometryKey)
     pass->insertLate(geometryKey);
     return true;
 }
+inline DWORD currentThreadIdFast() noexcept {
+    thread_local const DWORD tid = GetCurrentThreadId();
+    return tid;
+}
 void screenFogFlush() {
     auto& fog = screenFog;
     auto draw = std::move(fog.held);
@@ -1518,7 +1542,7 @@ void screenFogFlush() {
 inline void screenFogBeforeQueue(const WorldDraw* next) {
     auto& fog = screenFog;
     if (!fog.holding.load(std::memory_order_relaxed)) [[likely]] return;
-    if (fog.owner != GetCurrentThreadId()) return;
+    if (fog.owner != currentThreadIdFast()) return;
     if (next && next->material == WorldMaterial::post && next->targets == fog.held->targets &&
         next->viewport == fog.held->viewport && next->fragmentName == "XREngine_DepthFog") return;
     screenFogFlush();
@@ -1530,7 +1554,7 @@ bool screenFogTake(uint8_t* base, const EngineVertexBindingState& binding, std::
     if (!fog.enabled || draw->material != WorldMaterial::post || draw->fragmentName != "XREngine_DepthFog") return false;
     fog.watching = true;
     fog.quietClears = 0;
-    if (fog.holding.load(std::memory_order_relaxed) && fog.owner == GetCurrentThreadId()) {
+    if (fog.holding.load(std::memory_order_relaxed) && fog.owner == currentThreadIdFast()) {
         if (fog.held->targets == draw->targets && fog.held->viewport == draw->viewport) {
             // Reached capture although a run is held: its geometry wrote
             // depth after the prepass, or its device bytes differ from the
@@ -1589,7 +1613,7 @@ bool screenFogTake(uint8_t* base, const EngineVertexBindingState& binding, std::
     fog.verifyStay = 0;
     draw->fogClearDepth = pass->clearDepth;
     fog.base = base;
-    fog.owner = GetCurrentThreadId();
+    fog.owner = currentThreadIdFast();
     fog.heldPass = pass;
     fog.held = std::move(draw);
     fog.holding.store(true, std::memory_order_relaxed);
@@ -1713,7 +1737,7 @@ bool screenFogEmitterBegin(uint8_t* base, uint32_t record, const ScreenFogQueued
     if (recordProbe) [[unlikely]] ++recordProbeState.serial;
     else if (!fogWanted && recordRepeatMode != 1) return false;
     if (nativeLayerMode() != NativeLayerMode::on) return false;
-    const DWORD thread = GetCurrentThreadId();
+    const DWORD thread = currentThreadIdFast();
     if (emitter.thread != thread) {
         // One thread executes the game's render queue. Another one would share the scratch chain below.
         if (emitter.thread) return false;
@@ -1770,13 +1794,13 @@ namespace {
 // executing: the game applied nothing for this element before the draw.
 bool recordElementUnchanged() noexcept {
     const auto& emitter = fogEmitter;
-    return emitter.elementActive && emitter.elementClean && emitter.thread == GetCurrentThreadId();
+    return emitter.elementActive && emitter.elementClean && emitter.thread == currentThreadIdFast();
 }
 }
 void screenFogEmitterObserved(bool absorbed) noexcept {
     auto& emitter = fogEmitter;
     if (!emitter.armed) [[likely]] return;
-    if (emitter.thread != GetCurrentThreadId()) return;
+    if (emitter.thread != currentThreadIdFast()) return;
     emitter.observed = true; emitter.absorbed = absorbed;
 }
 void screenFogEmitterExecuted() noexcept {
@@ -1806,7 +1830,7 @@ bool screenFogAbsorb(uint8_t* base, uint32_t vertices, uint32_t indices, uint32_
     auto& fog = screenFog;
     if (!fog.holding.load(std::memory_order_relaxed)) [[likely]] return false;
     if (fog.verify) return false;
-    if (fog.base != base || fog.owner != GetCurrentThreadId() || !screenFogRawMatches(base, fog.reference)) return false;
+    if (fog.base != base || fog.owner != currentThreadIdFast() || !screenFogRawMatches(base, fog.reference)) return false;
     if (fog.heldPass->wroteLate(screenFogGeometryKey(vertices, indices, first, count))) return false;
     EngineVertexBindingState binding;
     if (currentEngineVertexBindingFast(base, binding) != NativeLayerResult::ok ||
@@ -2077,6 +2101,32 @@ static bool repeatAnchorPending() noexcept {
 // whenever the ordinary path has a decision to make instead: the anchor's
 // part was published, a budget is reached, or the fog pass needs this draw's
 // own flags.
+namespace {
+const int fastRepeatEmitterMode = [] {
+    const char* value = std::getenv("DARK_FAST_REPEAT_EMITTER");
+    int mode = (value && *value) ? std::atoi(value) : 1;
+    if (mode < 0 || mode > 2) mode = 1;
+    std::fprintf(stderr, "[FastRepeatEmitter] mode=%d (0=off, 1=batch, 2=check)\n", mode);
+    return mode;
+}();
+struct FastRepeatEmitterCounts {
+    uint64_t batches = 0, batched = 0, checked = 0, mismatches = 0;
+};
+FastRepeatEmitterCounts fastRepeatEmitterCounts;
+struct FastRepeatCheckOutcome {
+    bool valid = false;
+    bool queued = false;
+    const StoredGeometry* vertices = nullptr;
+    const StoredGeometry* indices = nullptr;
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
+};
+thread_local FastRepeatCheckOutcome lastRepeatCheckOutcome{};
+inline void writeNativeGuest32(uint8_t* base, uint32_t address, uint32_t value) noexcept {
+    const uint32_t be = _byteswap_ulong(value);
+    std::memcpy(base + address, &be, 4);
+}
+}
 static bool queueRepeatedWorld(StoredDraw& geometry) {
     if(!active)return false;
     try {
@@ -2096,19 +2146,176 @@ static bool queueRepeatedWorld(StoredDraw& geometry) {
         const WorldDraw& state=*repeatAnchor.draw;
         if(!screenFogObserveRepeat(state,screenFogGeometryKey(resources[0]->id,resources[1]->id,geometry.firstIndex,geometry.indexCount)))
             return false;
-        auto world=pending[repeatAnchor.index].world;
         auto& command=pending.emplace_back();
-        command.promptContext=state.promptContext;command.world=std::move(world);
+        command.promptContext=state.promptContext;command.world=unownedReference(repeatAnchor.draw);
         for(size_t i=0;i<resources.size();++i) {
             if(i && resources[i]==resources[0])continue;
             if(pendingGeometry.insert(resources[i])) {
                 pendingGeometryBytes+=resources[i]->bytes();pendingWorldVertices+=resources[i]->vertexCount;
             }
         }
+        if (lastRepeatCheckOutcome.valid) {
+            lastRepeatCheckOutcome.queued = true;
+            lastRepeatCheckOutcome.vertices = resources[0];
+            lastRepeatCheckOutcome.indices = resources[1];
+            lastRepeatCheckOutcome.firstIndex = geometry.firstIndex;
+            lastRepeatCheckOutcome.indexCount = geometry.indexCount;
+        }
         command.repeat={std::move(geometry.vertices),std::move(geometry.indices),geometry.firstIndex,geometry.indexCount,geometry.pinEpoch};
         ++pendingCounts.worldDraws;++worldQueued;
         return true;
     } catch(...) {return false;}
+}
+size_t screenFogEmitterTryRepeatBatch(uint8_t* base, const ScreenFogQueuedElement* elements, size_t remaining,
+                                      FastRepeatCheckState& checkState) noexcept {
+    checkState.active = false;
+    lastRepeatCheckOutcome.valid = false;
+    if (!fastRepeatEmitterMode || !active || !remaining || !elements ||
+        nativeLayerMode() != NativeLayerMode::on || recordProbe ||
+        !fogEmitter.executing || fogEmitter.thread != currentThreadIdFast())
+        return 0;
+    if (screenFog.holding.load(std::memory_order_relaxed)) return 0;
+    if (recordRepeatCounts.failed || !repeatAnchor.valid ||
+        repeatAnchor.record != fogEmitter.recordSerial ||
+        repeatAnchor.prepares != engineVertexProgramPrepares() ||
+        !fogEmitter.elementClean)
+        return 0;
+    const uint32_t boundVertex = nativeGuest32(base, context + 16532);
+    const uint32_t pendingPrepare = nativeGuest32(base, context + 16512);
+    const uint32_t device = nativeGuest32(base, context + 15748);
+    if (!boundVertex || pendingPrepare || !device || uint64_t(device) + 12432 > 0x100000000ull)
+        return 0;
+    if (!elements[0].vertices || elements[0].vertices != boundVertex || !elements[0].indices || !elements[0].triangles)
+        return 0;
+    if (!nativeGuestRange(context + 17180, 4) || !nativeGuestRange(device + 12428, 4))
+        return 0;
+    const unsigned tillAudit = 63u - (recordRepeatCounts.audit & 63u);
+    if (!tillAudit) return 0;
+    const size_t maxElements = (std::min)(remaining, (std::min)(size_t(tillAudit), size_t(64)));
+    if (fastRepeatEmitterMode == 2) {
+        StoredGeometryCache::FastBatchInput in{elements[0].vertices, elements[0].indices,
+                                              elements[0].first, uint32_t(elements[0].triangles) * 3u};
+        StoredGeometryCache::FastBatchOutput out;
+        if (storedGeometryCache().drawFastBatch(base, boundVertex, &in, 1, &out) != 1) return 0;
+        checkState.active = true;
+        checkState.expectedBoundIB = out.boundIndexBuffer;
+        checkState.device = device;
+        checkState.vertices = out.vertices;
+        checkState.indices = out.indices;
+        checkState.firstIndex = out.firstIndex;
+        checkState.indexCount = out.indexCount;
+        lastRepeatCheckOutcome.valid = true;
+        lastRepeatCheckOutcome.queued = false;
+        return 0;
+    }
+    size_t scan = 1;
+    while (scan < maxElements && elements[scan].vertices == boundVertex &&
+           elements[scan].indices && elements[scan].triangles) {
+        ++scan;
+    }
+    std::array<StoredGeometryCache::FastBatchInput, 64> inputs;
+    std::array<StoredGeometryCache::FastBatchOutput, 64> outputs;
+    for (size_t j = 0; j < scan; ++j) {
+        inputs[j] = {elements[j].vertices, elements[j].indices, elements[j].first,
+                     uint32_t(elements[j].triangles) * 3u};
+    }
+    const size_t verified = storedGeometryCache().drawFastBatch(base, boundVertex, inputs.data(), scan, outputs.data());
+    if (!verified) return 0;
+    size_t queued = 0;
+    uint32_t lastBoundIB = 0;
+    try {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (!active || !repeatAnchorPending()) return 0;
+        const WorldDraw& state = *repeatAnchor.draw;
+        if (state.material == WorldMaterial::post && state.fragmentName == "XREngine_DepthFog") return 0;
+        const size_t maxQueue = liveStreaming() ? livePartCommands : size_t(4096);
+        const size_t availQueue = pending.size() < maxQueue ? (maxQueue - pending.size()) : 0;
+        const size_t maxProcess = (std::min)(verified, availQueue);
+        if (!maxProcess) return 0;
+        const auto* firstV = outputs[0].vertices;
+        if (!firstV || (outputs[0].pinEpoch && outputs[0].pinEpoch != framePinEpoch)) return 0;
+        bool vInserted = pendingGeometry.contains(firstV);
+        const size_t vExtraVerts = vInserted ? 0 : firstV->vertexCount;
+        const size_t vExtraBytes = vInserted ? 0 : firstV->bytes();
+        if (pendingWorldVertices + vExtraVerts > 4 * 1024 * 1024 ||
+            pendingGeometryBytes + vExtraBytes > worldGeometryByteLimit) return 0;
+        if (pending.capacity() < pending.size() + maxProcess) pending.reserve(pending.size() + maxProcess);
+        const auto* stateAttr = state.attributes.data();
+        const bool needFogObserve = screenFog.watching && (stateAttr[95] & 4) &&
+                                    !((stateAttr[95] & 2) && stateAttr[96] == 3) && state.targets[4] && screenFog.enabled;
+        const auto* unownedWorld = repeatAnchor.draw;
+        const StoredGeometry* prevTrackedI = nullptr;
+        for (; queued < maxProcess; ++queued) {
+            const auto& item = outputs[queued];
+            const auto* iPtr = item.indices;
+            if (!iPtr) break;
+            const bool iAlreadyTracked = (iPtr == firstV) ? vInserted : (iPtr == prevTrackedI || pendingGeometry.contains(iPtr));
+            size_t additionalVertices = vInserted ? 0 : vExtraVerts;
+            size_t additionalBytes = vInserted ? 0 : vExtraBytes;
+            bool needInsertI = false;
+            if (!iAlreadyTracked && iPtr != firstV) {
+                additionalVertices += iPtr->vertexCount;
+                additionalBytes += iPtr->bytes();
+                needInsertI = true;
+            }
+            if (pendingWorldVertices + additionalVertices > 4 * 1024 * 1024 ||
+                pendingGeometryBytes + additionalBytes > worldGeometryByteLimit) break;
+            if (needFogObserve && !screenFogObserveRepeat(state, screenFogGeometryKey(firstV->id, iPtr->id,
+                                                                                        item.firstIndex, item.indexCount)))
+                break;
+            auto& command = pending.emplace_back();
+            command.promptContext = state.promptContext;
+            command.world = unownedReference(unownedWorld);
+            if (!vInserted) {
+                if (pendingGeometry.insert(firstV)) {
+                    pendingGeometryBytes += firstV->bytes();
+                    pendingWorldVertices += firstV->vertexCount;
+                }
+                vInserted = true;
+            }
+            if (needInsertI && pendingGeometry.insert(iPtr)) {
+                pendingGeometryBytes += iPtr->bytes();
+                pendingWorldVertices += iPtr->vertexCount;
+            }
+            prevTrackedI = iPtr;
+            command.repeat = {unownedReference(firstV), unownedReference(iPtr),
+                              item.firstIndex, item.indexCount, item.pinEpoch};
+            lastBoundIB = item.boundIndexBuffer;
+        }
+        pendingCounts.worldDraws += queued;
+        worldQueued += queued;
+    } catch (...) { return 0; }
+    if (!queued) return 0;
+    writeNativeGuest32(base, context + 17180, nativeGuest32(base, context + 17180) & 0x3FFFFFFFu);
+    writeNativeGuest32(base, device + 12428, lastBoundIB);
+    recordRepeatCounts.audit += uint32_t(queued);
+    recordRepeatCounts.repeats += queued;
+    fogEmitter.armed = false;
+    fogEmitter.elementActive = false;
+    fogEmitter.executed += queued;
+    ++fastRepeatEmitterCounts.batches;
+    fastRepeatEmitterCounts.batched += queued;
+    return queued;
+}
+void screenFogEmitterVerifyRepeatCheck(uint8_t* base, const FastRepeatCheckState& checkState) noexcept {
+    if (!checkState.active) return;
+    ++fastRepeatEmitterCounts.checked;
+    if (!fogEmitter.observed || fogEmitter.absorbed) return;
+    const uint32_t actualIB = nativeGuest32(base, checkState.device + 12428);
+    const uint32_t actualCtxFlags = nativeGuest32(base, context + 17180) & 0xC0000000u;
+    bool mismatch = (actualIB != checkState.expectedBoundIB) || (actualCtxFlags != 0);
+    if (lastRepeatCheckOutcome.valid && lastRepeatCheckOutcome.queued) {
+        if (lastRepeatCheckOutcome.vertices != checkState.vertices ||
+            lastRepeatCheckOutcome.indices != checkState.indices ||
+            lastRepeatCheckOutcome.firstIndex != checkState.firstIndex ||
+            lastRepeatCheckOutcome.indexCount != checkState.indexCount)
+            mismatch = true;
+    }
+    if (mismatch && ++fastRepeatEmitterCounts.mismatches <= 16) {
+        std::fprintf(stderr, "[FastRepeatEmitter] MISMATCH actualIB=%08X expectedIB=%08X ctxHi=%08X queued=%d\n",
+            actualIB, checkState.expectedBoundIB, actualCtxFlags, int(lastRepeatCheckOutcome.queued));
+    }
+    lastRepeatCheckOutcome.valid = false;
 }
 // A predicted repeat that was captured in full instead: it must equal its anchor in everything but geometry.
 static void auditRepeatedWorld(const WorldDraw& fresh) {
@@ -2118,6 +2325,25 @@ static void auditRepeatedWorld(const WorldDraw& fresh) {
     ++counts.audits;
     const char* field=nullptr;
     if(sameCapturedWorldDraw(*repeatAnchor.draw,fresh,field,true)) {++counts.agreed;return;}
+    if(field && std::strcmp(field,"textureObjects")==0 &&
+       repeatAnchor.draw->textureIds==fresh.textureIds &&
+       sameCapturedWorldDraw(*repeatAnchor.draw,fresh,field,true,true)) {
+        // A background streaming worker updated a guest texture's residency
+        // header between the anchor and this repeat without going through a
+        // completed publish; invalidate the anchor's texture generations and
+        // let this full capture become the new anchor instead of disabling repeats.
+        for(unsigned s=0;s<16;++s) {
+            const auto& a=repeatAnchor.draw->textureObjects[s];
+            const auto& b=fresh.textureObjects[s];
+            if(a.object!=b.object || a.storage!=b.storage || a.firstMip!=b.firstMip ||
+               a.width!=b.width || a.height!=b.height || a.format!=b.format ||
+               a.exponent!=b.exponent || a.faces!=b.faces || a.mipLevels!=b.mipLevels) {
+                if(fresh.textureIds[s])bumpColorId(fresh.textureIds[s]);
+            }
+        }
+        ++counts.streamInvalidated;
+        return;
+    }
     ++counts.mismatches;
     if(!counts.failed) {
         counts.failed=true;
@@ -2166,6 +2392,11 @@ void printNativeLayerCounters() {
         c.checked.load(), c.mismatches.load(), c.resolveMismatches.load(), c.bindingMismatches.load(), c.presenceMismatches.load(),
         hot[2], c.immediateFallback.load(), c.immediateChecked.load(), c.immediateMismatches.load(),
         c.retainChecked.load(), c.retainMismatches.load());
+    std::fprintf(stderr, "[FastRepeatEmitter] mode=%d batches=%llu batched=%llu checked=%llu mismatches=%llu\n",
+        fastRepeatEmitterMode, static_cast<unsigned long long>(fastRepeatEmitterCounts.batches),
+        static_cast<unsigned long long>(fastRepeatEmitterCounts.batched),
+        static_cast<unsigned long long>(fastRepeatEmitterCounts.checked),
+        static_cast<unsigned long long>(fastRepeatEmitterCounts.mismatches));
 }
 namespace {
 void nativeLayerFrame() noexcept {
@@ -2291,7 +2522,7 @@ __attribute__((hot)) void nativeLayerObserveStoredDraw(uint8_t* base, const Stor
     try { if (screenFogTake(base, binding, draw)) return; } catch (...) {}
     lastQueuedWorld = {};
     previewQueueCapturedWorld(base, std::move(draw));
-    if (recordRepeatMode == 1 && lastQueuedWorld.draw && fogEmitter.elementActive && fogEmitter.thread == GetCurrentThreadId()) {
+    if (recordRepeatMode == 1 && lastQueuedWorld.draw && fogEmitter.elementActive && fogEmitter.thread == currentThreadIdFast()) {
         static_cast<QueuedWorld&>(repeatAnchor) = lastQueuedWorld;
         repeatAnchor.record = fogEmitter.recordSerial;
         repeatAnchor.prepares = engineVertexProgramPrepares();
@@ -2464,9 +2695,81 @@ void previewObserveDisplayGamma(uint8_t* base,uint32_t ramp,bool piecewise) {
         previous=std::move(table);
     }catch(...){}
 }
+namespace {
+struct PreviewRetireWorker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::condition_variable drainedCv;
+    std::deque<std::vector<SimpleMesh>> queue;
+    bool busy=false;
+    bool stop=false;
+    std::thread thread;
+
+    void ensureStarted() {
+        if(!thread.joinable())thread=std::thread([this]{run();});
+    }
+    void run() {
+        for(;;) {
+            std::vector<SimpleMesh> batch;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock,[this]{return stop || !queue.empty();});
+                if(queue.empty()) {
+                    if(stop)return;
+                    continue;
+                }
+                batch=std::move(queue.front());
+                queue.pop_front();
+                busy=true;
+            }
+            batch.clear();
+            {
+                std::lock_guard recycleLock(queueMutex);
+                returnRecycledFrameLocked(std::move(batch));
+            }
+            {
+                std::lock_guard lock(mutex);
+                busy=false;
+                if(queue.empty())drainedCv.notify_all();
+            }
+        }
+    }
+    void enqueue(std::vector<SimpleMesh>&& batch) {
+        {
+            std::lock_guard lock(mutex);
+            ensureStarted();
+            if(queue.size()<2) {
+                queue.push_back(std::move(batch));
+                cv.notify_one();
+                return;
+            }
+        }
+        batch.clear();
+        std::lock_guard recycleLock(queueMutex);
+        returnRecycledFrameLocked(std::move(batch));
+    }
+    void drain() {
+        std::unique_lock lock(mutex);
+        drainedCv.wait(lock,[this]{return queue.empty() && !busy;});
+    }
+    ~PreviewRetireWorker() {
+        {
+            std::lock_guard lock(mutex);
+            stop=true;
+        }
+        cv.notify_all();
+        if(thread.joinable())thread.join();
+    }
+};
+PreviewRetireWorker& previewRetireWorker() {
+    static PreviewRetireWorker worker;
+    return worker;
+}
+}
 void setPreviewFrameBackpressure(bool enabled,bool streaming) {
     {std::lock_guard lock(queueMutex);frameBackpressure=enabled;streamLargeFrames=enabled && streaming;}
     if(!enabled)frameConsumed.notify_all();
+    if(!enabled || !streaming)previewRetireWorker().drain();
 }
 void setPreviewFrameTimelineEnabled(bool enabled) {
     std::lock_guard lock(queueMutex);
@@ -2638,7 +2941,13 @@ void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
     ++pendingPartSerial;
     // The consumer returns only empty storage. Reuse capacity without moving
     // thousands of commands through the vector's growth stages every frame.
-    pending.swap(recycledFrame);
+    if (!recycledFrames.empty()) {
+        auto best = std::max_element(recycledFrames.begin(), recycledFrames.end(),
+            [](const auto& a, const auto& b) { return a.capacity() < b.capacity(); });
+        pending.swap(*best);
+        if (best + 1 != recycledFrames.end()) *best = std::move(recycledFrames.back());
+        recycledFrames.pop_back();
+    }
     if(pending.capacity())frameBufferReuses.fetch_add(1,std::memory_order_relaxed);
     pendingVertices = pendingVideoBytes = pendingColorBytes = 0;
     pendingGeometry.clear();pendingGeometryBytes=pendingWorldVertices=0;
@@ -2688,6 +2997,7 @@ bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,P
         frameAvailable.wait_for(lock,std::chrono::milliseconds(waitMilliseconds),[]{return !readyParts.empty();});
     }
     if (readyParts.empty()) return false;
+    const bool asyncRetire = frameBackpressure && streamLargeFrames;
     if(part)*part=std::move(readyParts.front().part);
     auto completed=std::move(readyParts.front().commands);
     readyParts.pop_front();frameReady=!readyParts.empty();
@@ -2695,11 +3005,15 @@ bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,P
     // Retiring thousands of draw snapshots must not hold the producer's
     // queue lock. Their immutable shared resources outlive either frame.
     frame.swap(completed);
+    if(asyncRetire && completed.size()>=256) {
+        previewRetireWorker().enqueue(std::move(completed));
+        return true;
+    }
     completed.clear();
     // Never destroy retained resources under queueMutex. Publish only the
-    // cleared allocation, retaining at most one spare command buffer.
+    // cleared allocation, retaining a small pool of spare command buffers.
     {std::lock_guard recycleLock(queueMutex);
-        if(completed.capacity()>recycledFrame.capacity())completed.swap(recycledFrame);
+        returnRecycledFrameLocked(std::move(completed));
     }
     return true;
 }

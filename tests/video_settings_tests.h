@@ -523,7 +523,7 @@ static void testVideoSettings(PPCContext& ctx) {
           "invalid aspect direction changed settings");
     auto resolutionSelection = graphicsSettings(); resolutionSelection.renderHeight = 360;
     setGraphicsSettings(resolutionSelection);
-    for (const auto height : {480u,720u,1080u,1440u,2160u,360u}) {
+    for (const auto height : {480u,540u,600u,720u,1080u,1440u,2160u,360u}) {
         changeVideoSetting("darkrecomp.resolution", 1);
         check(graphicsSettings().renderHeight == height, "resolution menu skipped a supported setting or failed to wrap");
         check(videoSettingLabel("darkrecomp.resolution").find(std::to_string(height) + "P") != std::string::npos,

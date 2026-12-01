@@ -110,6 +110,26 @@ static void testRepeatComparison() {
     b.constants.vectors[3]={0,1,0,0};
     require(!sameCapturedWorldDraw(a,b,field,true) && field && std::string_view(field)=="constants.vectors",
             "The state comparison missed a vertex constant");
+    WorldDraw c=a, d=a;
+    c.textureIds[0]=3170; d.textureIds[0]=3170;
+    c.textureObjects[0].object=0xBD04BDB0; d.textureObjects[0].object=0xBD04BDB0;
+    c.textureObjects[0].firstMip=3; d.textureObjects[0].firstMip=0;
+    require(!sameCapturedWorldDraw(c,d,field,true) && field && std::string_view(field)=="textureObjects",
+            "The full state comparison ignored streaming textureObjects changes");
+    require(sameCapturedWorldDraw(c,d,field,true,true) && !field,
+            "Ignoring streaming textureObjects did not succeed when other state matched");
+    d.samplers[0].minLinear=true;
+    require(!sameCapturedWorldDraw(c,d,field,true,true) && field && std::string_view(field)=="samplers",
+            "Ignoring streaming textureObjects concealed a sampler difference");
+    std::vector<SimpleMesh> repeatPart(2);
+    auto sharedWorld=std::make_shared<WorldDraw>(a);
+    repeatPart[0].world=sharedWorld;
+    repeatPart[1].world=unownedReference(sharedWorld.get());
+    const auto keptRepeat=keepWorldDraw(repeatPart,1);
+    repeatPart.clear();
+    sharedWorld.reset();
+    require(keptRepeat.get()!=nullptr && keptRepeat.use_count()>=1,
+            "keepWorldDraw failed to retain owner for an unowned repeat WorldDraw");
 }
 static void testDecodedDrawRequest() {
     DecodedDrawRequest request;

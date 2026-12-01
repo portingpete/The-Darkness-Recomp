@@ -179,8 +179,10 @@ static void otherworldGrainContract(WorldRendererD3D11& renderer,unsigned scale)
             const double u=(x+.5)/(width*scale),v=(y+.5)/(height*scale);
             bool stable=true;
             auto sampleNoise=[&](double nx,double ny) {
+                // D3D11 guarantees 8-bit sub-texel precision (1/256 ~= 0.00391 texels),
+                // so skip samples within 1/256 texel of a point-sampled texel edge.
                 for(double coordinate:{nx,ny})if(coordinate>0 && coordinate<1)
-                    stable&=std::abs(coordinate*4-std::round(coordinate*4))>.0005;
+                    stable&=std::abs(coordinate*4-std::round(coordinate*4))>.004;
                 const unsigned ix=unsigned((std::clamp)(int(std::floor(nx*4)),0,3));
                 const unsigned iy=unsigned((std::clamp)(int(std::floor(ny*4)),0,3));
                 std::array<double,4> result{};

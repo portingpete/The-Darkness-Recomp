@@ -130,6 +130,34 @@ static std::array<float,9> bloomWeights() {
     for(auto& value:weights)value=float(value/total);
     return weights;
 }
+static void bloomPartialRefreshContract(WorldRendererD3D11& renderer,unsigned scale) {
+    auto draw=colorGradeDraw(colorGradeQuad(8,8,8,8),4981,8,8);
+    draw.fragmentName="XRUtil_ShrinkTexture8";draw.fragmentConstants[0]={1.0f/64,1.0f/64,0,0};
+    draw.samplers[0]=colorGradeSampler(true,2);
+    auto image=bloomFixture(64,64,scale,3);
+    auto logical=bloomAverage(bloomImage(*image),scale);
+    draw.textureObjects[0]=bloomSeed(renderer,image,scale,4982,4983);
+    bloomDraw(renderer,draw); // Materialize the entire logical texture first.
+
+    WorldClear clear;clear.flags=1;clear.targets[0]=4984;clear.viewport={0,0,16,16};
+    WorldResolve copy;copy.targets=clear.targets;copy.viewport=clear.viewport;
+    copy.destination=draw.textureObjects[0];copy.rectangle={0,0,13,10};
+    for(unsigned i=0;i<2;++i) {
+        copy.offset=i?std::array{40u,40u}:std::array{8u,16u};
+        clear.color=i?EngineVector{0,1,0,1}:EngineVector{1,0,0,1};
+        renderer.clear(clear);
+        require(renderer.resolve(copy),"Partial bloom atlas resolve rejected");
+        // Both completed resolve rectangles include the rounded 16x16 tile.
+        for(unsigned y=0;y<16;++y)for(unsigned x=0;x<16;++x)
+            logical.pixels[(y+copy.offset[1])*64+x+copy.offset[0]]=
+                {double(clear.color[0]),double(clear.color[1]),0,1};
+    }
+    bloomDraw(renderer,draw);
+    std::vector<BloomPixel> expected(size_t(8*scale)*8*scale);
+    for(unsigned y=0;y<8*scale;++y)for(unsigned x=0;x<8*scale;++x)
+        expected[size_t(y)*8*scale+x]=bloomShrinkOracle(logical,(x/scale+.5)/8,(y/scale+.5)/8);
+    bloomCheckSurface(renderer,draw,scale,expected,"disjoint-offset-resolves",.001);
+}
 static WorldDraw bloomGaussianDraw(unsigned width,unsigned height,const char* program) {
     auto draw=colorGradeDraw(colorGradeQuad(width,height,width,height),4203,width,height);
     draw.fragmentName=program;draw.samplers[0]=colorGradeSampler(true,2);
@@ -583,7 +611,7 @@ static void bloomAtlasFringeContract(WorldRendererD3D11& renderer,unsigned scale
 static void bloomResolutionContract(ID3D11Device* device,ID3D11DeviceContext* context) {
     for(unsigned scale:{1u,2u,3u}) {
         context->ClearState();WorldRendererD3D11 renderer(device,context,scale);
-        bloomShrinkContract(renderer,scale);bloomGaussianContract(renderer,scale);
+        bloomShrinkContract(renderer,scale);bloomPartialRefreshContract(renderer,scale);bloomGaussianContract(renderer,scale);
         bloomWideContract(renderer,scale);bloomFinalContract(renderer,scale);bloomRetailChainContract(renderer,scale);
         bloomAtlasFringeContract(renderer,scale);
     }

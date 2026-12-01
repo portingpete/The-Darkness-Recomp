@@ -49,6 +49,7 @@ struct GraphicsSettings {
     unsigned subtitleScalePercent = 100; // Applies immediately; 100 preserves the original text size.
     DisplayAspectMode aspectMode = DisplayAspectMode::Auto; // Applied at startup; Auto preserves display aspect.
     bool reduceLightFlicker = false; // Applies immediately; retain original lighting by default.
+    bool showFps = false; // Applies immediately; opt-in on-screen FPS counter.
     bool operator==(const GraphicsSettings&) const = default;
 };
 bool validGraphicsSettings(const GraphicsSettings&) noexcept;

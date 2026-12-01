@@ -23,6 +23,83 @@ struct Handle {
     HANDLE value = INVALID_HANDLE_VALUE;
     ~Handle() { if (value != INVALID_HANDLE_VALUE && value) CloseHandle(value); }
 };
+
+// The launcher outlives the game so a crash in the child also restores the
+// original desktop. Neither mode change writes Windows display preferences.
+class PlayDisplayMode {
+    Handle session_;
+    std::wstring device_;
+    DEVMODEW original_{};
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths_;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes_;
+    bool changed_ = false;
+    static constexpr DWORD fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                                    DM_DISPLAYFREQUENCY | DM_DISPLAYFLAGS;
+    static bool isGameMode(const DEVMODEW& mode) {
+        return mode.dmPelsWidth == 1920 && mode.dmPelsHeight == 1080 &&
+               mode.dmDisplayFrequency == 60 && !(mode.dmDisplayFlags & DM_INTERLACED);
+    }
+    void captureDesktop() {
+        UINT32 pathCount = 0, modeCount = 0;
+        LONG status;
+        do {
+            if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
+                throw std::runtime_error("Cannot read the active display configuration.");
+            paths_.resize(pathCount);
+            modes_.resize(modeCount);
+            status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths_.data(),
+                                        &modeCount, modes_.data(), nullptr);
+        } while (status == ERROR_INSUFFICIENT_BUFFER);
+        if (status != ERROR_SUCCESS) throw std::runtime_error("Cannot capture desktop signal timings.");
+        paths_.resize(pathCount);
+        modes_.resize(modeCount);
+    }
+public:
+    void enter() {
+        session_.value = CreateMutexW(nullptr, FALSE, L"Local\\DarkRecompTemporaryDisplayMode");
+        if (!session_.value) throw std::runtime_error("Cannot reserve the game display session.");
+        if (GetLastError() == ERROR_ALREADY_EXISTS)
+            throw std::runtime_error("A temporary game display session is already running.");
+        MONITORINFOEXW monitor{};
+        monitor.cbSize = sizeof(monitor);
+        if (!GetMonitorInfoW(MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY), &monitor))
+            throw std::runtime_error("Cannot identify the primary monitor.");
+        device_ = monitor.szDevice;
+        original_.dmSize = sizeof(original_);
+        if (!EnumDisplaySettingsExW(device_.c_str(), ENUM_CURRENT_SETTINGS, &original_, 0))
+            throw std::runtime_error("Cannot read the current desktop mode.");
+        if (isGameMode(original_)) return;
+        captureDesktop();
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        for (DWORD i = 0; EnumDisplaySettingsExW(device_.c_str(), i, &mode, 0); ++i) {
+            if (!isGameMode(mode) || mode.dmBitsPerPel != original_.dmBitsPerPel) continue;
+            mode.dmFields = fields;
+            if (ChangeDisplaySettingsExW(device_.c_str(), &mode, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL)
+                continue;
+            changed_ = true;
+            DEVMODEW actual{};
+            actual.dmSize = sizeof(actual);
+            if (EnumDisplaySettingsExW(device_.c_str(), ENUM_CURRENT_SETTINGS, &actual, 0) && isGameMode(actual)) return;
+            throw std::runtime_error("Windows did not activate the requested 1080p 60 Hz mode.");
+        }
+        throw std::runtime_error("The monitor could not switch to 1920x1080 at 60 Hz.");
+    }
+    bool restore() {
+        if (!changed_) return true;
+        // A GDI desktop mode can be scaled into a different physical signal.
+        // Restore both, including the original scaling policy and refresh timing.
+        if (SetDisplayConfig(UINT32(paths_.size()), paths_.data(), UINT32(modes_.size()), modes_.data(),
+                             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG) != ERROR_SUCCESS) {
+            original_.dmFields = fields;
+            ChangeDisplaySettingsExW(device_.c_str(), &original_, nullptr, 0, nullptr);
+            return false;
+        }
+        changed_ = false;
+        return true;
+    }
+    ~PlayDisplayMode() { restore(); }
+};
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
@@ -30,6 +107,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         bool muted = true;
         bool captureFrames = false;
         bool shadowCapture = false;
+        bool temporaryDisplay = false;
         int argumentCount=0;
         auto rawArguments=CommandLineToArgvW(GetCommandLineW(),&argumentCount);
         if(!rawArguments)throw std::runtime_error("Cannot parse launcher arguments.");
@@ -42,6 +120,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             else if (option == L"--mute") muted = true;
             else if (option == L"--capture-frames") captureFrames = true;
             else if (option == L"--shadow-capture") shadowCapture = true;
+            else if (option == L"--display-1080p60") temporaryDisplay = true;
             else if(option==L"--game-dir") {
                 if(++i==argumentCount)throw std::runtime_error("--game-dir requires a directory.");
                 requestedGameDirectory=std::filesystem::absolute(rawArguments[i]);
@@ -99,13 +178,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         startup.hStdOutput = startup.hStdError = log.value;
         startup.hStdInput = input.value;
         PROCESS_INFORMATION process{};
+        PlayDisplayMode displayMode;
+        if (temporaryDisplay) displayMode.enter();
         // Inherit the interactive launcher's desktop. CREATE_NO_WINDOW suppresses
         // only a console; the child's native game window remains visible.
         if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,
                             CREATE_NO_WINDOW, nullptr, root.c_str(), &startup, &process))
             throw std::runtime_error("Cannot start DarkRecomp.exe on the interactive desktop.");
         CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+        Handle child{process.hProcess};
+        if (temporaryDisplay) {
+            if (WaitForSingleObject(child.value, INFINITE) != WAIT_OBJECT_0)
+                throw std::runtime_error("Cannot wait for the game to exit.");
+            if (!displayMode.restore()) throw std::runtime_error("Windows could not restore the original desktop mode.");
+            DWORD exitCode = 0;
+            if (GetExitCodeProcess(child.value, &exitCode)) return static_cast<int>(exitCode);
+        }
         return 0;
     } catch (const std::exception& error) {
         MessageBoxA(nullptr, error.what(), "DarkRecomp preview launch failed", MB_OK | MB_ICONERROR);

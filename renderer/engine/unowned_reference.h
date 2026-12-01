@@ -1,7 +1,19 @@
 #pragma once
+#include <cstdint>
 #include <memory>
 
 namespace DarkRecomp {
+// Non-copyable intrusive cache back-link on immutable geometry/image objects.
+// Cloned objects never inherit an existing cache entry link.
+struct GpuCacheLink {
+    mutable uint64_t owner = 0;
+    mutable void* entry = nullptr;
+    GpuCacheLink() noexcept = default;
+    GpuCacheLink(const GpuCacheLink&) noexcept {}
+    GpuCacheLink(GpuCacheLink&&) noexcept {}
+    GpuCacheLink& operator=(const GpuCacheLink&) noexcept { owner = 0; entry = nullptr; return *this; }
+    GpuCacheLink& operator=(GpuCacheLink&&) noexcept { owner = 0; entry = nullptr; return *this; }
+};
 // A queued world draw refers to its stored geometry and decoded images
 // without owning them: reference counts taken and released for every draw
 // were the largest shared cost of the engine and display threads. The owners

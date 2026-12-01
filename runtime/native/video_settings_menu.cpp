@@ -93,7 +93,7 @@ bool changeVideoSetting(std::string_view action, int direction) noexcept {
     else if (action == "darkrecomp.vsync") settings.verticalSync = !settings.verticalSync;
     else if (action == "darkrecomp.mode") settings.fullscreen = !settings.fullscreen;
     else if (action == "darkrecomp.resolution")
-        settings.renderHeight = step(settings.renderHeight, direction, std::array{360u, 480u, 720u, 1080u, 1440u, 2160u});
+        settings.renderHeight = step(settings.renderHeight, direction, std::array{360u, 480u, 540u, 600u, 720u, 1080u, 1440u, 2160u});
     else if (action == "darkrecomp.aspect")
         settings.aspectMode = DisplayAspectMode(step(unsigned(settings.aspectMode), direction, std::array{0u, 1u}));
     else if (action == "darkrecomp.fps")

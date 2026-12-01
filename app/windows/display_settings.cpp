@@ -87,7 +87,8 @@ GraphicsSettings loadGraphicsSettings(const std::filesystem::path& path) noexcep
                          kMinimumSubtitleScalePercent, kMaximumSubtitleScalePercent),
             DisplayAspectMode(readUnsigned(path, L"AspectMode", unsigned(defaults.aspectMode),
                                            0, unsigned(DisplayAspectMode::Stretch4x3))),
-            readUnsigned(path, L"ReduceLightFlicker", defaults.reduceLightFlicker, 0, 1) != 0};
+            readUnsigned(path, L"ReduceLightFlicker", defaults.reduceLightFlicker, 0, 1) != 0,
+            readUnsigned(path, L"ShowFps", defaults.showFps, 0, 1) != 0};
 }
 
 unsigned loadDrawDistance(const std::filesystem::path& path) noexcept {
@@ -96,6 +97,10 @@ unsigned loadDrawDistance(const std::filesystem::path& path) noexcept {
 
 bool saveDrawDistance(const std::filesystem::path& path, unsigned units) noexcept {
     return validDrawDistance(units) && writeUnsigned(path, L"DrawDistance", units);
+}
+
+bool saveShowFps(const std::filesystem::path& path, bool enabled) noexcept {
+    return writeUnsigned(path, L"ShowFps", enabled);
 }
 
 namespace {
@@ -127,6 +132,7 @@ bool saveSettings(const std::filesystem::path& path, float fov, const GraphicsSe
             !writeUnsigned(staging, L"SubtitleScalePercent", settings.subtitleScalePercent) ||
             !writeUnsigned(staging, L"AspectMode", unsigned(settings.aspectMode)) ||
             !writeUnsigned(staging, L"ReduceLightFlicker", settings.reduceLightFlicker) ||
+            !writeUnsigned(staging, L"ShowFps", settings.showFps) ||
             (language && !saveGameLanguage(staging, *language))) return false;
         WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary);
         return MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
