@@ -139,9 +139,9 @@ def read_log(path: Path | None) -> LogData:
 
 # ---------------------------------------------------------------- analysis
 
-def budget_ms(row: dict[str, float], fallback: float) -> float:
-    target = row.get("target_fps", 0)
-    return 1000.0 / target if target else fallback
+def budget_ms(target_fps: float) -> float:
+    # FrameTimeline::budgetMs uses a 60 Hz reference when the cap is Unlimited.
+    return 1000.0 / (target_fps or 60)
 
 
 def slow_threshold(budget: float) -> float:
@@ -289,7 +289,7 @@ def describe_contributors(frame: StallFrame, limit: int = 3) -> list[str]:
     return out
 
 
-def marker_report(rows: list[dict[str, float]], logged: list[float], fallback: float) -> list[str]:
+def marker_report(rows: list[dict[str, float]], logged: list[float]) -> list[str]:
     # The log timestamps each keypress. The CSV counts presses since the last
     # accepted frame. Recover missing log entries at the recorded frame end.
     logged = sorted(logged)
@@ -316,15 +316,15 @@ def marker_report(rows: list[dict[str, float]], logged: list[float], fallback: f
         window = rows[bisect_left(times, mark - 3000):bisect_right(times, mark)]
         if not window:
             lines.append("    No frames recorded in this window.")
-        for is_world, kind in ((True, "Gameplay"), (False, "Non-gameplay")):
+        for is_world, kind in ((True, "World frames"), (False, "Other frames")):
             group = [r for r in window if bool(r.get("world", 0)) == is_world]
             if not group:
                 continue
             intervals = sorted(r["interval_ms"] for r in group)
-            slow = sum(r["interval_ms"] > slow_threshold(budget_ms(r, fallback)) for r in group)
+            slow = sum(r["interval_ms"] > slow_threshold(budget_ms(r.get("target_fps", 0))) for r in group)
             worst = max(group, key=lambda r: r["interval_ms"])
             detail = f" at {worst['t_ms'] / 1000:.3f} s"
-            worst_budget = budget_ms(worst, fallback)
+            worst_budget = budget_ms(worst.get("target_fps", 0))
             if worst["interval_ms"] > slow_threshold(worst_budget):
                 detail += f" ({classify(worst, worst_budget).cause})"
             lines.append(f"    {kind} {slow}/{len(group)} slow frames, median {statistics.median(intervals):.1f} ms, "
@@ -343,7 +343,7 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
     median = statistics.median(intervals)
     targets = Counter(int(value(r, "target_fps")) for r in rows)
     target = targets.most_common(1)[0][0]
-    fallback = median if not target else 1000.0 / target
+    typical_budget = budget_ms(target)
     duration = (value(rows[-1], "t_ms") - value(rows[0], "t_ms")) / 1000.0
 
     say("FRAME-DROP ANALYSIS")
@@ -357,7 +357,7 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
         f"p95 {percentile(intervals, .95):.2f}, p99 {percentile(intervals, .99):.2f}, max {intervals[-1]:.2f} ms.")
     if gpu_values:
         say(f"GPU span per frame: median {statistics.median(gpu_values):.2f} ms, p95 {percentile(gpu_values, .95):.2f} ms "
-            f"(budget {fallback:.2f} ms).")
+            f"(budget {typical_budget:.2f} ms).")
     cpu_values = [value(r, "engine_cpu_ms") for r in population if value(r, "engine_cpu_ms") >= 0]
     wall_values = [value(r, "engine_wall_ms") for r in population if value(r, "engine_wall_ms") > 0]
     if cpu_values and wall_values:
@@ -366,12 +366,12 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
 
     slow = []
     for row in population:
-        budget = budget_ms(row, fallback)
+        budget = budget_ms(row.get("target_fps", 0))
         if value(row, "interval_ms") > slow_threshold(budget):
             slow.append((row, budget, classify(row, budget)))
     excess_total = sum(value(r, "interval_ms") - b for r, b, _ in slow)
     say(f"Slow frames: {len(slow)} of {len(population)} ({100.0 * len(slow) / len(population):.2f}%), "
-        f"{excess_total:.0f} ms lost beyond budget. Threshold: {slow_threshold(fallback):.1f} ms.")
+        f"{excess_total:.0f} ms lost beyond budget. Threshold at the most common setting: {slow_threshold(typical_budget):.1f} ms.")
     if not slow:
         say("No gameplay frame exceeded the slow-frame threshold.")
     else:
@@ -472,7 +472,7 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
             for (stream, function), ms in sorted(totals.items(), key=lambda item: -item[1])[:15]:
                 say(f"  {ms:9.1f}  {stream:<8} {function}")
 
-    out.extend(marker_report(rows, log.markers, fallback))
+    out.extend(marker_report(rows, log.markers))
 
     notes = []
     if log.shader_compiles:
