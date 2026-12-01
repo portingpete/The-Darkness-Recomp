@@ -2943,6 +2943,20 @@ void WorldRendererD3D11::uploadPackedVertices(ID3D11Buffer* original,UINT first,
     }
 }
 
+void WorldRendererD3D11::releaseVertexAllocation(uint32_t pageIndex,uint32_t alignedBytes) noexcept {
+    auto retired = vbArena_.release(pageIndex, alignedBytes);
+    if (!retired) return;
+
+    auto packed = packedPages_.find(retired.Get());
+    if (packed != packedPages_.end()) {
+        if (boundVB_ == packed->second.buffer.Get()) {
+            boundVB_ = nullptr;
+            boundVBOffset_ = 0;
+        }
+        packedPages_.erase(packed);
+    }
+}
+
 void WorldRendererD3D11::bindWorldVertices(ID3D11Buffer* buffer,UINT offset) {
     UINT stride=sizeof(Native::WorldVertex);
     const bool hasSkinLayout=boundVertex_ && boundVertex_->skinLayout(true);
@@ -3825,7 +3839,7 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
                 }
                 if(oldest->second.arenaPage!=UINT32_MAX) {
                     if(boundVB_==oldest->second.rawBuffer) {boundVB_=nullptr;boundVBOffset_=0;}
-                    vbArena_.release(oldest->second.arenaPage,oldest->second.arenaBytes);
+                    releaseVertexAllocation(oldest->second.arenaPage,oldest->second.arenaBytes);
                 } else {
                     transientBuffers_.recycle(oldest->second.buffer,oldest->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
                 }
@@ -5406,7 +5420,7 @@ void WorldRendererD3D11::beginFrame() {
                 if(it->second.source && (it->second.source->address || it->second.source->id))++staticEvictionGen_;
                 if(it->second.arenaPage!=UINT32_MAX) {
                     if(boundVB_==it->second.rawBuffer) {boundVB_=nullptr;boundVBOffset_=0;}
-                    vbArena_.release(it->second.arenaPage,it->second.arenaBytes);
+                    releaseVertexAllocation(it->second.arenaPage,it->second.arenaBytes);
                 } else {
                     transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
                 }
@@ -5450,7 +5464,7 @@ void WorldRendererD3D11::beginFrame() {
                 }
                 if(it->second.arenaPage!=UINT32_MAX) {
                     if(boundVB_==it->second.rawBuffer) {boundVB_=nullptr;boundVBOffset_=0;}
-                    vbArena_.release(it->second.arenaPage,it->second.arenaBytes);
+                    releaseVertexAllocation(it->second.arenaPage,it->second.arenaBytes);
                 } else {
                     transientBuffers_.recycle(it->second.buffer,it->second.transientCapacity,D3D11_BIND_VERTEX_BUFFER);
                 }

@@ -99,6 +99,10 @@ bool saveDrawDistance(const std::filesystem::path& path, unsigned units) noexcep
     return validDrawDistance(units) && writeUnsigned(path, L"DrawDistance", units);
 }
 
+bool saveShowFps(const std::filesystem::path& path, bool enabled) noexcept {
+    return writeUnsigned(path, L"ShowFps", enabled);
+}
+
 namespace {
 bool saveSettings(const std::filesystem::path& path, float fov, const GraphicsSettings& settings,
                   std::optional<GameLanguage> language) noexcept {

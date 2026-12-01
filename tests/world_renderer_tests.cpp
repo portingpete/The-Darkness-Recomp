@@ -1688,7 +1688,7 @@ static void passes(ID3D11Device* device,ID3D11DeviceContext* context) {
 // overflow (not freeze decoding it all), complete it in later frames, and
 // never starve a single huge mesh. Depth-only draws isolate the budget from
 // texture work; each owns fresh geometry so every draw is a cache miss.
-static void budgetContract(ID3D11Device* device,ID3D11DeviceContext* context) {
+static void budgetContract(ID3D11Device* device,ID3D11DeviceContext* context,bool checkPackedPages=false) {
     context->ClearState();WorldRendererD3D11 renderer(device,context);
     WorldClear clear;clear.targets={1,0,0,0,2};clear.viewport={0,0,64,64};clear.flags=49;renderer.clear(clear);
     auto b=fixture(0,false);b.descriptor.flags=0x03000000;b.descriptor.modes.fill(4);
@@ -1741,6 +1741,14 @@ static void budgetContract(ID3D11Device* device,ID3D11DeviceContext* context) {
     const auto depth=renderer.readSurface(2,true);require(depth.size()==64*64*4,"Budget depth readback extent");
     uint32_t center=0;std::memcpy(&center,depth.data()+(32*64+32)*4,4);
     require((center>>24)==127,"Deferred burst changed depth/stencil pixels");
+    if (checkPackedPages) {
+        require(renderer.packedVertexPageCount() >= 2, "Burst did not fill multiple packed vertex pages");
+        batch.clear();
+        retain.clear();
+        // Drop every external owner and cross a complete renderer cache sweep.
+        for (unsigned i=0; i<64; ++i) renderer.beginFrame();
+        require(renderer.packedVertexPageCount() == 1, "Orphaned packed vertex pages survived the sweep");
+    }
 }
 static void repeatBatchDrawContract(ID3D11Device* device,ID3D11DeviceContext* context) {
     auto makeStored=[&](uint32_t addr,uint32_t id,const std::array<EngineVector,3>& tri,
@@ -1993,7 +2001,7 @@ static void worldRendererDebugContract(ID3D11Device* device) {
 int main(int argc,char** argv) {
     ComPtr<ID3D11Device> device;
     try {
-        bool eyeGlowOnly=false,promptOnly=false;
+        bool eyeGlowOnly=false,promptOnly=false,packedPagesOnly=false;
         bool warp=false,cpuOnly=false,colorGradeOnly=false,guiFadeOnly=false,resolutionSwitchOnly=false,frontbufferOnly=false,clipPlanesOnly=false,bloomOnly=false,postCopyOnly=false,finalCaptureOnly=false,armBloomOnly=false,textureBudgetOnly=false,subtitleFontOnly=false,screenFogCompilerOnly=false;
         for(int i=1;i<argc;++i) {
             if(std::strcmp(argv[i],"--warp")==0)warp=true;
@@ -2010,6 +2018,7 @@ int main(int argc,char** argv) {
             else if(std::strcmp(argv[i],"--final-capture-only")==0)finalCaptureOnly=true;
             else if(std::strcmp(argv[i],"--arm-bloom-only")==0)armBloomOnly=true;
             else if(std::strcmp(argv[i],"--texture-budget-only")==0)textureBudgetOnly=true;
+            else if(std::strcmp(argv[i],"--packed-pages-only")==0)packedPagesOnly=true;
             else if(std::strcmp(argv[i],"--subtitle-font-only")==0)subtitleFontOnly=true;
             else if(std::strcmp(argv[i],"--screen-fog-compiler-only")==0)screenFogCompilerOnly=true;
             else throw std::runtime_error("Unknown argument; expected --warp, --cpu-only, --color-grade-only, --gui-fade-only, --resolution-switch-only, --frontbuffer-only, --clip-planes-only, --bloom-only, --post-copy-only, --final-capture-only, --arm-bloom-only, --texture-budget-only, --subtitle-font-only or --screen-fog-compiler-only");
@@ -2031,6 +2040,10 @@ int main(int argc,char** argv) {
         ComPtr<ID3D11DeviceContext> context;const D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0;
         const auto deviceFlags=GetEnvironmentVariableA("DARK_D3D_DEBUG",nullptr,0)?D3D11_CREATE_DEVICE_DEBUG:0;
         check(D3D11CreateDevice(nullptr,warp?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,nullptr,deviceFlags,&level,1,D3D11_SDK_VERSION,&device,nullptr,&context),"D3D device");
+        if(packedPagesOnly) {
+            budgetContract(device.Get(),context.Get(),true);
+            return 0;
+        }
         if(promptOnly) {
             for(unsigned scale:{1u,2u,3u}) {
                 WorldRendererD3D11 renderer(device.Get(),context.Get(),scale);

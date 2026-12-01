@@ -16,6 +16,7 @@
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace DarkRecomp {
 class WorldVertexShaderD3D11 {
@@ -190,17 +191,19 @@ private:
             pages_[idx].liveBytes=0;
             return tryPage(idx);
         }
-        void release(uint32_t pageIndex,uint32_t alignedBytes) noexcept {
-            if(pageIndex>=pages_.size())return;
+        Ptr<ID3D11Buffer> release(uint32_t pageIndex,uint32_t alignedBytes) noexcept {
+            if(pageIndex>=pages_.size())return {};
             auto& page=pages_[pageIndex];
             page.liveBytes=page.liveBytes>=alignedBytes?(page.liveBytes-alignedBytes):0;
             if(page.liveBytes==0) {
                 if(pageIndex==activePage_)page.cursor=0;
                 else {
                     totalAllocatedBytes_=totalAllocatedBytes_>=page.capacity?(totalAllocatedBytes_-page.capacity):0;
-                    page.buffer.Reset();page.capacity=0;page.cursor=0;
+                    page.capacity=0;page.cursor=0;
+                    return std::move(page.buffer);
                 }
             }
+            return {};
         }
     };
     class BatchIndexRing {
@@ -240,6 +243,7 @@ private:
     std::vector<std::array<Native::EngineVector,6>> packedSurfaceVertices_;
     std::vector<std::array<Native::EngineVector,5>> packedSkinVertices_;
     void uploadPackedVertices(ID3D11Buffer*,UINT,std::span<const Native::WorldVertex>);
+    void releaseVertexAllocation(uint32_t pageIndex,uint32_t alignedBytes) noexcept;
     void bindWorldVertices(ID3D11Buffer*,UINT);
     BatchIndexRing batchIbRing_;
     struct Geometry {std::shared_ptr<const Native::StoredGeometry> source; WorldVertexMetadata metadata; std::array<uint8_t,16> formats{}; Ptr<ID3D11Buffer> buffer; ID3D11Buffer* rawBuffer=nullptr; uint64_t used=0;UINT transientCapacity=0;UINT vbOffset=0;INT baseVertex=0;uint32_t arenaPage=UINT32_MAX,arenaBytes=0;uint64_t ringGeneration=0;
@@ -707,6 +711,7 @@ public:
     }
     uint64_t shortPathDraws() const {return shortPathDraws_;}
     uint64_t runCacheHitCount() const {return runCacheHits_;}
+    size_t packedVertexPageCount() const noexcept {return packedPages_.size();}
     size_t textureBudget() const {return imageBudget_;}
     // Render-thread-only optional upload of a complete authored image. Device
     // initialization leaves current immediate-context bindings unchanged.

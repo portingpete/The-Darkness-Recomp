@@ -55,6 +55,18 @@ int main() {
                   "invalid or missing light flicker setting did not recover independently to Off");
         }
         check(!GraphicsSettings{}.showFps, "FPS counter must be opt-in");
+        {
+            auto saved = loadGraphicsSettings(path);
+            auto preset = saved;
+            preset.renderHeight = 432;
+            preset.bloom = false;
+            preset.fullscreen = true;
+            preset.showFps = true;
+            saved.showFps = true;
+            check(setGraphicsSettings(preset) && saveShowFps(path, true) &&
+                  loadGraphicsSettings(path) == saved && graphicsSettings() == preset,
+                  "toggling the FPS counter persisted temporary preset overrides");
+        }
         for (bool enabled : {true, false}) {
             auto selected = GraphicsSettings{};
             selected.showFps = enabled;

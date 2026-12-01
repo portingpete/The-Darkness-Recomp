@@ -729,7 +729,9 @@ int wmain(int argc, wchar_t** argv) {
                     auto toggled = graphicsSettings();
                     toggled.showFps = !toggled.showFps;
                     setGraphicsSettings(toggled);
-                    requestDisplaySettingsSave();
+                    const bool saved = DarkRecomp::saveShowFps(settingsPath, toggled.showFps);
+                    reportDisplaySettingsSave(saved);
+                    if (!saved) std::fputs("[Settings] Could not save the FPS counter preference.\n", stderr);
                     std::printf("[FpsCounter] showFps=%u\n", unsigned(toggled.showFps));
                 }
                 if(manualShadowCapture && message.hwnd==window && message.message==WM_KEYDOWN &&
