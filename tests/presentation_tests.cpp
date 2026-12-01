@@ -1,4 +1,5 @@
 #include "renderer/d3d11/display_context_d3d11.h"
+#include "renderer/d3d11/hardware_device_d3d11.h"
 #include <dxgi1_5.h>
 #include <cstdio>
 #include <stdexcept>
@@ -6,6 +7,52 @@
 using Display=DarkRecomp::CDisplayContextD3D11;
 static void require(bool value,const char* message) {
     if(!value)throw std::runtime_error(message);
+}
+
+namespace {
+bool rejectDefault, rejectAll, defaultWorked;
+unsigned defaultAttempts, explicitAttempts;
+HRESULT WINAPI testDeviceCreation(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver, HMODULE software,
+                                  UINT flags, const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk,
+                                  ID3D11Device** device, D3D_FEATURE_LEVEL* selected,
+                                  ID3D11DeviceContext** context) {
+    require(count == 1 && levels[0] == D3D_FEATURE_LEVEL_11_0, "Changed renderer feature level");
+    if (adapter) {
+        ++explicitAttempts;
+        require(driver == D3D_DRIVER_TYPE_UNKNOWN, "Wrong driver type for an explicit adapter");
+        ComPtr<IDXGIAdapter1> adapter1;
+        DXGI_ADAPTER_DESC1 desc{};
+        require(SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter1))) &&
+                SUCCEEDED(adapter1->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE),
+                "Fallback tried a software adapter");
+    } else {
+        ++defaultAttempts;
+        require(driver == D3D_DRIVER_TYPE_HARDWARE, "Default adapter must use the hardware driver");
+        if (rejectDefault) return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (rejectAll) return DXGI_ERROR_UNSUPPORTED;
+    const HRESULT result = D3D11CreateDevice(adapter, driver, software, flags, levels, count, sdk, device, selected, context);
+    if (!adapter) defaultWorked = SUCCEEDED(result);
+    return result;
+}
+
+void hardwareFallbackContract() {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    require(SUCCEEDED(DarkRecomp::createHardwareDevice(device, context, testDeviceCreation)) &&
+            device && context && defaultAttempts == 1 && (defaultWorked == (explicitAttempts == 0)),
+            "Working default adapter should be used immediately");
+    rejectDefault = true;
+    explicitAttempts = 0;
+    require(SUCCEEDED(DarkRecomp::createHardwareDevice(device, context, testDeviceCreation)) &&
+            device && context && defaultAttempts == 2 && explicitAttempts > 0,
+            "Unable to recover using an enumerated hardware adapter");
+    rejectAll = true;
+    explicitAttempts = 0;
+    require(DarkRecomp::createHardwareDevice(device, context, testDeviceCreation) == DXGI_ERROR_UNSUPPORTED &&
+            !device && !context && defaultAttempts == 3 && explicitAttempts > 0,
+            "Exhausted hardware adapters should report device creation failure");
+}
 }
 struct Window {
     HWND handle=CreateWindowExW(0,L"STATIC",L"DarkRecomp presentation contract",
@@ -71,6 +118,7 @@ static void exercise(bool enableTearing) {
 }
 int main() {
     try {
+        hardwareFallbackContract();
         exercise(true);exercise(false);
         std::puts("Hidden-window GPU contracts validate API behavior, not monitor VRR activation or visible smoothness.");
         return 0;

@@ -16,7 +16,9 @@ renderer. The Windows build can also run through Proton on Linux.
 
 ## Download and play
 
-**Requirements:** 64-bit Windows 10/11 and a Direct3D 11-capable graphics device.
+**Requirements:** 64-bit Windows 10/11 and a graphics driver that supports
+Direct3D feature level **11_0** or higher. Integrated and dedicated GPUs use
+the same renderer.
 The Windows release includes runtime and audio dependencies; no compiler, Python,
 or separate audio setup is needed to play.
 
@@ -375,6 +377,11 @@ AppImage tools.
 
 ## Troubleshooting
 
+- **Graphics startup failure.** Check the newest `build_native/run/desktop-*/runtime.log`.
+  If the default GPU cannot create the required D3D11 device, the renderer tries
+  the available hardware adapters. Include the GPU model, driver version, and
+  log when reporting a failure. On Windows, `dxdiag` lists the feature levels
+  for each GPU on its Display or Render tab.
 - **Missing files or DLLs:** extract the whole release and keep the launchers and
   `build_native/` together. Check the [folder layout](START_HERE.txt).
 - **Unsupported revision:** if startup reports `default.xex differs from the

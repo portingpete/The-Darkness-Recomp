@@ -1,4 +1,5 @@
 #include "display_context_d3d11.h"
+#include "hardware_device_d3d11.h"
 #include "runtime/native/stall_profiler.h"
 #include "stall_profile_d3d11.h"
 #include <dxgi1_5.h>
@@ -15,14 +16,12 @@
 namespace DarkRecomp {
 
 namespace {
-bool SupportsTearing() {
+bool SupportsTearing(IDXGIFactory1* factory) {
     // Query the optional interface instead of requiring a particular Windows
     // version. Older systems/tools retain the ordinary flip-model path.
-    ComPtr<IDXGIFactory1> factory;
     ComPtr<IDXGIFactory5> factory5;
     BOOL supported = FALSE;
-    return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
-        SUCCEEDED(factory.As(&factory5)) &&
+    return SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory5))) &&
         SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
                                                 &supported, sizeof(supported))) && supported;
 }
@@ -97,27 +96,21 @@ void CDisplayContextD3D11::Init(HWND hWnd, uint32_t width, uint32_t height) {
     scd.SampleDesc.Quality = 0;
     scd.Windowed = TRUE;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scd.Flags = m_enableTearing && SupportsTearing() ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-
-    D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_0 };
-    D3D_FEATURE_LEVEL featureLevel;
-
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        featureLevels, 1, D3D11_SDK_VERSION,
-        &scd, &swapChain, &device, &featureLevel, &context
-    );
-    RequireSuccess(hr, "CreateDeviceAndSwapChain");
-    ComPtr<IDXGIFactory> factory;
-    RequireSuccess(swapChain->GetParent(IID_PPV_ARGS(&factory)), "get display factory");
+    RequireSuccess(createHardwareDevice(device, context), "hardware device creation (feature level 11_0 required)");
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory1> factory;
+    RequireSuccess(device.As(&dxgiDevice), "get DXGI device");
+    RequireSuccess(dxgiDevice->GetAdapter(&adapter), "get display adapter");
+    DXGI_ADAPTER_DESC description{};
+    if (SUCCEEDED(adapter->GetDesc(&description)))
+        std::fprintf(stderr, "[Performance] GPU=%ls dedicatedMiB=%llu vendor=%04X device=%04X sharedMiB=%llu\n",
+                     description.Description, uint64_t(description.DedicatedVideoMemory / (1024 * 1024)),
+                     description.VendorId, description.DeviceId, uint64_t(description.SharedSystemMemory / (1024 * 1024)));
+    RequireSuccess(adapter->GetParent(IID_PPV_ARGS(&factory)), "get display factory");
+    scd.Flags = m_enableTearing && SupportsTearing(factory.Get()) ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
+    RequireSuccess(factory->CreateSwapChain(device.Get(), &scd, &swapChain), "CreateSwapChain");
     RequireSuccess(factory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER), "disable automatic exclusive fullscreen");
-    ComPtr<IDXGIDevice> dxgiDevice; ComPtr<IDXGIAdapter> adapter;
-    if (SUCCEEDED(device.As(&dxgiDevice)) && SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
-        DXGI_ADAPTER_DESC description{};
-        if (SUCCEEDED(adapter->GetDesc(&description)))
-            std::fprintf(stderr, "[Performance] GPU=%ls dedicatedMiB=%llu\n", description.Description,
-                         uint64_t(description.DedicatedVideoMemory / (1024 * 1024)));
-    }
 
     ComPtr<ID3D11Texture2D> backBuffer;
     RequireSuccess(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)), "GetBuffer");
