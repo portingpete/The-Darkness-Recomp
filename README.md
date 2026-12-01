@@ -304,6 +304,13 @@ Do not post game files.
 
 Extra arguments reach the game untouched, e.g. `Launch.cmd play --fps 120`.
 
+To report a combat slowdown, run `LaunchFrameDrops.cmd`. Press **F9** after a
+quiet stretch and again after a few seconds of close-range fighting. On exit,
+the run folder contains `frames.csv` and `game.log`. With Python installed,
+`report.txt` shows the median, 95th percentile, worst frame time, and number
+of slow frames for the three seconds leading up to each marker. Include the
+level and what was happening at each press when sharing the recording.
+
 Downloaded releases supply `LaunchStallProfiler.cmd` and `LaunchShadowCapture.cmd`
 in a separate optional **diagnostic-launchers ZIP**. Extract it into the installed
 game folder, beside `Launch.cmd`. These launchers are also in source checkouts.
