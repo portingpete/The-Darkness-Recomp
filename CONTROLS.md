@@ -134,6 +134,11 @@ Open **Options > Video Settings** for the game's native graphics rows:
   immediately and saves as `ReduceLightFlicker=1` in `[Display]` of
   `DarkRecomp.settings.ini`; listed as **Reduce light flicker** in the settings
   launcher. This covers light animation, not every screen flash or bloom artifact.
+  In **v0.1.10**, a destroyed lamp can keep lighting the cemetery gate with
+  this option on. To keep flicker reduction enabled, use a build that includes
+  the lamp burnout fix. If you're playing v0.1.10 and can't summon the
+  Darkling, turning **Reduce flicker** off in **Options > Video Settings**
+  lets the broken lamps go dark immediately. [Lamp burnout fix](https://github.com/portingpete/The-Darkness-Recomp/pull/166)
 - **Vertical sync:** off by default; synchronize presentation to the display.
 - **Frame limit:** 30, 60 (default), 90, 120, 144, 165, 240, 360, or Unlimited.
 - **Resolution:** 360p, 480p, 720p, 1080p, 1440p or 2160p; requires a restart.
