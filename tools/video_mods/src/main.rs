@@ -1,3 +1,4 @@
+mod convert;
 use darkrecomp_video_pack::{
     encode, media, parse, target_path, Container, Entry, MAX_ENTRIES, MAX_MANIFEST_BYTES,
     MAX_VIDEO_BYTES,
@@ -195,7 +196,7 @@ fn prepare_clip(
 }
 
 #[cfg(windows)]
-fn publish_manifest(staged: &Path, published: &Path) -> std::io::Result<()> {
+fn publish_new(staged: &Path, published: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -215,10 +216,10 @@ fn publish_manifest(staged: &Path, published: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn publish_manifest(staged: &Path, published: &Path) -> std::io::Result<()> {
+fn publish_new(staged: &Path, published: &Path) -> std::io::Result<()> {
     fs::hard_link(staged, published)?;
     if let Err(error) = fs::remove_file(staged) {
-        eprintln!("Video pack: manifest published, but temporary link could not be removed: {error}");
+        eprintln!("Video pack: file published, but temporary link could not be removed: {error}");
     }
     Ok(())
 }
@@ -312,7 +313,7 @@ fn create(args: &[std::ffi::OsString], batch: bool) -> Result<()> {
     file.write_all(&manifest)?;
     file.sync_all()?;
     drop(file);
-    publish_manifest(&staged_manifest, &output.join("videos.tsv"))?;
+    publish_new(&staged_manifest, &output.join("videos.tsv"))?;
     if batch {
         println!(
             "Created a {}-video pack. Set DARK_VIDEO_MOD_DIR to {} before launch.",
@@ -328,11 +329,12 @@ fn create(args: &[std::ffi::OsString], batch: bool) -> Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "usage: darkrecomp-video-pack create GAME_DIR RELATIVE_VIDEO REPLACEMENT NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack create-batch GAME_DIR MAP.tsv NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack check MANIFEST";
+const USAGE: &str = "usage: darkrecomp-video-pack convert-theora ORIGINAL.ogg INPUT NEW.ogg [--scale N]\n       darkrecomp-video-pack create GAME_DIR RELATIVE_VIDEO REPLACEMENT NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack create-batch GAME_DIR MAP.tsv NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack check MANIFEST";
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.first().and_then(|x| x.to_str()) {
+        Some("convert-theora") => convert::run(&args[1..]),
         Some("create") => create(&args[1..], false),
         Some("create-batch") => create(&args[1..], true),
         Some("check") if args.len() == 2 => (|| -> Result<()> {
@@ -359,12 +361,12 @@ mod tests {
         fs::write(&staged, b"staged").unwrap();
         fs::write(&published, b"existing").unwrap();
 
-        assert!(publish_manifest(&staged, &published).is_err());
+        assert!(publish_new(&staged, &published).is_err());
         assert_eq!(fs::read(&published).unwrap(), b"existing");
         assert_eq!(fs::read(&staged).unwrap(), b"staged");
 
         fs::remove_file(&published).unwrap();
-        publish_manifest(&staged, &published).unwrap();
+        publish_new(&staged, &published).unwrap();
         assert_eq!(fs::read(&published).unwrap(), b"staged");
         assert!(!staged.exists());
         fs::remove_file(published).unwrap();

@@ -24,6 +24,30 @@ original video paths to payload files; it does not replace whole directories.
 Payloads are pinned against writes and deletion until their final runtime
 owner closes. Build a new pack for an edit and select it on the next launch.
 
+## Convert footage for an existing TV slot
+
+Edit your footage to the same cut and duration as the original Xbox 360 clip.
+The game plays the original XWC soundtrack. The converter takes the first
+video stream from your local file, matches the slot's frame rate, and pads the
+picture to fit its original shape. Use `--scale 2` for twice the original
+width and height. The default is `1`, and each axis is limited to 2048 pixels.
+
+Install FFmpeg with the `libtheora` encoder and `ffprobe` on PATH, or set
+`DARK_FFMPEG` and `DARK_FFPROBE` to the executable paths. For example, to
+replace the Fulton TV picture with an edited MP4, run this after building:
+
+```powershell
+$tool = 'tools/video_mods/target/release/darkrecomp-video-pack.exe'
+$game = 'K:/Games/Darkness'
+$slot = 'Content/Videos/Theora/IngameMisc/fultontv.ogg'
+& $tool convert-theora "$game/$slot" 'C:/Art/fulton-edit.mp4' 'C:/Art/fulton-hd.ogg' --scale 2
+& $tool create $game $slot 'C:/Art/fulton-hd.ogg' 'C:/Packs/FultonHD'
+```
+
+Choose a new output filename. The converter checks the encoded clip against
+the original before publishing it. A duration difference greater than one
+original frame is rejected. Use `create-batch` to import several converted clips.
+
 For several clips, save a UTF-8 mapping file with one target and replacement
 path per line. Use a literal tab between the paths. Replacement paths can be
 absolute or relative to the mapping file, and can contain spaces.
