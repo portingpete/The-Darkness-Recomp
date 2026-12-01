@@ -292,6 +292,9 @@ Do not post game files.
 <summary>Launchers and diagnostic recording</summary>
 
 - `Launch.cmd` — Play with sound
+- `Launch.cmd low-upscaled` — Render at 768×432 and upscale to 1080p with your saved visual settings
+- `Launch.cmd low-native` — Render at native 1080p with reduced detail, shorter draw distance, and bloom disabled
+- `Launch.cmd quality-native` — Render at native 1080p with your saved visual settings
 - `LaunchWithSettings.cmd` — Choose settings and language, then play with sound
 - `LaunchWithUpdates.cmd` — Check for updates, then play with sound
 - `LaunchStallProfiler.cmd` — Play with sound and record runtime stalls in the runtime log
@@ -303,6 +306,10 @@ Do not post game files.
 - `Launch.cmd help` — Full usage
 
 Extra arguments reach the game untouched, e.g. `Launch.cmd play --fps 120`.
+
+The three 1080p presets request a fullscreen 1920×1080 display at 60 Hz,
+enable the FPS counter, and target 60 FPS. The launcher restores the previous
+desktop mode when the game exits. Actual frame rates depend on the scene and GPU.
 
 To report a combat slowdown, run `LaunchFrameDrops.cmd`. Press **F9** after a
 quiet stretch and again after a few seconds of close-range fighting. On exit,

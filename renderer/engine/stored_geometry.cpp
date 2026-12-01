@@ -436,6 +436,95 @@ int guardedVerifyDraw(const uint8_t* base, const StoredGeometry& vertices, uint3
     return -1;
 #endif
 }
+bool fastVerifyBatchVertexImpl(const uint8_t* base, const StoredGeometry& vertices, uint32_t vertexId,
+                               const uint8_t*& outVRes, uint32_t& outTable, uint32_t& outValidity) {
+    if (!vertexId || vertexId >= 65536 || !nativeGuestRange(vertices.address, 108)) return false;
+    const uint8_t* vRes = base + vertices.address;
+    if (be16(vRes + 92) != vertexId) return false;
+    const uint32_t table = nativeGuest32(base, context + 16636);
+    if (!table || uint64_t(table) + (uint64_t(vertexId) + 1) * 4 + 4 > 0x100000000ull) return false;
+    if (nativeGuest32(base, table + (vertexId + 1) * 4) != vertices.address) return false;
+    const uint32_t manager = nativeGuest32(base, context + 160);
+    if (!manager || uint64_t(manager) + 28 > 0x100000000ull) return false;
+    const uint32_t validity = nativeGuest32(base, manager + 24);
+    if (!validity || uint64_t(validity) + vertexId >= 0x100000000ull) return false;
+    if ((base[validity + vertexId] & 1) == 0) return false;
+    if (!sameBinding(vertices, vRes, true)) return false;
+    outVRes = vRes;
+    outTable = table;
+    outValidity = validity;
+    return true;
+}
+int guardedVerifyBatchVertex(const uint8_t* base, const StoredGeometry& vertices, uint32_t vertexId,
+                             const uint8_t*& outVRes, uint32_t& outTable, uint32_t& outValidity) noexcept {
+#ifdef _WIN32
+    __try { return fastVerifyBatchVertexImpl(base, vertices, vertexId, outVRes, outTable, outValidity) ? 1 : 0; }
+    __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+              ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return -1; }
+#else
+    return -1;
+#endif
+}
+bool fastVerifyBatchIndexImpl(const uint8_t* base, const uint8_t* vRes, const StoredGeometry& indices,
+                              uint32_t indexId, uint32_t table, uint32_t validity, bool combined,
+                              uint32_t& outBoundIB) {
+    const uint8_t* iRes = vRes;
+    if (!combined) {
+        if (!indexId || indexId >= 65536 || !nativeGuestRange(indices.address, 108)) return false;
+        iRes = base + indices.address;
+        if (be16(iRes + 92) != indexId) return false;
+        if (uint64_t(table) + (uint64_t(indexId) + 1) * 4 + 4 > 0x100000000ull) return false;
+        if (nativeGuest32(base, table + (indexId + 1) * 4) != indices.address) return false;
+        if (uint64_t(validity) + indexId >= 0x100000000ull) return false;
+        if ((base[validity + indexId] & 1) == 0) return false;
+    }
+    if (!sameBinding(indices, iRes, false)) return false;
+    outBoundIB = holder(indices, iRes, 52);
+    return outBoundIB != 0;
+}
+bool fastVerifyBatchIndicesImpl(const uint8_t* base, const uint8_t* vRes, const StoredGeometry* verticesPtr,
+                                uint32_t table, uint32_t validity, const StoredGeometryCache::FastBatchInput* inputs,
+                                const StoredGeometry* const* indexGeoms, size_t scan, uint32_t* outBoundIBs,
+                                size_t& outDone) {
+    uint32_t prevIndexId = 0;
+    uint32_t prevBoundIB = 0;
+    for (size_t k = 0; k < scan; ++k) {
+        const uint32_t indexId = inputs[k].indices;
+        if (k > 0 && indexId == prevIndexId) {
+            outBoundIBs[k] = prevBoundIB;
+            outDone = k + 1;
+            continue;
+        }
+        uint32_t boundIB = 0;
+        const StoredGeometry* idxGeom = indexGeoms[k];
+        if (!fastVerifyBatchIndexImpl(base, vRes, *idxGeom, indexId, table, validity,
+                                      idxGeom == verticesPtr, boundIB)) {
+            return false;
+        }
+        prevIndexId = indexId;
+        prevBoundIB = boundIB;
+        outBoundIBs[k] = boundIB;
+        outDone = k + 1;
+    }
+    return true;
+}
+size_t guardedVerifyBatchIndices(const uint8_t* base, const uint8_t* vRes, const StoredGeometry* verticesPtr,
+                                 uint32_t table, uint32_t validity, const StoredGeometryCache::FastBatchInput* inputs,
+                                 const StoredGeometry* const* indexGeoms, size_t scan, uint32_t* outBoundIBs) noexcept {
+#ifdef _WIN32
+    size_t done = 0;
+    __try {
+        fastVerifyBatchIndicesImpl(base, vRes, verticesPtr, table, validity, inputs, indexGeoms, scan, outBoundIBs, done);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    }
+    return done;
+#else
+    (void)base; (void)vRes; (void)verticesPtr; (void)table; (void)validity;
+    (void)inputs; (void)indexGeoms; (void)scan; (void)outBoundIBs;
+    return 0;
+#endif
+}
 }
 __attribute__((hot)) int StoredGeometryCache::drawFast(uint8_t* base, uint32_t vertexId, uint32_t indexId, uint32_t firstIndex,
                                   uint32_t indexCount, uint32_t boundIndexBuffer, StoredDraw& output) noexcept {
@@ -481,6 +570,78 @@ __attribute__((hot)) int StoredGeometryCache::drawFast(uint8_t* base, uint32_t v
         output.vertexBindings.reset();
         return 0;
     } catch (...) { return 2; }
+}
+__attribute__((hot)) size_t StoredGeometryCache::drawFastBatch(uint8_t* base, uint32_t vertexId, const FastBatchInput* inputs,
+                                                                 size_t count, FastBatchOutput* outputs) noexcept {
+    if (!count || !vertexId || vertexId >= byId_.size() || !inputs || !outputs || drawReferencesOwned) return 0;
+    try {
+        std::lock_guard lock(mutex_);
+        auto* v = byId_[vertexId];
+        if (!v) return 0;
+        const auto& vertices = v->geometry;
+        if (vertices->vertices.empty()) return 0;
+        const StoredGeometry* verticesPtr = vertices.get();
+        const uint8_t* vRes = nullptr;
+        uint32_t table = 0, validity = 0;
+        if (guardedVerifyBatchVertex(base, *vertices, vertexId, vRes, table, validity) <= 0) return 0;
+        size_t totalDone = 0;
+        bool vertexPinned = false;
+        while (totalDone < count) {
+            constexpr size_t kChunk = 64;
+            std::array<Entry*, kChunk> entries{};
+            std::array<const StoredGeometry*, kChunk> indexGeoms{};
+            std::array<uint32_t, kChunk> boundIBs{};
+            const size_t remaining = (std::min)(count - totalDone, kChunk);
+            size_t scan = 0;
+            uint32_t prevIndexId = 0;
+            Entry* prevEntry = nullptr;
+            const size_t byIdCount = byId_.size();
+            const uint32_t vertexCount = vertices->vertexCount;
+            for (; scan < remaining; ++scan) {
+                const auto& in = inputs[totalDone + scan];
+                if (in.vertices != vertexId || !in.indexCount || (in.indexCount % 3)) break;
+                Entry* i = (in.indices == prevIndexId && prevEntry) ? prevEntry
+                                                                    : (in.indices < byIdCount ? byId_[in.indices] : nullptr);
+                if (!i) break;
+                const StoredGeometry* indices = i->geometry.get();
+                if (indices->indices.empty()) break;
+                if (uint64_t(in.firstIndex) + in.indexCount > indices->indices.size()) break;
+                if (indices->maximumIndex >= vertexCount &&
+                    std::any_of(indices->indices.begin() + in.firstIndex, indices->indices.begin() + in.firstIndex + in.indexCount,
+                                [&](uint16_t index) { return index >= vertexCount; }))
+                    break;
+                prevIndexId = in.indices;
+                prevEntry = i;
+                entries[scan] = i;
+                indexGeoms[scan] = indices;
+            }
+            if (!scan) break;
+            const size_t verified = guardedVerifyBatchIndices(base, vRes, verticesPtr, table, validity,
+                                                              inputs + totalDone, indexGeoms.data(), scan, boundIBs.data());
+            if (!verified) break;
+            if (!vertexPinned) {
+                if (v->pinEpoch != pinEpoch_) { pins_.push_back(vertices); v->pinEpoch = pinEpoch_; }
+                v->used = ++clock_;
+                vertexPinned = true;
+            }
+            const uint64_t stamp = clock_;
+            Entry* prevPinned = nullptr;
+            for (size_t k = 0; k < verified; ++k) {
+                Entry* i = entries[k];
+                if (i != prevPinned) {
+                    if (i->pinEpoch != pinEpoch_) { pins_.push_back(i->geometry); i->pinEpoch = pinEpoch_; }
+                    i->used = stamp;
+                    prevPinned = i;
+                }
+                const auto& in = inputs[totalDone + k];
+                outputs[totalDone + k] = {verticesPtr, indexGeoms[k], in.firstIndex, in.indexCount, pinEpoch_, boundIBs[k]};
+            }
+            stats_.matchedDraws += verified;
+            totalDone += verified;
+            if (verified < remaining) break;
+        }
+        return totalDone;
+    } catch (...) { return 0; }
 }
 NativeLayerResult storedGeometryDrawFast(StoredGeometryCache& cache, uint8_t* base, uint32_t vertexId, uint32_t indexId,
                                          uint32_t firstIndex, uint32_t indexCount, uint32_t boundIndexBuffer,

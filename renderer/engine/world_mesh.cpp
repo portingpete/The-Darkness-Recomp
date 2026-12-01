@@ -25,9 +25,9 @@ namespace {
 constexpr uint32_t context = 0x82A69B00;
 constexpr std::array<uint8_t,27> sizes{0,4,8,12,16,2,4,6,8,2,4,6,8,6,4,4,4,4,4,4,2,4,8,2,4,6,8};
 ThreadCounters<9> worldCounts;
-void incrementWorldCounter(unsigned counter) {
+void incrementWorldCounter(unsigned counter,uint64_t delta=1) {
     thread_local const auto writer=worldCounts.acquireWriter();
-    writer.increment(counter);
+    writer.add(counter,delta);
 }
 std::atomic<uint64_t> immediateCanonicalRecovered{}, immediateCanonicalRefused{};
 std::atomic<uint64_t> immediateCanonicalRecoveredTex1371{}, immediateCanonicalRecoveredTex1477{};
@@ -1385,16 +1385,27 @@ constexpr auto kFragmentBindingHashTable=[]() {
 uint16_t worldFragmentTextureMask(std::string_view name,uint32_t flags) noexcept {
     // Passes repeat the same immutable program. This cache owns no guest
     // pointer; masks come from the hash-pinned original shader translator.
+    struct Entry { const WorldFragmentBinding* binding = nullptr; };
+    thread_local std::array<Entry, 16> recent{};
     thread_local const WorldFragmentBinding* previous=nullptr;
     if(previous && previous->flags==flags && (previous->name==name.data() || name==previous->name))
         return uint16_t(previous->textures);
+    for(const auto& r : recent) {
+        if(r.binding && r.binding->flags==flags && (r.binding->name==name.data() || name==r.binding->name)) {
+            previous=r.binding;
+            return uint16_t(r.binding->textures);
+        }
+    }
     uint32_t slot=hashFragmentBindingKey(name,flags)&511u;
     for(;;) {
         const uint16_t entry=kFragmentBindingHashTable[slot];
         if(!entry)break;
         const auto& binding=worldFragmentBindings[entry-1];
         if(binding.flags==flags && name==binding.name) {
-            previous=&binding;return uint16_t(binding.textures);
+            previous=&binding;
+            thread_local uint8_t nextRecent = 0;
+            recent[nextRecent++ & 15u].binding = &binding;
+            return uint16_t(binding.textures);
         }
         slot=(slot+1)&511u;
     }
@@ -1984,7 +1995,7 @@ bool screenFogRebase(const uint8_t* base, const EngineVertexBindingState& bindin
     reference.raw = raw;
     return true;
 }
-bool sameCapturedWorldDraw(const WorldDraw& a, const WorldDraw& b, const char*& field, bool stateOnly) noexcept {
+bool sameCapturedWorldDraw(const WorldDraw& a, const WorldDraw& b, const char*& field, bool stateOnly, bool ignoreTextureObjects) noexcept {
     auto bytes = [](const auto& x, const auto& y) { return std::memcmp(&x, &y, sizeof(x)) == 0; };
     auto check = [&](bool equal, const char* name) { if (!equal && !field) field = name; return equal; };
     field = nullptr;
@@ -2009,10 +2020,12 @@ bool sameCapturedWorldDraw(const WorldDraw& a, const WorldDraw& b, const char*& 
     same &= check(a.textureIds == b.textureIds, "textureIds");
     same &= check(a.textureMask == b.textureMask, "textureMask");
     for (unsigned s = 0; s < 16; ++s) {
-        const auto& x = a.textureObjects[s]; const auto& y = b.textureObjects[s];
-        same &= check(x.object == y.object && x.storage == y.storage && x.width == y.width && x.height == y.height &&
-                      x.format == y.format && x.exponent == y.exponent && x.faces == y.faces && x.mipLevels == y.mipLevels &&
-                      x.firstMip == y.firstMip, "textureObjects");
+        if (!ignoreTextureObjects) {
+            const auto& x = a.textureObjects[s]; const auto& y = b.textureObjects[s];
+            same &= check(x.object == y.object && x.storage == y.storage && x.width == y.width && x.height == y.height &&
+                          x.format == y.format && x.exponent == y.exponent && x.faces == y.faces && x.mipLevels == y.mipLevels &&
+                          x.firstMip == y.firstMip, "textureObjects");
+        }
         const auto& p = a.samplers[s]; const auto& q = b.samplers[s];
         same &= check(p.valid == q.valid && p.minLinear == q.minLinear && p.magLinear == q.magLinear && p.mipLinear == q.mipLinear &&
                       p.baseOnly == q.baseOnly && p.lodValid == q.lodValid && p.address == q.address && p.anisotropy == q.anisotropy &&
@@ -2103,6 +2116,7 @@ bool snapshotWorldResolve(uint8_t* base,uint32_t device,uint32_t flags,uint32_t 
     output=r;return true;
 }
 void recordWorldSubmission(WorldMaterial m) { incrementWorldCounter(3+unsigned(m)); }
+void recordWorldSubmissions(WorldMaterial m,uint64_t count) { incrementWorldCounter(3+unsigned(m),count); }
 void recordSkippedMotionBatch() {incrementWorldCounter(8);}
 bool snapshotWorldClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,
                         float depth,uint32_t stencil,WorldClear& output) noexcept {

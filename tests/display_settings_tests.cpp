@@ -54,6 +54,24 @@ int main() {
             check(loadGraphicsSettings(path) == expected,
                   "invalid or missing light flicker setting did not recover independently to Off");
         }
+        check(!GraphicsSettings{}.showFps, "FPS counter must be opt-in");
+        for (bool enabled : {true, false}) {
+            auto selected = GraphicsSettings{};
+            selected.showFps = enabled;
+            selected.reduceLightFlicker = true;
+            selected.subtitleScalePercent = 150;
+            check(setGraphicsSettings(selected) && graphicsSettings() == selected &&
+                  saveDisplaySettings(path, 0, selected) && loadGraphicsSettings(path) == selected,
+                  "FPS counter setting changed adjacent packed preferences or did not persist");
+        }
+        for (const auto bad : {L"-1", L"2", L"on", L"1.0", L"42949672960", static_cast<const wchar_t*>(nullptr)}) {
+            WritePrivateProfileStringW(L"Display", L"ShowFps", bad, path.c_str());
+            auto expected = GraphicsSettings{};
+            expected.reduceLightFlicker = true;
+            expected.subtitleScalePercent = 150;
+            check(loadGraphicsSettings(path) == expected,
+                  "invalid or missing FPS counter setting did not recover independently to Off");
+        }
         check(GraphicsSettings{}.aspectMode == DisplayAspectMode::Auto,
               "new installs must preserve automatic display aspect");
         // Unsupported saved heights recover independently. Higher resolutions

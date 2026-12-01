@@ -25,7 +25,7 @@ using DarkRecomp::Native::AntialiasingMode;
 constexpr int kPlayButton = IDOK;
 constexpr int kCancelButton = IDCANCEL;
 constexpr int kClientWidth = 620;
-constexpr int kClientHeight = 686;
+constexpr int kClientHeight = 720;
 
 enum Row : size_t {
     Brightness,
@@ -42,13 +42,14 @@ enum Row : size_t {
     SubtitleSize,
     DrawDistance,
     ReduceLightFlicker,
+    ShowFps,
     RowCount,
 };
 
 constexpr std::array<const wchar_t*, RowCount> kRowNames{
     L"Brightness", L"Field of view", L"Bloom", L"Vertical sync",
     L"Frame limit", L"Resolution", L"Display", L"Motion blur", L"Antialiasing", L"Language", L"Texture filtering", L"Subtitle size",
-    L"Draw distance", L"Reduce light flicker",
+    L"Draw distance", L"Reduce light flicker", L"FPS counter",
 };
 
 struct Choice {
@@ -179,12 +180,14 @@ void populateChoices(Launcher& launcher) {
     addChoice(rows[Bloom], L"On", 1);
     addChoice(rows[ReduceLightFlicker], L"Off", 0);
     addChoice(rows[ReduceLightFlicker], L"On", 1);
+    addChoice(rows[ShowFps], L"Off", 0);
+    addChoice(rows[ShowFps], L"On", 1);
     addChoice(rows[VerticalSync], L"Off", 0);
     addChoice(rows[VerticalSync], L"On", 1);
     addChoice(rows[FrameLimit], L"Unlimited", 0);
     for (unsigned value : {30u, 60u, 90u, 120u, 144u, 165u, 240u, 360u})
         addChoice(rows[FrameLimit], std::to_wstring(value) + L" FPS", value);
-    for (unsigned value : {360u, 480u, 720u, 1080u, 1440u, 2160u})
+    for (unsigned value : {360u, 480u, 540u, 600u, 720u, 1080u, 1440u, 2160u})
         addChoice(rows[Resolution], std::to_wstring(value) + L"p", value);
     addChoice(rows[Display], L"Windowed", 0);
     addChoice(rows[Display], L"Borderless fullscreen", 1);
@@ -215,6 +218,7 @@ void populateChoices(Launcher& launcher) {
     selectValue(launcher, FieldOfView, launcher.fieldOfView);
     selectValue(launcher, Bloom, settings.bloom);
     selectValue(launcher, ReduceLightFlicker, settings.reduceLightFlicker);
+    selectValue(launcher, ShowFps, settings.showFps);
     selectValue(launcher, VerticalSync, settings.verticalSync);
     selectValue(launcher, FrameLimit, settings.frameRateLimit);
     selectValue(launcher, Resolution, settings.renderHeight);
@@ -241,14 +245,14 @@ void createControls(HWND window, Launcher& launcher) {
     }
     populateChoices(launcher);
     control(window, L"STATIC", L"Gamma calibration uses the in-game Video settings menu.",
-            0, 26, 558, 565, 20);
+            0, 26, 592, 565, 20);
     control(window, L"STATIC",
-            L"Settings save when you click Play. Resolution and language apply at startup.",
-            0, 26, 602, 565, 36);
+            L"Settings save when you click Play. Resolution and language apply at startup. F3 toggles FPS in-game.",
+            0, 26, 636, 565, 36);
     control(window, L"BUTTON", L"Play", BS_DEFPUSHBUTTON | WS_TABSTOP,
-            384, 645, 95, 29, kPlayButton);
+            384, 679, 95, 29, kPlayButton);
     control(window, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP,
-            485, 645, 95, 29, kCancelButton);
+            485, 679, 95, 29, kCancelButton);
 }
 
 double chosenValue(const Launcher& launcher, Row row) {
@@ -265,6 +269,7 @@ void saveAndLaunch(HWND window, Launcher& launcher) {
     const float fov = float(chosenValue(launcher, FieldOfView));
     settings.bloom = chosenValue(launcher, Bloom) != 0;
     settings.reduceLightFlicker = chosenValue(launcher, ReduceLightFlicker) != 0;
+    settings.showFps = chosenValue(launcher, ShowFps) != 0;
     settings.verticalSync = chosenValue(launcher, VerticalSync) != 0;
     settings.frameRateLimit = unsigned(chosenValue(launcher, FrameLimit));
     settings.renderHeight = unsigned(chosenValue(launcher, Resolution));

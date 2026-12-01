@@ -1,10 +1,12 @@
 #include "display_context_d3d11.h"
 #include "hardware_device_d3d11.h"
+#include "renderer/engine/display_gamma.h"
 #include "runtime/native/stall_profiler.h"
 #include "stall_profile_d3d11.h"
 #include <dxgi1_5.h>
 #include <iostream>
 #include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -87,7 +89,9 @@ void CDisplayContextD3D11::Init(HWND hWnd, uint32_t width, uint32_t height) {
     scd.BufferCount = 2;
     scd.BufferDesc.Width = width;
     scd.BufferDesc.Height = height;
-    scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const char* directDisplay = std::getenv("DARK_DIRECT_10BIT_DISPLAY");
+    scd.BufferDesc.Format = directDisplay && std::strcmp(directDisplay, "1") == 0 ?
+        DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     scd.BufferDesc.RefreshRate.Numerator = 60;
     scd.BufferDesc.RefreshRate.Denominator = 1;
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -109,7 +113,12 @@ void CDisplayContextD3D11::Init(HWND hWnd, uint32_t width, uint32_t height) {
                      description.VendorId, description.DeviceId, uint64_t(description.SharedSystemMemory / (1024 * 1024)));
     RequireSuccess(adapter->GetParent(IID_PPV_ARGS(&factory)), "get display factory");
     scd.Flags = m_enableTearing && SupportsTearing(factory.Get()) ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-    RequireSuccess(factory->CreateSwapChain(device.Get(), &scd, &swapChain), "CreateSwapChain");
+    HRESULT result = factory->CreateSwapChain(device.Get(), &scd, &swapChain);
+    if (FAILED(result) && scd.BufferDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        scd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        result = factory->CreateSwapChain(device.Get(), &scd, &swapChain);
+    }
+    RequireSuccess(result, "CreateSwapChain");
     RequireSuccess(factory->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER), "disable automatic exclusive fullscreen");
 
     ComPtr<ID3D11Texture2D> backBuffer;
@@ -138,7 +147,7 @@ void CDisplayContextD3D11::Init(HWND hWnd, uint32_t width, uint32_t height) {
     readbackDesc.Height = height;
     readbackDesc.MipLevels = 1;
     readbackDesc.ArraySize = 1;
-    readbackDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    readbackDesc.Format = scd.BufferDesc.Format;
     readbackDesc.SampleDesc.Count = 1;
     readbackDesc.Usage = D3D11_USAGE_STAGING;
     readbackDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -156,6 +165,7 @@ void CDisplayContextD3D11::Init(HWND hWnd, uint32_t width, uint32_t height) {
     m_context = std::move(context);
     m_swapChain = std::move(swapChain);
     m_swapChainFlags = scd.Flags;
+    if (directDisplay) std::fprintf(stderr, "[DisplayFormat] swap-chain format=%u\n", unsigned(scd.BufferDesc.Format));
     m_backBufferRTV = std::move(backBufferRTV);
     m_depthStencilBuffer = std::move(depthStencilBuffer);
     m_depthStencilView = std::move(depthStencilView);
@@ -188,7 +198,9 @@ void CDisplayContextD3D11::Resize(uint32_t width, uint32_t height) {
     desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
     RequireSuccess(m_device->CreateTexture2D(&desc, nullptr, &depthBuffer), "resize depth");
     RequireSuccess(m_device->CreateDepthStencilView(depthBuffer.Get(), nullptr, &depthView), "resize depth view");
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    D3D11_TEXTURE2D_DESC previousReadback{};
+    m_readback->GetDesc(&previousReadback);
+    desc.Format = previousReadback.Format;
     desc.BindFlags = 0; desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     RequireSuccess(m_device->CreateTexture2D(&desc, nullptr, &readback), "resize readback");
@@ -349,6 +361,9 @@ bool CDisplayContextD3D11::ReadbackCenterPixel(uint32_t& rgba) {
     const auto* pixel = static_cast<const uint8_t*>(mapped.pData) + (m_height / 2) * mapped.RowPitch + (m_width / 2) * 4;
     std::memcpy(&rgba, pixel, sizeof(rgba));
     m_context->Unmap(m_readback.Get(), 0);
+    D3D11_TEXTURE2D_DESC format{};
+    m_readback->GetDesc(&format);
+    if (format.Format == DXGI_FORMAT_R10G10B10A2_UNORM) rgba = Native::rgba8From10(rgba);
     return true;
 }
 

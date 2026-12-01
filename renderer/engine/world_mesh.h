@@ -118,7 +118,17 @@ struct WorldDraw : WorldSurfaceTargets {
 // the part's owners exist; the result shares those owners.
 inline std::shared_ptr<const WorldDraw> keepWorldDraw(const std::vector<SimpleMesh>& part,size_t index) {
     struct Kept {std::shared_ptr<const void> retained;std::shared_ptr<const WorldDraw> draw;};
-    auto kept=std::make_shared<Kept>(Kept{part.front().retained,part[index].world});
+    std::shared_ptr<const WorldDraw> owner=part[index].world;
+    if(owner && owner.use_count()==0) {
+        const WorldDraw* target=owner.get();
+        for(size_t i=index;i-->0;) {
+            if(part[i].world.get()==target && part[i].world.use_count()!=0) {
+                owner=part[i].world;
+                break;
+            }
+        }
+    }
+    auto kept=std::make_shared<Kept>(Kept{part.front().retained,std::move(owner)});
     return std::shared_ptr<const WorldDraw>(kept,kept->draw.get());
 }
 struct WorldCaptureCounters {
@@ -229,4 +239,5 @@ bool snapshotWorldClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t co
                         float depth,uint32_t stencil,WorldClear&) noexcept;
 void printWorldCounters();
 void recordWorldSubmission(WorldMaterial material);
+void recordWorldSubmissions(WorldMaterial material,uint64_t count);
 }

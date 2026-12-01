@@ -2,6 +2,9 @@
 rem The Darkness Recomp - single launcher.
 rem Usage: Launch.cmd [mode] [extra game arguments...]
 rem   play (default) - play with sound
+rem   low-native     - reduced detail at native 1080p
+rem   low-upscaled   - original detail upscaled from 432p to 1080p
+rem   quality-native - original detail at native 1080p
 rem   mute           - play muted
 rem   preview        - engine preview build (muted by default)
 rem   performance    - record an engine profile log for analysis
@@ -15,8 +18,9 @@ cd /d "%~dp0"
 set "GAME_DIR=%~dp0Darkness"
 
 set "MODE=play"
+set "PRESET_ARGS="
 if not "%~1"=="" (
-    for %%M in (play mute preview performance render-profile steady-60 stutter frame-drops check) do (
+    for %%M in (play low-native low-upscaled quality-native mute preview performance render-profile steady-60 stutter frame-drops check) do (
         if /i "%~1"=="%%M" set "MODE=%~1"
     )
     if /i "%~1"=="help" goto usage
@@ -24,14 +28,14 @@ if not "%~1"=="" (
     if "%~1"=="-h" goto usage
     if "%~1"=="/?" goto usage
 )
-if /i "%MODE%"=="%~1" shift
+if /i "%MODE%"=="%~1" shift /1
 set "REST="
 :collect_args
 if "%~1"=="" goto collected_args
 if "%~1"=="--game-dir" if not "%~2"=="" set "GAME_DIR=%~2"
 rem Preserve each argument's original quotes, including paths containing ampersands.
 set REST=%REST% %1
-shift
+shift /1
 goto collect_args
 :collected_args
 call :check_setup
@@ -45,6 +49,9 @@ if /i "%MODE%"=="check" (
 )
 
 if /i "%MODE%"=="play" goto play
+if /i "%MODE%"=="low-native" goto preset
+if /i "%MODE%"=="low-upscaled" goto preset
+if /i "%MODE%"=="quality-native" goto preset
 if /i "%MODE%"=="mute" goto mute
 if /i "%MODE%"=="preview" goto preview
 if /i "%MODE%"=="performance" goto performance
@@ -54,10 +61,36 @@ if /i "%MODE%"=="stutter" goto stutter
 if /i "%MODE%"=="frame-drops" goto frame_drops
 goto usage
 
+:preset
+set "PRESET_ARGS=--display-1080p60 --fullscreen --width 1920 --height 1080 --fps 60 --no-vsync --show-fps"
+if /i "%MODE%"=="low-native" goto reduced_detail
+for %%V in (DARK_DIRECT_10BIT_DISPLAY DARK_PACK_STATIC_VERTICES DARK_PACK_SKIN_VERTICES DARK_DISABLE_SHADOW_MAPS DARK_DISABLE_DEPTH_FOG DARK_MATERIAL_MODE DARK_SPARSE_EXPOSURE DARK_LOW_SURFACE_DETAIL DARK_MATERIAL_VERTEX DARK_MATERIAL_MIP_BIAS DARK_NEAR_LIGHTS DARK_MODEL_LOD_OFFSET) do set "%%V="
+if /i "%MODE%"=="low-upscaled" (
+    set "PRESET_ARGS=%PRESET_ARGS% --render-height 432"
+) else (
+    set "PRESET_ARGS=%PRESET_ARGS% --render-height 1080"
+)
+goto play
+
+:reduced_detail
+set "DARK_DIRECT_10BIT_DISPLAY=1"
+set "DARK_PACK_STATIC_VERTICES=1"
+set "DARK_PACK_SKIN_VERTICES=1"
+set "DARK_DISABLE_SHADOW_MAPS=1"
+set "DARK_DISABLE_DEPTH_FOG=1"
+set "DARK_MATERIAL_MODE=5"
+set "DARK_SPARSE_EXPOSURE=1"
+set "DARK_LOW_SURFACE_DETAIL=1"
+set "DARK_MATERIAL_VERTEX=1"
+set "DARK_MATERIAL_MIP_BIAS=1"
+set "DARK_NEAR_LIGHTS=250"
+set "DARK_MODEL_LOD_OFFSET=600"
+set "PRESET_ARGS=%PRESET_ARGS% --render-height 1080 --draw-distance 300 --no-bloom --anisotropy 2"
+
 :play
 if not exist "build_native\Release\DarkRecompPreview.exe" goto missing
 echo Launching The Darkness with sound. Mouse captures when gameplay starts; F1 shows controls.
-start "" "%~dp0build_native\Release\DarkRecompPreview.exe" --sound %REST%
+start "" "%~dp0build_native\Release\DarkRecompPreview.exe" --sound %PRESET_ARGS% %REST%
 exit /b 0
 
 :mute
@@ -224,6 +257,9 @@ exit /b 1
 echo Usage: Launch.cmd [mode] [extra game arguments...]
 echo.
 echo   play ^(default^)  Play with sound.
+echo   low-native      Low-end: native 1080p with reduced detail.
+echo   low-upscaled    Low-end: 432p upscaled to 1080p with saved visual settings.
+echo   quality-native  Native 1080p with saved visual settings.
 echo   mute            Play muted.
 echo   preview         Engine preview build (muted by default).
 echo   performance     Record an engine profile log for analysis.

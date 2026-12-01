@@ -313,3 +313,40 @@ registers = ["r31", "r21", "f0", "f13"]
 name = "ApplyDeveloperHorizontalSpeedMidAsmHook"
 address = 0x82135C8C
 registers = ["r31", "r21", "f0", "f13"]
+
+# Engine_PostProcess latches the glow request at stack+160. Exposure has a
+# separate enable immediately below, and Final5 consumes the glow latch as bit 8.
+[[midasm_hook]]
+name = "ApplyNativeBloomPassMidAsmHook"
+address = 0x825E977C
+registers = ["r11", "r26", "r16"]
+
+# With glow off, the shrink stage feeds only the luminance histogram.
+[[midasm_hook]]
+name = "UsePreviousHistogramInputMidAsmHook"
+address = 0x825E9790
+registers = ["r11"]
+
+# The original exposure-enabled branch has loaded its constants. Reuse the
+# last measured luminance on intervening frames, then run its normal adaptation.
+[[midasm_hook]]
+name = "ReuseMeasuredLuminanceMidAsmHook"
+address = 0x825E9818
+registers = ["f1", "r18", "r23", "r24"]
+jump_address_on_true = 0x825E9C8C
+
+[[midasm_hook]]
+name = "RememberMeasuredLuminanceMidAsmHook"
+address = 0x825E9C8C
+registers = ["f1"]
+
+[[midasm_hook]]
+name = "SelectNativeMaterialModeMidAsmHook"
+address = 0x82274514
+registers = ["r3", "r29"]
+
+# Per-view shadow-map mode, immediately before the engine selects On, Auto or Off.
+[[midasm_hook]]
+name = "ApplyNativeShadowMapModeMidAsmHook"
+address = 0x825E58D0
+registers = ["r11"]

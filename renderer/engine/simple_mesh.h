@@ -80,6 +80,7 @@ struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
     ColorImage() noexcept {} // Not an aggregate: its base cannot be list-initialized.
     uint32_t width = 0, height = 0;
     uint32_t faces = 1;
+    GpuCacheLink gpuImgLink;
     std::vector<uint8_t> pixels; // Owned, tightly packed RGBA8.
     uint32_t sourceCodec = 0; // Decoder provenance only; all owned levels contain RGBA8 pixels.
     // Only host-rasterized subtitle atlases exceed the authored image cap.
@@ -122,32 +123,29 @@ struct VideoFrame {
     double timestampSeconds = 0;
 };
 struct SimpleMesh {
-    std::shared_ptr<const Native::DisplayGamma> displayGamma;
-    std::shared_ptr<Native::WorldQuery> worldQuery;
-    bool worldQueryBegin=false;
+    // Hot world-repeat fields live on the first 64-byte cache line for EnginePreviewD3D11::render.
     std::shared_ptr<const Native::WorldDraw> world;
+    Native::WorldGeometry repeat;
+    // Set on the first command of a part: the owners of what the part's world
+    // draws refer to without owning (unowned_reference.h). Keep it with the
+    // commands for as long as any of them is used.
+    std::shared_ptr<const void> retained;
     std::shared_ptr<const Native::WorldClear> worldClear;
     std::shared_ptr<const Native::WorldResolve> worldResolve;
     std::shared_ptr<const Native::WorldTexture> worldPresent;
+    std::shared_ptr<const Native::DisplayGamma> displayGamma;
+    std::shared_ptr<Native::WorldQuery> worldQuery;
+    bool worldQueryBegin=false;
+    Native::PromptRenderContext promptContext = Native::PromptRenderContext::Menu;
+    bool subtitle = false;
+    bool opaque = false;
+    uint32_t textureId = 0;
     std::vector<SimpleVertex> vertices;
     std::vector<uint16_t> indices;
     std::array<float, 16> projection{};
     std::shared_ptr<const AlphaImage> texture;
     std::shared_ptr<const VideoFrame> video;
     std::shared_ptr<const ColorImage> colorTexture;
-    uint32_t textureId = 0;
-    bool opaque = false;
-    Native::PromptRenderContext promptContext = Native::PromptRenderContext::Menu;
-    bool subtitle = false;
-    // Set on the first command of a part: the owners of what the part's world
-    // draws refer to without owning (unowned_reference.h). Keep it with the
-    // commands for as long as any of them is used.
-    std::shared_ptr<const void> retained;
-    // A repeat: `world` is the WorldDraw of an earlier command of the same
-    // part, and the draw differs from that one in this geometry only. The
-    // game queues many elements under one set of attributes and one
-    // transform; only the first of them is captured in full.
-    Native::WorldGeometry repeat;
 };
 
 namespace Native {
@@ -185,6 +183,7 @@ void previewPrepareTexture(uint32_t textureId);
 // from borrowing another generation or a different texture subobject.
 std::shared_ptr<const ColorImage> previewCapturedTexture(uint32_t id,uint32_t resource);
 void previewPublishTexture(uint32_t id,uint32_t resource,std::shared_ptr<const ColorImage> image);
+void previewTouchTextureGeneration(uint32_t id);
 // Optional render-thread preloading of completed immutable upload snapshots.
 // The bounded queue retains weak references only. A successful pop may yield
 // nullptr when the source expired; false means the queue is empty.

@@ -4,6 +4,7 @@
 #include "runtime/native/native_timed_wait.h"
 #endif
 #include "runtime/native/stall_profiler.h"
+#include "runtime/native/graphics_settings.h"
 #include "app/windows/stall_watch.h"
 #include "engine_performance.h"
 #include "prompt_origin.h"
@@ -24,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1319,10 +1321,17 @@ PPC_FUNC(sub_82299EA0) {
         for (size_t i = 0; i < elementCount; ++i) {
             const auto element = elements[i];
             if (!element.vertices || DarkRecomp::Native::screenFogEmitterSkip(element)) continue;
+            DarkRecomp::Native::FastRepeatCheckState repeatCheck;
+            if (const size_t batched = DarkRecomp::Native::screenFogEmitterTryRepeatBatch(
+                    base, elements + i, elementCount - i, repeatCheck)) {
+                i += batched - 1;
+                continue;
+            }
             ctx.r3.u64 = element.vertices; ctx.r4.u64 = element.indices;
             ctx.r5.u64 = element.triangles; ctx.r6.u64 = element.first;
             ctx.lr = 0x82299F14;
             sub_8225E2F0(ctx, base);
+            if (repeatCheck.active) DarkRecomp::Native::screenFogEmitterVerifyRepeatCheck(base, repeatCheck);
             DarkRecomp::Native::screenFogEmitterExecuted();
         }
         DarkRecomp::Native::screenFogEmitterEnd();
@@ -1450,6 +1459,130 @@ PPC_FUNC(sub_8225E2F0) {
 }
 TRACE_ORIGINAL(8225E3C8)
 TRACE_ORIGINAL(8225CDD8)
+// Apply the live XR_ZFOG and model LOD settings after engine configuration.
+extern "C" PPC_FUNC(__imp__sub_825E0998);
+PPC_FUNC(sub_825E0998) {
+    const uint32_t engine = ctx.r3.u32;
+    __imp__sub_825E0998(ctx,base);
+    if (enabled || !DarkRecomp::Native::enginePreviewEnabled()) return;
+    static const bool disableDepthFog = [] {
+        const char* value = std::getenv("DARK_DISABLE_DEPTH_FOG");
+        return value && std::string_view(value) == "1";
+    }();
+    static const unsigned lodOffset = [] {
+        const char* value = std::getenv("DARK_MODEL_LOD_OFFSET");
+        char* end = nullptr;
+        const unsigned long offset = value ? std::strtoul(value,&end,10) : 0;
+        return offset && offset <= 2000 && end && !*end ? unsigned(offset) : 0u;
+    }();
+    if (disableDepthFog) {
+        const uint32_t flags = PPC_LOAD_U32(engine + 228);
+        std::fprintf(stderr, "[DistanceFog] disabled (original %u)\n", unsigned((flags >> 23) & 1));
+        PPC_STORE_U32(engine + 228, flags & ~(1u << 23));
+    }
+    if (lodOffset) {
+        const float previous = std::bit_cast<float>(uint32_t(PPC_LOAD_U32(engine + 92)));
+        std::fprintf(stderr, "[ModelLOD] distance offset %u (original %g)\n", lodOffset, previous);
+        PPC_STORE_U32(engine + 92, std::bit_cast<uint32_t>(float(lodOffset)));
+    }
+}
+// Select the original per-view shadow-map Off path without touching saved settings.
+void ApplyNativeShadowMapModeMidAsmHook(PPCRegister& mode) {
+    static const bool disableShadowMaps = [] {
+        const char* value = std::getenv("DARK_DISABLE_SHADOW_MAPS");
+        return value && std::string_view(value) == "1";
+    }();
+    if (disableShadowMaps && !enabled && DarkRecomp::Native::enginePreviewEnabled()) {
+        static bool reported = false;
+        if (!reported) {
+            std::fprintf(stderr, "[ShadowMapMode] per-view Off (original mode %u)\n", mode.u32);
+            reported = true;
+        }
+        mode.u64 = 0;
+    }
+}
+namespace {
+struct ExposureSample {
+    uint32_t engine = 0, view = 0;
+    unsigned remaining = 0;
+    double luminance = 0;
+    bool active = false, reuse = false;
+};
+thread_local ExposureSample exposureSample;
+}
+
+void ApplyNativeBloomPassMidAsmHook(PPCRegister& requested, PPCRegister& engine, PPCRegister& view) {
+    auto& sample = exposureSample;
+    sample.active = sample.reuse = false;
+    if (enabled || !DarkRecomp::Native::enginePreviewEnabled() || DarkRecomp::Native::graphicsSettings().bloom) {
+        sample.remaining = 0;
+        return;
+    }
+    requested.u64 = 0;
+    static const bool sparse = [] {
+        const char* value = std::getenv("DARK_SPARSE_EXPOSURE");
+        return value && std::string_view(value) == "1";
+    }();
+    if (!sparse) return;
+    if (sample.engine != engine.u32 || sample.view != view.u32) {
+        sample.engine = engine.u32;
+        sample.view = view.u32;
+        sample.remaining = 0;
+    }
+    sample.active = true;
+    sample.reuse = sample.remaining != 0;
+}
+
+void UsePreviousHistogramInputMidAsmHook(PPCRegister& requested) {
+    if (!requested.u32) {
+        exposureSample.remaining = 0;
+        exposureSample.active = exposureSample.reuse = false;
+    } else if (exposureSample.reuse) {
+        requested.u64 = 0;
+    }
+}
+
+bool ReuseMeasuredLuminanceMidAsmHook(PPCRegister& luminance, PPCRegister& zero,
+                                     PPCRegister& renderContext, PPCRegister& savedContext) {
+    if (!exposureSample.reuse) return false;
+    luminance.f64 = exposureSample.luminance;
+    zero.u64 = 0;
+    // Both the histogram loop at 825E9A04 and the disabled path at
+    // 825E9D04 restore r23 from stack+13148, also loaded into r24 at 825E950C.
+    renderContext.u64 = savedContext.u64;
+    --exposureSample.remaining;
+    return true;
+}
+
+void RememberMeasuredLuminanceMidAsmHook(PPCRegister& luminance) {
+    auto& sample = exposureSample;
+    if (sample.active && !sample.reuse && std::isfinite(luminance.f64)) {
+        sample.luminance = luminance.f64;
+        sample.remaining = 3;
+        static bool reported = false;
+        if (!reported) {
+            std::fprintf(stderr, "[Exposure] measuring luminance every fourth view, adapting every frame\n");
+            reported = true;
+        }
+    }
+}
+
+void SelectNativeMaterialModeMidAsmHook(PPCRegister& requested, PPCRegister& supported) {
+    static const unsigned mode = [] {
+        const char* value = std::getenv("DARK_MATERIAL_MODE");
+        return value && value[0] >= '1' && value[0] <= '9' && !value[1] ? unsigned(value[0] - '0') : 0u;
+    }();
+    if (mode && !enabled && DarkRecomp::Native::enginePreviewEnabled()) {
+        const bool available = (supported.u32 & (1u << mode)) != 0;
+        static thread_local uint32_t previousMask=~0u;
+        if (previousMask!=supported.u32) {
+            previousMask=supported.u32;
+            std::fprintf(stderr, "[MaterialMode] original=%u requested=%u supported=%08X selected=%u\n",
+                         requested.u32, mode, supported.u32, available ? mode : requested.u32);
+        }
+        if (available) requested.u64 = mode;
+    }
+}
 // The velocity ("MotionMap") geometry pass feeds only the final composite's
 // motion-blur input. With motion blur off, the composite permutation chosen
 // for this logical frame does not sample it (graphicsFragmentFlags), so the
@@ -1593,12 +1726,9 @@ PPC_FUNC(sub_82765410) {
 }
 extern "C" PPC_FUNC(__imp__sub_8224A2E8);
 extern "C" PPC_FUNC(__imp__sub_8224DAE0);
-PPC_FUNC(sub_8224DAE0) {
-    DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224DAE0", 0x8224DAE0, uint32_t(ctx.lr));
-    DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::descriptor);
+__declspec(noinline) static void observeDescriptor8224DAE0(PPCContext& ctx, uint8_t* base) {
     DarkRecomp::Native::EngineDescriptorObservation observation;
     const bool observe = uint32_t(ctx.lr) == 0x82248E98 &&
-        enabled &&
         DarkRecomp::Native::beginEngineDescriptorObservation(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, observation);
     __imp__sub_8224DAE0(ctx, base);
     if (observe) {
@@ -1609,13 +1739,19 @@ PPC_FUNC(sub_8224DAE0) {
             observation.attributesAddress, observation.matricesAddress, observation.input.enabledCoordinates);
     }
 }
+PPC_FUNC(sub_8224DAE0) {
+    DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224DAE0", 0x8224DAE0, uint32_t(ctx.lr));
+    DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::descriptor);
+    if (enabled.load(std::memory_order_relaxed)) [[unlikely]] {
+        observeDescriptor8224DAE0(ctx, base);
+        return;
+    }
+    __imp__sub_8224DAE0(ctx, base);
+}
 extern "C" PPC_FUNC(__imp__sub_8224A0A8);
-PPC_FUNC(sub_8224A0A8) {
-    DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224A0A8", 0x8224A0A8, uint32_t(ctx.lr));
-    DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::conversion);
+__declspec(noinline) static void observeConversion8224A0A8(PPCContext& ctx, uint8_t* base) {
     DarkRecomp::Native::EngineConversionObservation observation;
     const bool observe = uint32_t(ctx.lr) == 0x822490B8 &&
-        enabled &&
         DarkRecomp::Native::beginEngineConversionObservation(base, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32, observation);
     __imp__sub_8224A0A8(ctx, base);
     if (observe) {
@@ -1625,14 +1761,18 @@ PPC_FUNC(sub_8224A0A8) {
             observation.comparison, observation.constants.vectorCount, observation.sourceAddress, observation.deviceAddress);
     }
 }
-PPC_FUNC(sub_8224A2E8) {
-    DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224A2E8", 0x8224A2E8, uint32_t(ctx.lr));
-    DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::textures);
-    // Direct engine preparation boundary. The original still performs all
-    // descriptor/device writes exactly once; host observation is read-only.
+PPC_FUNC(sub_8224A0A8) {
+    DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224A0A8", 0x8224A0A8, uint32_t(ctx.lr));
+    DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::conversion);
+    if (enabled.load(std::memory_order_relaxed)) [[unlikely]] {
+        observeConversion8224A0A8(ctx, base);
+        return;
+    }
+    __imp__sub_8224A0A8(ctx, base);
+}
+__declspec(noinline) static void observeTextures8224A2E8(PPCContext& ctx, uint8_t* base) {
     DarkRecomp::Native::EngineTextureObservation observation;
     const bool observe = uint32_t(ctx.lr) == 0x822490D4 &&
-        enabled &&
         DarkRecomp::Native::beginEngineTextureObservation(base, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32, ctx.r7.u32, observation);
     __imp__sub_8224A2E8(ctx, base);
     if (observe) {
@@ -1640,6 +1780,17 @@ PPC_FUNC(sub_8224A2E8) {
         static std::atomic<uint64_t> calls{0};
         if (enabled) captureTextureConstants(++calls, base, observation);
     }
+}
+PPC_FUNC(sub_8224A2E8) {
+    DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::hot, DarkRecomp::Native::StallProfiler::Section::Guest, "sub_8224A2E8", 0x8224A2E8, uint32_t(ctx.lr));
+    DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::textures);
+    // Direct engine preparation boundary. The original still performs all
+    // descriptor/device writes exactly once; host observation is read-only.
+    if (enabled.load(std::memory_order_relaxed)) [[unlikely]] {
+        observeTextures8224A2E8(ctx, base);
+        return;
+    }
+    __imp__sub_8224A2E8(ctx, base);
 }
 // The original indexed draw is not run in preview play (DARK_SKIP_XBOX_DRAW=0
 // runs it again). After the observations below, all that call still does is
@@ -1680,49 +1831,46 @@ PPC_FUNC(sub_82868FE8) {
     // Observe the engine's actual indexed call, after its early-out checks
     // and buffer binding. This does not interpret the Xbox command stream.
     if (drawingGeometry && drawingGeometry->matches(uint32_t(ctx.lr),ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32)) {
-        DarkRecomp::Native::StoredDraw owned;
         const uint32_t device = ctx.r3.u32;
-        if (DarkRecomp::Native::enginePreviewEnabled() && !word(base, renderContext + 16512) &&
+        if (!enabled && DarkRecomp::Native::nativeLayerMode() != DarkRecomp::Native::NativeLayerMode::off &&
+            DarkRecomp::Native::enginePreviewEnabled() && !word(base, renderContext + 16512) &&
             word(base, renderContext + 16532) == drawingGeometry->vertices && device &&
             word(base, renderContext + 15748) == device && uint64_t(device) + 12432 <= 0x100000000ull) {
-            // 82868FE8 consumes the buffer bound at device+12428. Match
-            // that object as well as the resource ID preserved at entry.
-            // NATIVE_LAYER: without renderer tracing, the native layer performs the complete
-            // stored observation (resolve, binding, snapshot, queue) with exact fallback.
-            if (!enabled && DarkRecomp::Native::nativeLayerMode() != DarkRecomp::Native::NativeLayerMode::off) {
-                const auto floatingPointMode=_mm_getcsr();
-                // Screen-space depth fog (screen_fog.h): a fog draw the held
-                // run already covers needs no observation, and the original
-                // draw's only output is the unread Xbox command stream.
-                if (DarkRecomp::Native::nativeLayerMode() == DarkRecomp::Native::NativeLayerMode::on) {
-                    const bool absorbed = DarkRecomp::Native::screenFogAbsorb(base,drawingGeometry->vertices,drawingGeometry->indices,ctx.r6.u32,ctx.r7.u32);
-                    DarkRecomp::Native::screenFogEmitterObserved(absorbed);
-                    if (absorbed) {
-                        _mm_setcsr(floatingPointMode);
-                        return;
-                    }
-                }
-                DarkRecomp::Native::nativeLayerObserveStoredDraw(base,*drawingGeometry,uint32_t(ctx.lr),
-                    ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428));
-                _mm_setcsr(floatingPointMode);
-            } else
-            try { owned = drawingGeometry->resolve(DarkRecomp::Native::storedGeometryCache(),base,uint32_t(ctx.lr),
-                ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428)); } catch (...) {}
-            if (owned) {
-                DarkRecomp::Native::EngineTransformSnapshot transform;
-                if (enabled && DarkRecomp::Native::snapshotEngineTransforms(base, transform)) owned.transforms = transform;
-                DarkRecomp::Native::captureEngineVertexBindings(base,owned.vertexBindings);
-            }
-        }
-        static std::atomic<uint64_t> calls{0};
-        if (enabled) {
-            auto request=*drawingGeometry;request.triangles=ctx.r7.u32/3;
-            captureStoredDraw(++calls, base, request, owned);
-        }
-        if (owned) {
             const auto floatingPointMode=_mm_getcsr();
-            DarkRecomp::Native::previewObserveWorld(base,std::move(owned));
+            if (DarkRecomp::Native::nativeLayerMode() == DarkRecomp::Native::NativeLayerMode::on) {
+                const bool absorbed = DarkRecomp::Native::screenFogAbsorb(base,drawingGeometry->vertices,drawingGeometry->indices,ctx.r6.u32,ctx.r7.u32);
+                DarkRecomp::Native::screenFogEmitterObserved(absorbed);
+                if (absorbed) {
+                    _mm_setcsr(floatingPointMode);
+                    return;
+                }
+            }
+            DarkRecomp::Native::nativeLayerObserveStoredDraw(base,*drawingGeometry,uint32_t(ctx.lr),
+                ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428));
             _mm_setcsr(floatingPointMode);
+        } else {
+            DarkRecomp::Native::StoredDraw owned;
+            if (DarkRecomp::Native::enginePreviewEnabled() && !word(base, renderContext + 16512) &&
+                word(base, renderContext + 16532) == drawingGeometry->vertices && device &&
+                word(base, renderContext + 15748) == device && uint64_t(device) + 12432 <= 0x100000000ull) {
+                try { owned = drawingGeometry->resolve(DarkRecomp::Native::storedGeometryCache(),base,uint32_t(ctx.lr),
+                    ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428)); } catch (...) {}
+                if (owned) {
+                    DarkRecomp::Native::EngineTransformSnapshot transform;
+                    if (enabled && DarkRecomp::Native::snapshotEngineTransforms(base, transform)) owned.transforms = transform;
+                    DarkRecomp::Native::captureEngineVertexBindings(base,owned.vertexBindings);
+                }
+            }
+            static std::atomic<uint64_t> calls{0};
+            if (enabled) {
+                auto request=*drawingGeometry;request.triangles=ctx.r7.u32/3;
+                captureStoredDraw(++calls, base, request, owned);
+            }
+            if (owned) {
+                const auto floatingPointMode=_mm_getcsr();
+                DarkRecomp::Native::previewObserveWorld(base,std::move(owned));
+                _mm_setcsr(floatingPointMode);
+            }
         }
     }
     // Task-59 bounded alternate-call evidence (profile-only). An indexed call
@@ -1865,8 +2013,12 @@ static void publishImageUpload(DarkRecomp::Native::TextureUpload& upload,uint8_t
     try {
         const auto resource=uploadResource(base,owner);
         if(auto image=upload.finish(resource))DarkRecomp::Native::previewPublishTexture(upload.id(),resource,std::move(image));
-        else {static std::atomic<unsigned> failures{};if(failures++<32)
-            std::fprintf(stderr,"[EngineImageUpload] incomplete id=%u resource=%08X reason=%s\n",upload.id(),resource,upload.error()?upload.error():"missing completion");}
+        else {
+            DarkRecomp::Native::previewTouchTextureGeneration(upload.id());
+            static std::atomic<unsigned> failures{};
+            if(failures++<32)
+                std::fprintf(stderr,"[EngineImageUpload] incomplete id=%u resource=%08X reason=%s\n",upload.id(),resource,upload.error()?upload.error():"missing completion");
+        }
     } catch(...) {}
 }
 // Direct refresh can overwrite pixels or recreate an embedded descriptor

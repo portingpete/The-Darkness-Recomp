@@ -117,14 +117,17 @@ struct AudioRenderDriver::Impl {
         uint32_t workerAlloc = 0;
         DWORD workerThreadId = 0;
         HANDLE thread = nullptr;
+        HANDLE nullSinkThread = nullptr;
         HANDLE stopEvent = nullptr;
         HANDLE creditEvent = nullptr;
         HANDLE readyEvent = nullptr;
         HANDLE startEvent = nullptr;
+        HANDLE nullSinkStartEvent = nullptr;
         PTP_TIMER startupTimer = nullptr;
         HRESULT readyStatus = E_FAIL;
         DispatcherCancellation cancellation;
         IXAudio2SourceVoice* voice = nullptr;
+        bool usingNullSink = false;
         ClientVoiceCallback voiceCb;
         PPCContext workerCtx{};
         std::atomic<bool> active{false};
@@ -134,7 +137,7 @@ struct AudioRenderDriver::Impl {
         AudioPcmQueue queued;
         std::atomic<uint64_t> completedSeq{0};
         uint64_t reclaimed = 0;
-        uint64_t submittedSeq = 0;
+        std::atomic<uint64_t> submittedSeq{0};
         uint64_t workerSubmissions = 0; // Only the owning callback thread writes/reads this.
         int credits = kInitialCredits;
         uint64_t creditedCompletions = 0; // Worker-owned, like credits.
@@ -151,6 +154,7 @@ struct AudioRenderDriver::Impl {
     std::condition_variable closingDone;
     IXAudio2* engine = nullptr;
     IXAudio2MasteringVoice* master = nullptr;
+    bool nullSink = false;
     bool muted = false;
     CO_MTA_USAGE_COOKIE mtaCookie = nullptr;
     std::shared_ptr<Client> active;
@@ -195,6 +199,10 @@ HRESULT audioStartIfReady(AudioRenderDriver::Impl::Client* client, bool deadline
     if (!deadlineExpired && client->queued.size() < kAudioPrefillBuffers &&
         !client->startupCallbacksSpent.load(std::memory_order_acquire)) return S_OK;
     client->playbackStarted.store(true, std::memory_order_release);
+    if (client->usingNullSink) {
+        if (client->nullSinkStartEvent) SetEvent(client->nullSinkStartEvent);
+        return S_OK;
+    }
     const HRESULT hr = client->voice->Start(0);
     if (FAILED(hr)) {
         client->playbackStarted.store(false, std::memory_order_release);
@@ -220,18 +228,31 @@ void CALLBACK audioStartupDeadline(PTP_CALLBACK_INSTANCE, void* context, PTP_TIM
 
 // Producer-side diagnostics only, never called on the XAudio2 processing thread.
 void audioLogContinuity(AudioRenderDriver::Impl::Client* client) {
-    XAUDIO2_VOICE_STATE state{};
-    client->voice->GetState(&state);
-    XAUDIO2_PERFORMANCE_DATA perf{};
-    gDriver.engine->GetPerformanceData(&perf);
-    const uint64_t submittedFrames = client->submittedSeq * kAudioFramesPerSubmit;
-    const uint64_t queuedFrames = submittedFrames > state.SamplesPlayed ? submittedFrames - state.SamplesPlayed : 0;
+    const uint64_t submitted = client->submittedSeq.load(std::memory_order_acquire);
+    const uint64_t completed = client->completedSeq.load(std::memory_order_acquire);
+    UINT32 buffersQueued = 0;
+    uint64_t samplesPlayed = 0;
+    UINT32 glitches = 0;
+    if (client->voice && gDriver.engine) {
+        XAUDIO2_VOICE_STATE state{};
+        client->voice->GetState(&state);
+        XAUDIO2_PERFORMANCE_DATA perf{};
+        gDriver.engine->GetPerformanceData(&perf);
+        buffersQueued = state.BuffersQueued;
+        samplesPlayed = state.SamplesPlayed;
+        glitches = perf.GlitchesSinceEngineStarted;
+    } else {
+        buffersQueued = submitted > completed ? UINT32(submitted - completed) : 0;
+        samplesPlayed = completed * kAudioFramesPerSubmit;
+    }
+    const uint64_t submittedFrames = submitted * kAudioFramesPerSubmit;
+    const uint64_t queuedFrames = submittedFrames > samplesPlayed ? submittedFrames - samplesPlayed : 0;
     fprintf(stderr, "[AudioContinuity] submitted=%llu completed=%llu queuedBuffers=%u queuedMs=%.3f "
                     "starvationPasses=%llu starvationBytes=%llu engineGlitches=%u maxCallbackUs=%llu noSubmit=%llu "
                     "started=%u mmcss=%u prefillBuffers=%u\n",
-            client->submittedSeq, client->completedSeq.load(), state.BuffersQueued,
+            submitted, completed, buffersQueued,
             double(queuedFrames) * 1000.0 / kAudioRateHz,
-            gDriver.starvationPasses.load(), gDriver.starvationBytes.load(), perf.GlitchesSinceEngineStarted,
+            gDriver.starvationPasses.load(), gDriver.starvationBytes.load(), glitches,
             gDriver.maxCallbackMicros.load(), gDriver.callbacksWithoutSubmit.load(), unsigned(client->playbackStarted.load()),
             unsigned(client->workerMmcss.load()), kAudioPrefillBuffers);
 }
@@ -249,6 +270,10 @@ void audioLogOutputLevels(const char* label, uint32_t index, const float* levels
 
 // Tap-only startup readback, before the guest producer runs. No graph changes.
 void audioLogOutputConfiguration(AudioRenderDriver::Impl::Client* client) {
+    if (!client->voice || !gDriver.master) {
+        fprintf(stderr, "[AudioOutput] silent virtual sink active (no default playback endpoint)\n");
+        return;
+    }
     XAUDIO2_VOICE_DETAILS source{}, master{};
     client->voice->GetVoiceDetails(&source);
     gDriver.master->GetVoiceDetails(&master);
@@ -391,6 +416,47 @@ DWORD WINAPI audioDriverWorkerMain(void* raw) {
     return 0;
 }
 
+DWORD WINAPI audioNullSinkMain(void* raw) {
+    auto* held = static_cast<std::shared_ptr<AudioRenderDriver::Impl::Client>*>(raw);
+    std::shared_ptr<AudioRenderDriver::Impl::Client> client = *held;
+    delete held;
+    HANDLE startupHandles[] = {client->stopEvent, client->nullSinkStartEvent};
+    if (WaitForMultipleObjects(2, startupHandles, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+        return 0;
+    LARGE_INTEGER frequency{}, startTick{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&startTick);
+    const double ticksPerQuantum = double(frequency.QuadPart) * double(kAudioFramesPerSubmit) / double(kAudioRateHz);
+    uint64_t quanta = 0;
+    for (;;) {
+        if (WaitForSingleObject(client->stopEvent, 0) == WAIT_OBJECT_0) break;
+        if (client->voiceError.load(std::memory_order_acquire) != S_OK) {
+            WaitForSingleObject(client->stopEvent, INFINITE);
+            break;
+        }
+        const int64_t targetTick = startTick.QuadPart + int64_t(double(quanta + 1) * ticksPerQuantum);
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart < targetTick) {
+            const double remainingMs = double(targetTick - now.QuadPart) * 1000.0 / double(frequency.QuadPart);
+            const DWORD sleepMs = remainingMs >= 1.0 ? DWORD(remainingMs) : 1u;
+            if (WaitForSingleObject(client->stopEvent, sleepMs) == WAIT_OBJECT_0) break;
+            continue;
+        }
+        ++quanta;
+        if (client->voiceError.load(std::memory_order_acquire) != S_OK) continue;
+        const uint64_t submitted = client->submittedSeq.load(std::memory_order_acquire);
+        const uint64_t completed = client->completedSeq.load(std::memory_order_acquire);
+        if (completed < submitted) {
+            client->voiceCb.OnBufferEnd(nullptr);
+        } else if (client->active.load(std::memory_order_acquire) &&
+                   client->playbackStarted.load(std::memory_order_acquire)) {
+            client->voiceCb.OnVoiceProcessingPassStart(kAudioSubmitBytes);
+        }
+    }
+    return 0;
+}
+
 void audioTeardownClient(AudioRenderDriver::Impl::Client* client) {
     if (!client) return;
     if (client->voice) {
@@ -416,6 +482,10 @@ void audioTeardownClient(AudioRenderDriver::Impl::Client* client) {
     if (client->startEvent) {
         CloseHandle(client->startEvent);
         client->startEvent = nullptr;
+    }
+    if (client->nullSinkStartEvent) {
+        CloseHandle(client->nullSinkStartEvent);
+        client->nullSinkStartEvent = nullptr;
     }
     if (client->owner) {
         if (client->argCell) client->owner->release(client->argCell);
@@ -454,6 +524,11 @@ void audioJoinAndTeardown(const std::shared_ptr<AudioRenderDriver::Impl::Client>
         CloseHandle(client->thread);
         client->thread = nullptr;
     }
+    if (client->nullSinkThread) {
+        WaitForSingleObject(client->nullSinkThread, INFINITE);
+        CloseHandle(client->nullSinkThread);
+        client->nullSinkThread = nullptr;
+    }
     // The producer is joined, so a partial capture can now be finalized safely.
     client->pcmTap.finish();
     audioResamplerTrace.finish();
@@ -464,6 +539,7 @@ void audioJoinAndTeardown(const std::shared_ptr<AudioRenderDriver::Impl::Client>
 void audioReleaseEngine() {
     if (gDriver.master) { gDriver.master->DestroyVoice(); gDriver.master = nullptr; }
     if (gDriver.engine) { gDriver.engine->Release(); gDriver.engine = nullptr; }
+    gDriver.nullSink = false;
     if (gDriver.mtaCookie) {
         HRESULT hr = CoDecrementMTAUsage(gDriver.mtaCookie);
         gDriver.mtaCookie = nullptr;
@@ -571,19 +647,30 @@ uint32_t AudioRenderDriver::registerClient(uint32_t guestCallback, uint32_t rawA
         client = std::make_shared<Impl::Client>();
         client->owner = owner;
         client->guestCallback = guestCallback;
-        if (!gDriver.engine) {
+        if (!gDriver.engine && !gDriver.nullSink) {
             HRESULT hr = CoIncrementMTAUsage(&gDriver.mtaCookie);
             if (FAILED(hr)) return fail(hr);
             hr = XAudio2Create(&gDriver.engine, 0, XAUDIO2_DEFAULT_PROCESSOR);
             if (FAILED(hr)) return fail(hr);
             hr = gDriver.engine->CreateMasteringVoice(&gDriver.master);
-            if (FAILED(hr)) return fail(hr);
-            hr = gDriver.master->SetVolume(gDriver.muted ? 0.0f : 1.0f);
-            if (FAILED(hr)) return fail(hr);
-            float outputVolume = -1.0f;
-            gDriver.master->GetVolume(&outputVolume);
-            std::fprintf(stderr, "[Audio] Mastering voice volume=%g (%s)\n", outputVolume,
-                         gDriver.muted ? "muted" : "audible");
+            if (FAILED(hr)) {
+                if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+                    gDriver.engine->Release();
+                    gDriver.engine = nullptr;
+                    gDriver.nullSink = true;
+                    std::fprintf(stderr, "[Audio] No default playback endpoint (0x%08X); using silent paced virtual sink.\n",
+                                 unsigned(hr));
+                } else {
+                    return fail(hr);
+                }
+            } else {
+                hr = gDriver.master->SetVolume(gDriver.muted ? 0.0f : 1.0f);
+                if (FAILED(hr)) return fail(hr);
+                float outputVolume = -1.0f;
+                gDriver.master->GetVolume(&outputVolume);
+                std::fprintf(stderr, "[Audio] Mastering voice volume=%g (%s)\n", outputVolume,
+                             gDriver.muted ? "muted" : "audible");
+            }
         }
         client->argCell = owner->allocate(4);
         if (!client->argCell) return fail(E_OUTOFMEMORY);
@@ -596,32 +683,36 @@ uint32_t AudioRenderDriver::registerClient(uint32_t guestCallback, uint32_t rawA
         DWORD oldProtection = 0;
         if (!VirtualProtect(owner->base() + client->workerAlloc + 0x1000, 0x1000, PAGE_NOACCESS,
                             &oldProtection)) return fail(HRESULT_FROM_WIN32(GetLastError()));
-        WAVEFORMATEXTENSIBLE wfx{};
-        wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-        wfx.Format.nChannels = kAudioChannels;
-        wfx.Format.nSamplesPerSec = kAudioRateHz;
-        wfx.Format.wBitsPerSample = 32;
-        wfx.Format.nBlockAlign = kAudioChannels * 4;
-        wfx.Format.nAvgBytesPerSec = kAudioRateHz * kAudioChannels * 4;
-        wfx.Format.cbSize = 22;
-        wfx.Samples.wValidBitsPerSample = 32;
-        wfx.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
-                            SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
-        wfx.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
         client->voiceCb.client = client.get();
-        HRESULT hr = gDriver.engine->CreateSourceVoice(&client->voice, (WAVEFORMATEX*)&wfx, 0,
-                                                       1.0f, &client->voiceCb);
-        if (FAILED(hr)) return fail(hr);
-        XAUDIO2_VOICE_DETAILS destination{};
-        gDriver.master->GetVoiceDetails(&destination);
-        std::vector<float> matrix(size_t(kAudioChannels) * destination.InputChannels);
-        client->voice->GetOutputMatrix(gDriver.master, kAudioChannels, destination.InputChannels, matrix.data());
-        const float headroom = audioOutputHeadroom(matrix, kAudioChannels);
-        if (!(headroom > 0)) return fail(E_INVALIDARG);
-        hr = client->voice->SetVolume(headroom);
-        if (FAILED(hr)) return fail(hr);
-        std::fprintf(stderr, "[Audio] output channels=%u downmixHeadroom=%.9g\n",
-                     destination.InputChannels, headroom);
+        if (gDriver.nullSink) {
+            client->usingNullSink = true;
+        } else {
+            WAVEFORMATEXTENSIBLE wfx{};
+            wfx.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            wfx.Format.nChannels = kAudioChannels;
+            wfx.Format.nSamplesPerSec = kAudioRateHz;
+            wfx.Format.wBitsPerSample = 32;
+            wfx.Format.nBlockAlign = kAudioChannels * 4;
+            wfx.Format.nAvgBytesPerSec = kAudioRateHz * kAudioChannels * 4;
+            wfx.Format.cbSize = 22;
+            wfx.Samples.wValidBitsPerSample = 32;
+            wfx.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT | SPEAKER_FRONT_CENTER |
+                                SPEAKER_LOW_FREQUENCY | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
+            wfx.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+            HRESULT hr = gDriver.engine->CreateSourceVoice(&client->voice, (WAVEFORMATEX*)&wfx, 0,
+                                                           1.0f, &client->voiceCb);
+            if (FAILED(hr)) return fail(hr);
+            XAUDIO2_VOICE_DETAILS destination{};
+            gDriver.master->GetVoiceDetails(&destination);
+            std::vector<float> matrix(size_t(kAudioChannels) * destination.InputChannels);
+            client->voice->GetOutputMatrix(gDriver.master, kAudioChannels, destination.InputChannels, matrix.data());
+            const float headroom = audioOutputHeadroom(matrix, kAudioChannels);
+            if (!(headroom > 0)) return fail(E_INVALIDARG);
+            hr = client->voice->SetVolume(headroom);
+            if (FAILED(hr)) return fail(hr);
+            std::fprintf(stderr, "[Audio] output channels=%u downmixHeadroom=%.9g\n",
+                         destination.InputChannels, headroom);
+        }
         client->stopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         if (!client->stopEvent) return fail(HRESULT_FROM_WIN32(GetLastError()));
         client->creditEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
@@ -630,6 +721,10 @@ uint32_t AudioRenderDriver::registerClient(uint32_t guestCallback, uint32_t rawA
         if (!client->readyEvent) return fail(HRESULT_FROM_WIN32(GetLastError()));
         client->startEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         if (!client->startEvent) return fail(HRESULT_FROM_WIN32(GetLastError()));
+        if (client->usingNullSink) {
+            client->nullSinkStartEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+            if (!client->nullSinkStartEvent) return fail(HRESULT_FROM_WIN32(GetLastError()));
+        }
         client->startupTimer = CreateThreadpoolTimer(audioStartupDeadline, client.get(), nullptr);
         if (!client->startupTimer) return fail(HRESULT_FROM_WIN32(GetLastError()));
         auto* held = new std::shared_ptr<Impl::Client>(client);
@@ -651,6 +746,15 @@ uint32_t AudioRenderDriver::registerClient(uint32_t guestCallback, uint32_t rawA
         if (readyWait != WAIT_OBJECT_0)
             return fail(HRESULT_FROM_WIN32(readyWait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError()));
         if (FAILED(client->readyStatus)) return fail(client->readyStatus);
+        if (client->usingNullSink) {
+            auto* sinkHeld = new std::shared_ptr<Impl::Client>(client);
+            client->nullSinkThread = CreateThread(nullptr, 0, audioNullSinkMain, sinkHeld, 0, nullptr);
+            if (!client->nullSinkThread) {
+                DWORD error = GetLastError();
+                delete sinkHeld;
+                return fail(HRESULT_FROM_WIN32(error));
+            }
+        }
         if (client->pcmTap.initializeFromEnvironment()) audioLogOutputConfiguration(client.get());
         audioResamplerTrace.initialize();
         owner->write32(client->workerAlloc + Memory::threadObjectOffset + 0x14c, client->workerThreadId);
@@ -701,31 +805,33 @@ uint32_t AudioRenderDriver::submitFrame(uint32_t token, uint32_t samplesGuest) {
     // Each slot stays owned until its completion is reclaimed. Establish that
     // ownership before the device can read it; steady submissions allocate nothing.
     client->queued.push();
-    HRESULT hr = client->voice->SubmitSourceBuffer(&buffer);
-    if (FAILED(hr)) {
-        client->queued.pop_back(); // Rejected buffers never get OnBufferEnd.
-        audioNoteError(hr);
-        fprintf(stderr, "[Audio] SubmitSourceBuffer failed hr=0x%08X\n", unsigned(hr));
-        return uint32_t(hr);
+    if (!client->usingNullSink) {
+        HRESULT hr = client->voice->SubmitSourceBuffer(&buffer);
+        if (FAILED(hr)) {
+            client->queued.pop_back(); // Rejected buffers never get OnBufferEnd.
+            audioNoteError(hr);
+            fprintf(stderr, "[Audio] SubmitSourceBuffer failed hr=0x%08X\n", unsigned(hr));
+            return uint32_t(hr);
+        }
     }
     memcpy(client->lastSubmitted.data(), interleaved.data(), kAudioSubmitBytes);
     client->hasLastSubmitted = true;
-    client->submittedSeq++;
+    const uint64_t seq = client->submittedSeq.fetch_add(1, std::memory_order_release) + 1;
     // Exact accepted game PCM only. The opt-in tap copies to preallocated memory;
     // its writer performs all capture file I/O away from the producer/device.
-    client->pcmTap.submit(client->lastSubmitted.data(), client->submittedSeq, samplesGuest);
-    audioResamplerTrace.submitted(client->submittedSeq);
+    client->pcmTap.submit(client->lastSubmitted.data(), seq, samplesGuest);
+    audioResamplerTrace.submitted(seq);
     if (GetCurrentThreadId() == client->workerThreadId) ++client->workerSubmissions;
     gDriver.framesSubmitted++;
     gDriver.samplesQueued += kAudioFramesPerSubmit;
     const HRESULT start = audioStartIfReady(client);
-    if (client->submittedSeq == 1 && !client->playbackStarted.load(std::memory_order_acquire)) {
+    if (seq == 1 && !client->playbackStarted.load(std::memory_order_acquire)) {
         ULARGE_INTEGER delay{};
         delay.QuadPart = uint64_t(-int64_t(kAudioPrefillDeadlineMs) * 10000);
         FILETIME due{delay.LowPart, delay.HighPart};
         SetThreadpoolTimer(client->startupTimer, &due, 0, 0);
     }
-    if (client->submittedSeq == kAudioPrefillBuffers)
+    if (seq == kAudioPrefillBuffers)
         audioLogContinuity(client);
     return uint32_t(start);
 }
@@ -809,7 +915,7 @@ AudioDriverCounters AudioRenderDriver::counters() {
     out.callbacksWithoutSubmit = gDriver.callbacksWithoutSubmit.load();
     auto lock = StallProfiler::lock(gDriver.mutex, "audio-driver-mutex");
     out.workerRunning = gDriver.active && gDriver.active->active.load();
-    out.deviceReady = gDriver.engine != nullptr;
+    out.deviceReady = gDriver.engine != nullptr || gDriver.nullSink;
     if (gDriver.engine) {
         XAUDIO2_PERFORMANCE_DATA perf{};
         gDriver.engine->GetPerformanceData(&perf);
@@ -817,11 +923,19 @@ AudioDriverCounters AudioRenderDriver::counters() {
     }
     if (gDriver.active) {
         auto* client = gDriver.active.get();
-        XAUDIO2_VOICE_STATE state{};
-        client->voice->GetState(&state);
-        out.queuedBuffers = state.BuffersQueued;
-        const uint64_t submittedFrames = client->submittedSeq * kAudioFramesPerSubmit;
-        out.queuedFrames = submittedFrames > state.SamplesPlayed ? submittedFrames - state.SamplesPlayed : 0;
+        const uint64_t submitted = client->submittedSeq.load(std::memory_order_acquire);
+        if (client->voice) {
+            XAUDIO2_VOICE_STATE state{};
+            client->voice->GetState(&state);
+            out.queuedBuffers = state.BuffersQueued;
+            const uint64_t submittedFrames = submitted * kAudioFramesPerSubmit;
+            out.queuedFrames = submittedFrames > state.SamplesPlayed ? submittedFrames - state.SamplesPlayed : 0;
+        } else {
+            const uint64_t completed = client->completedSeq.load(std::memory_order_acquire);
+            const uint64_t queued = submitted > completed ? submitted - completed : 0;
+            out.queuedBuffers = uint32_t(queued);
+            out.queuedFrames = queued * kAudioFramesPerSubmit;
+        }
         out.playbackStarted = client->playbackStarted.load();
         out.workerMmcss = client->workerMmcss.load();
     }
