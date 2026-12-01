@@ -12,6 +12,7 @@ Standard library only. Times are host wall-clock milliseconds.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 import csv
 import re
 import statistics
@@ -288,6 +289,49 @@ def describe_contributors(frame: StallFrame, limit: int = 3) -> list[str]:
     return out
 
 
+def marker_report(rows: list[dict[str, float]], logged: list[float], fallback: float) -> list[str]:
+    # The log timestamps each keypress. The CSV counts presses since the last
+    # accepted frame. Recover missing log entries at the recorded frame end.
+    logged = sorted(logged)
+    marks = [(time, 1, False) for time in logged]
+    logged_before = 0
+    for row in rows:
+        end = row["t_ms"]
+        logged_through = bisect_right(logged, end)
+        missing = int(row.get("markers", 0)) - (logged_through - logged_before)
+        if missing > 0:
+            marks.append((end, missing, True))
+        logged_before = logged_through
+    if not marks:
+        return []
+
+    lines = ["", "F9 markers (frames ending in the preceding 3 s)"]
+    times = [row["t_ms"] for row in rows]
+    for mark, count, approximate in sorted(marks):
+        label = "keypress"
+        if approximate:
+            presses = "press" if count == 1 else "presses"
+            label = f"{count} {presses} timed at CSV frame end"
+        lines.append(f"  {mark / 1000:.3f} s ({label})")
+        window = rows[bisect_left(times, mark - 3000):bisect_right(times, mark)]
+        if not window:
+            lines.append("    No frames recorded in this window.")
+        for is_world, kind in ((True, "Gameplay"), (False, "Non-gameplay")):
+            group = [r for r in window if bool(r.get("world", 0)) == is_world]
+            if not group:
+                continue
+            intervals = sorted(r["interval_ms"] for r in group)
+            slow = sum(r["interval_ms"] > slow_threshold(budget_ms(r, fallback)) for r in group)
+            worst = max(group, key=lambda r: r["interval_ms"])
+            detail = f" at {worst['t_ms'] / 1000:.3f} s"
+            worst_budget = budget_ms(worst, fallback)
+            if worst["interval_ms"] > slow_threshold(worst_budget):
+                detail += f" ({classify(worst, worst_budget).cause})"
+            lines.append(f"    {kind} {slow}/{len(group)} slow frames, median {statistics.median(intervals):.1f} ms, "
+                         f"p95 {percentile(intervals, .95):.1f} ms, worst {intervals[-1]:.1f} ms{detail}")
+    return lines
+
+
 def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, top: int) -> str:
     out: list[str] = []
     say = out.append
@@ -330,8 +374,6 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
         f"{excess_total:.0f} ms lost beyond budget. Threshold: {slow_threshold(fallback):.1f} ms.")
     if not slow:
         say("No gameplay frame exceeded the slow-frame threshold.")
-        if log.markers:
-            say(f"{len(log.markers)} F9 marker(s) were pressed; see the per-marker section below.")
     else:
         by_cause: dict[str, list[tuple[dict[str, float], float]]] = defaultdict(list)
         for row, budget, verdict in slow:
@@ -430,23 +472,7 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
             for (stream, function), ms in sorted(totals.items(), key=lambda item: -item[1])[:15]:
                 say(f"  {ms:9.1f}  {stream:<8} {function}")
 
-    if log.markers:
-        say("")
-        say("F9 markers (worst frame in the 3 s before each press):")
-        for mark in log.markers:
-            window = [r for r in rows if mark - 3000 <= value(r, "t_ms") <= mark + 100]
-            if not window:
-                say(f"  {mark / 1000:8.2f} s  no frames recorded")
-                continue
-            worst = max(window, key=lambda r: value(r, "interval_ms"))
-            budget = budget_ms(worst, fallback)
-            if value(worst, "interval_ms") <= slow_threshold(budget):
-                say(f"  {mark / 1000:8.2f} s  no slow frame; worst {value(worst, 'interval_ms'):.1f} ms "
-                    f"(a felt hitch here may be uneven pacing or input, not a long frame)")
-                continue
-            verdict = classify(worst, budget)
-            say(f"  {mark / 1000:8.2f} s  worst {value(worst, 'interval_ms'):.1f} ms at {value(worst, 't_ms') / 1000:.2f} s"
-                f" -> {verdict.cause}")
+    out.extend(marker_report(rows, log.markers, fallback))
 
     notes = []
     if log.shader_compiles:

@@ -740,6 +740,7 @@ if(BUILD_TESTING)
     target_compile_definitions(FrameTimelineTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     target_link_libraries(FrameTimelineTests PRIVATE psapi)
     add_test(NAME FrameTimelineContract COMMAND FrameTimelineTests)
+    add_test(NAME FrameDropMarkerContract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_frame_drop_markers.py")
     set_tests_properties(FrameTimelineContract PROPERTIES TIMEOUT 30)
 endif()
 
