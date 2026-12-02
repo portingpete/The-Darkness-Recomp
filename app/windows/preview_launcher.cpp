@@ -39,20 +39,21 @@ class PlayDisplayMode {
         return mode.dmPelsWidth == 1920 && mode.dmPelsHeight == 1080 &&
                mode.dmDisplayFrequency == 60 && !(mode.dmDisplayFlags & DM_INTERLACED);
     }
-    void captureDesktop() {
+    bool captureDesktop() {
         UINT32 pathCount = 0, modeCount = 0;
         LONG status;
         do {
             if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
-                throw std::runtime_error("Cannot read the active display configuration.");
+                return false;
             paths_.resize(pathCount);
             modes_.resize(modeCount);
             status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths_.data(),
                                         &modeCount, modes_.data(), nullptr);
         } while (status == ERROR_INSUFFICIENT_BUFFER);
-        if (status != ERROR_SUCCESS) throw std::runtime_error("Cannot capture desktop signal timings.");
+        if (status != ERROR_SUCCESS || !pathCount || !modeCount) return false;
         paths_.resize(pathCount);
         modes_.resize(modeCount);
+        return true;
     }
 public:
     // False means Windows offered no usable mode and the desktop is unchanged.
@@ -64,17 +65,17 @@ public:
         MONITORINFOEXW monitor{};
         monitor.cbSize = sizeof(monitor);
         if (!GetMonitorInfoW(MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY), &monitor))
-            throw std::runtime_error("Cannot identify the primary monitor.");
+            return false;
         device_ = monitor.szDevice;
         original_.dmSize = sizeof(original_);
         if (!EnumDisplaySettingsExW(device_.c_str(), ENUM_CURRENT_SETTINGS, &original_, 0))
-            throw std::runtime_error("Cannot read the current desktop mode.");
+            return false;
         if (isGameMode(original_)) return true;
         DEVMODEW mode{};
         mode.dmSize = sizeof(mode);
         for (DWORD i = 0; EnumDisplaySettingsExW(device_.c_str(), i, &mode, 0); ++i) {
             if (!isGameMode(mode) || mode.dmBitsPerPel != original_.dmBitsPerPel) continue;
-            if (paths_.empty()) captureDesktop();
+            if (paths_.empty() && !captureDesktop()) return false;
             mode.dmFields = fields;
             if (ChangeDisplaySettingsExW(device_.c_str(), &mode, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL)
                 continue;
@@ -82,7 +83,8 @@ public:
             DEVMODEW actual{};
             actual.dmSize = sizeof(actual);
             if (EnumDisplaySettingsExW(device_.c_str(), ENUM_CURRENT_SETTINGS, &actual, 0) && isGameMode(actual)) return true;
-            throw std::runtime_error("Windows did not activate the requested 1080p 60 Hz mode.");
+            if (!restore()) throw std::runtime_error("Windows could not restore the original desktop mode.");
+            return false;
         }
         return false;
     }
