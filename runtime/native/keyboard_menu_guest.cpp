@@ -13,7 +13,7 @@ bool enteredKeyboardPage = false;
 std::string_view byteString(uint8_t* base, uint32_t object) {
     const uint32_t data = PPC_LOAD_U32(object + 4);
     if (!data || uint64_t(data) + 130 > PPC_MEMORY_SIZE || (PPC_LOAD_U16(data) & 0x8000)) return {};
-    const char* text = reinterpret_cast<const char*>(base + data + 2);
+    const char* text = reinterpret_cast<const char*>(PPCGuestPointer(base, uint32_t(data)) + 2);
     const auto length = strnlen_s(text, 128);
     return length < 128 ? std::string_view(text, length) : std::string_view{};
 }
@@ -25,7 +25,7 @@ void openPage(PPCContext& ctx, uint8_t* base, uint32_t button) {
     call.r1.u64 -= 512;
     const uint32_t raw = call.r1.u32 + 80, text = call.r1.u32 + 384;
     constexpr char script[] = "cg_submenu('darkrecomp_keyboard_1')";
-    std::memcpy(base + raw, script, sizeof(script));
+    std::memcpy(PPCGuestPointer(base, uint32_t(raw)), script, sizeof(script));
     call.r3.u64 = text; call.r4.u64 = raw;
     sub_821F86A8(call, base);
     call.r3.u64 = button; call.r4.u64 = text;

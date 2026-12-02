@@ -13,7 +13,7 @@ namespace {
 unsigned readUnsigned(const std::filesystem::path& path, const wchar_t* key,
                       unsigned fallback, unsigned minimum, unsigned maximum) noexcept {
     wchar_t text[32]{};
-    const DWORD length = GetPrivateProfileStringW(L"Display", key, L"", text, 32, path.c_str());
+    const DWORD length = GetPrivateProfileStringW(L"Display", key, L"", text, 32, path.wstring().c_str());
     if (!length || length >= 31) return fallback;
     unsigned value = 0;
     for (DWORD i = 0; i < length; ++i) {
@@ -26,7 +26,7 @@ unsigned readUnsigned(const std::filesystem::path& path, const wchar_t* key,
 }
 bool writeUnsigned(const std::filesystem::path& path, const wchar_t* key, unsigned value) {
     wchar_t text[32]{}; swprintf_s(text, L"%u", value);
-    return WritePrivateProfileStringW(L"Display", key, text, path.c_str()) != FALSE;
+    return WritePrivateProfileStringW(L"Display", key, text, path.wstring().c_str()) != FALSE;
 }
 }
 
@@ -50,7 +50,7 @@ bool parseFieldOfView(std::wstring_view text, float& value) noexcept {
 
 float loadFieldOfView(const std::filesystem::path& path) noexcept {
     wchar_t text[32]{};
-    const DWORD length = GetPrivateProfileStringW(L"Display", L"FieldOfView", L"0", text, 32, path.c_str());
+    const DWORD length = GetPrivateProfileStringW(L"Display", L"FieldOfView", L"0", text, 32, path.wstring().c_str());
     float value = 0;
     if (length >= 31 || !parseFieldOfView(text, value))
         std::fprintf(stderr, "[Display] Invalid saved field of view; using Original.\n");
@@ -64,7 +64,7 @@ bool saveFieldOfView(const std::filesystem::path& path, float value) noexcept {
     const auto thousandths = unsigned(std::lround(value * 1000));
     wchar_t text[32]{};
     swprintf_s(text, L"%u.%03u", thousandths / 1000, thousandths % 1000);
-    return WritePrivateProfileStringW(L"Display", L"FieldOfView", text, path.c_str()) != FALSE;
+    return WritePrivateProfileStringW(L"Display", L"FieldOfView", text, path.wstring().c_str()) != FALSE;
 }
 
 GraphicsSettings loadGraphicsSettings(const std::filesystem::path& path) noexcept {
@@ -112,11 +112,11 @@ bool saveSettings(const std::filesystem::path& path, float fov, const GraphicsSe
         // Commit the complete selection together. Work on a private adjacent
         // copy so a write failure cannot leave half of the settings saved.
         wchar_t temporary[MAX_PATH]{};
-        if (!GetTempFileNameW(path.parent_path().c_str(), L"dgs", 0, temporary)) return false;
+        if (!GetTempFileNameW(path.parent_path().wstring().c_str(), L"dgs", 0, temporary)) return false;
         struct Cleanup { const wchar_t* path; ~Cleanup() { DeleteFileW(path); } } cleanup{temporary};
-        const DWORD attributes = GetFileAttributesW(path.c_str());
+        const DWORD attributes = GetFileAttributesW(path.wstring().c_str());
         if (attributes != INVALID_FILE_ATTRIBUTES) {
-            if (!CopyFileW(path.c_str(), temporary, FALSE)) return false;
+            if (!CopyFileW(path.wstring().c_str(), temporary, FALSE)) return false;
         } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
         const std::filesystem::path staging(temporary);
         if (!saveFieldOfView(staging, fov) ||
@@ -135,7 +135,7 @@ bool saveSettings(const std::filesystem::path& path, float fov, const GraphicsSe
             !writeUnsigned(staging, L"ShowFps", settings.showFps) ||
             (language && !saveGameLanguage(staging, *language))) return false;
         WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary);
-        return MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        return MoveFileExW(temporary, path.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     } catch (...) { return false; }
 }
 }

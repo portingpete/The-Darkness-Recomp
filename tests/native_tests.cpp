@@ -717,6 +717,7 @@ static void testAudioDriver(PPCContext& ctx, const char* gameDir) {
     testAudioVoiceSrc(ctx);
     testAudioResamplerTrace();
     testAudioContinuity();
+    testAudioShutdownAdmission();
     auto* base = memory->base();
     Memory* mainMem = memory;
     {

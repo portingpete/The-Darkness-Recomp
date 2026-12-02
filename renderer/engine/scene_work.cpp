@@ -5,7 +5,17 @@
 #include <bit>
 #include <cstdio>
 #include <new>
+#if defined(__APPLE__)
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <x86/sse.h>
+#include "platform/macos/floating_point.h"
+#undef _mm_getcsr
+#undef _mm_setcsr
+#define _mm_getcsr DarkMacGetMxcsr
+#define _mm_setcsr DarkMacSetMxcsr
+#else
 #include <xmmintrin.h>
+#endif
 
 namespace DarkRecomp::Native {
 namespace {
@@ -87,6 +97,9 @@ void SceneWorkPool::worker() noexcept {
     }
 }
 bool SceneWorkPool::dispatch(size_t count,size_t grain,void* context,Function function) noexcept {
+    // Failure is returned to the enclosing source capture. That capture owns
+    // one completeness ticket through any equivalent serial/geometry fallback;
+    // counting failed worker sub-attempts here would reject recovered work.
     if(!count)return true;
     // Disabled scene workers must not add a dispatch lock or TLS bookkeeping
     // to the serial path used by normal gameplay.

@@ -12,11 +12,12 @@ import json
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-DEPS = ROOT / 'build_native/deps'
+DEPS = ROOT / ('build_macos/deps' if sys.platform == 'darwin' else 'build_native/deps')
 COMMIT = '1c2c67c0b9f7f66ab32c19dcf7f227bcd290aa4c'  # FFmpeg n8.1.2
 ARCHIVE_HASH = '1291ae49c285f7bd55c7c059aa43f1a0fd784a1ae22d5c76297dcd11c531248a'
 SOURCE_HASH = '803547a38dea1294891c00402d6b3576a16053b0f00b395768c4983740c86553'
@@ -119,6 +120,36 @@ static const AVClass darkrecomp_xma_class = {
     build = DEPS / 'ffmpeg-darkxma-build'
     install = DEPS / 'ffmpeg-darkxma'
     build.mkdir(exist_ok=True)
+    if sys.platform == 'darwin':
+        if __import__('platform').machine() != 'arm64':
+            raise RuntimeError('The macOS build requires native Apple Silicon (arm64)')
+        configure = [str(source / 'configure'), '--prefix=' + str(install),
+                     '--target-os=darwin', '--arch=arm64', '--cc=clang',
+                     '--extra-cflags=-mmacosx-version-min=14.0',
+                     '--extra-ldflags=-mmacosx-version-min=14.0',
+                     '--disable-everything', '--disable-autodetect', '--disable-programs',
+                     '--disable-doc', '--disable-network', '--disable-debug',
+                     '--disable-avdevice', '--disable-avfilter', '--disable-avformat',
+                     '--disable-swscale', '--disable-swresample', '--disable-asm',
+                     '--enable-pthreads', '--enable-decoder=xma1,xma2',
+                     '--enable-avcodec', '--enable-avutil', '--enable-static', '--disable-shared']
+        config_stamp = build / 'darkrecomp-configure.json'
+        if not config_stamp.exists() or json.loads(config_stamp.read_text()) != configure:
+            subprocess.run(configure, cwd=build, check=True)
+        if rebuild:
+            subprocess.run(['make', 'clean'], cwd=build, check=True)
+        subprocess.run(['make', '-j' + str(min(__import__('os').cpu_count() or 4, 8))], cwd=build, check=True)
+        subprocess.run(['make', 'install'], cwd=build, check=True)
+        config_stamp.write_text(json.dumps(configure))
+        (install / 'PROVENANCE.json').write_text(json.dumps({
+            'upstream_commit': COMMIT, 'archive_sha256': ARCHIVE_HASH,
+            'original_decoder_sha256': SOURCE_HASH,
+            'patched_decoder_sha256': hashlib.sha256(text.encode()).hexdigest(),
+            'configure': configure, 'license': 'LGPL-2.1-or-later',
+        }, indent=2) + '\n')
+        for filename in ['COPYING.LGPLv2.1', 'LICENSE.md']:
+            (install / filename).write_bytes((source / filename).read_bytes())
+        return
     def msys(path):
         path = path.as_posix()
         return '/' + path[0].lower() + path[2:]

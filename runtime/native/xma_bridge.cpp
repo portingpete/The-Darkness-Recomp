@@ -23,7 +23,7 @@ struct XmaBridge::ValidationCache {
 
     bool accessible(Memory& memory, uint32_t at, uint32_t size, bool write = false) {
         if (!at || !size || uint64_t(at) + size > PPC_MEMORY_SIZE) return false;
-        auto* cursor = memory.base() + at;
+        auto* cursor = PPCGuestPointer(memory.base(), at);
         auto* end = cursor + size;
         while (cursor < end) {
             MEMORY_BASIC_INFORMATION info{};
@@ -190,7 +190,7 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
             uint32_t at = physicalAlias(image[5+b]) + state->packetIndex[b] * 2048;
             uint32_t header = memory.read32(at);
             if (header & 255) return "unsupported interleaved packet skip";
-            int accepted = state->decoder.push(memory.base() + at);
+            int accepted = state->decoder.push(PPCGuestPointer(memory.base(), at));
             if (accepted != 0) return "raw packet acceptance failed";
             ++state->packetIndex[b]; ++state->packets;
             if (stats) ++stats->packets;
@@ -215,8 +215,8 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
             int32_t sample = int32_t(std::lrintf(value * 32767.0f));
             uint16_t bits = uint16_t(int16_t(sample));
             uint32_t out = physicalAlias(image[7]) + (cursor + i*2) % capacity;
-            memory.base()[out] = uint8_t(bits >> 8);
-            memory.base()[out + 1] = uint8_t(bits);
+            (*PPCGuestPointer(memory.base(), out)) = uint8_t(bits >> 8);
+            (*PPCGuestPointer(memory.base(), out + 1)) = uint8_t(bits);
         }
         produced += got; remaining -= got;
     }

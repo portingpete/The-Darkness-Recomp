@@ -1,4 +1,7 @@
 #pragma once
+#include <atomic>
+#include <future>
+#if !defined(DARK_AUDIO_SHUTDOWN_CONTRACT_ONLY)
 #include "audio_pcm_tap_tests.h"
 #include "audio_pcm_storage_tests.h"
 
@@ -167,4 +170,108 @@ static void testAudioBufferRegions(uint32_t token, uint32_t planar) {
     }
     check(memory->release(storage), "Audio span fixture cleanup failed");
     puts("Audio accepts complete readable spans across regions and rejects guarded spans before conversion.");
+}
+#endif
+
+// Model the original callback's manually released critical section: a teardown
+// must not manufacture a guest status or unwind past its normal Leave path.
+struct AudioShutdownAdmissionProbe {
+    HANDLE entered=nullptr,release=nullptr;
+    CRITICAL_SECTION originalSection{};
+    uint32_t output=0,pcm=0,mask=0,gate=0;
+    std::atomic<uint32_t> calls{0},normalReturns{0},submitError{0};
+    std::atomic<uint32_t> badToken{UINT32_MAX},badSpan{UINT32_MAX},volume{UINT32_MAX},selfUnregister{UINT32_MAX};
+};
+static AudioShutdownAdmissionProbe* gAudioShutdownAdmission=nullptr;
+static PPC_FUNC(audioShutdownAdmissionCallback) {
+    auto& s=*gAudioShutdownAdmission;auto& driver=AudioRenderDriver::instance();
+    EnterCriticalSection(&s.originalSection);
+    const auto token=memory->read32(s.output);
+    if(s.calls.load()==s.gate) {
+        SetEvent(s.entered);
+        if(WaitForSingleObject(s.release,5000)!=WAIT_OBJECT_0)s.submitError.store(0xffffffffu);
+        s.badToken.store(driver.submitFrame(token^0x00100000u,s.pcm));
+        s.badSpan.store(driver.submitFrame(token,0xfffff800u));
+        s.volume.store(audioDriverVoiceCategoryVolumeChangeMask(token,s.mask));
+        s.selfUnregister.store(driver.unregisterClient(token));
+    }
+    const auto status=driver.submitFrame(token,s.pcm);
+    if(status)s.submitError.store(status);
+    s.calls.fetch_add(1);
+    LeaveCriticalSection(&s.originalSection);
+    s.normalReturns.fetch_add(1);
+    ctx.r3.u64=0;
+}
+static void testAudioShutdownAdmission() {
+    auto& driver=AudioRenderDriver::instance();auto* base=memory->base();
+    auto* original=PPC_LOOKUP_FUNC(base,PPC_CODE_BASE);
+    const auto output=memory->allocate(4),pcm=memory->allocate(kAudioSubmitBytes),mask=memory->allocate(4);
+    check(output&&pcm&&mask,"Audio shutdown fixture allocations");
+    memset(PPCGuestPointer(base,pcm),0,kAudioSubmitBytes);
+    try {
+        // First-submit exercises timer rearming during close; running-submit
+        // exercises a real prefilled voice. Both supported terminal owners run.
+        for(bool ownerShutdown:{false,true})for(unsigned gate:{0u,kAudioPrefillBuffers}) {
+            AudioShutdownAdmissionProbe state;state.output=output;state.pcm=pcm;state.mask=mask;state.gate=gate;
+            InitializeCriticalSection(&state.originalSection);
+            state.entered=CreateEvent(nullptr,TRUE,FALSE,nullptr);state.release=CreateEvent(nullptr,TRUE,FALSE,nullptr);
+            if(!state.entered||!state.release) {
+                if(state.entered)CloseHandle(state.entered);if(state.release)CloseHandle(state.release);
+                DeleteCriticalSection(&state.originalSection);
+                check(false,"Audio shutdown gate handles");
+            }
+            gAudioShutdownAdmission=&state;PPC_LOOKUP_FUNC(base,PPC_CODE_BASE)=audioShutdownAdmissionCallback;
+            uint32_t token=0;bool sectionFree=false;
+            try {
+                memory->write32(mask,0xdeadbeefu);
+                check(driver.registerClient(PPC_CODE_BASE,0,output)==0,"Real shutdown audio client registration");
+                token=memory->read32(output);
+                // Declare future owners BEFORE release guard so every unwind
+                // releases the callback before any future destructor can join.
+                std::future<uint32_t> closing,alsoClosing;
+                struct Release {HANDLE event;~Release(){SetEvent(event);}} release{state.release};
+                check(WaitForSingleObject(state.entered,5000)==WAIT_OBJECT_0,"Owning callback reached pre-submit gate");
+                const auto before=driver.counters();
+                closing=std::async(std::launch::async,[&,token] {
+                    if(ownerShutdown){driver.shutdownForMemory(memory);return 0u;}
+                    return driver.unregisterClient(token);
+                });
+                const auto deadline=GetTickCount64()+5000;
+                while(driver.counters().workerRunning&&GetTickCount64()<deadline)Sleep(1);
+                check(!driver.counters().workerRunning&&closing.wait_for(std::chrono::milliseconds(0))==std::future_status::timeout,
+                    "Quiescing must wait for the admitted callback, not retire its resources");
+                check(driver.submitFrame(token,pcm)==0xc000000du&&audioDriverVoiceCategoryVolumeChangeMask(token,mask)==0xc000000du&&memory->read32(mask)==0xdeadbeefu,
+                    "Foreign/public calls remain rejected during closing without touching PCM/output");
+                check(driver.registerClient(PPC_CODE_BASE,0,output)==0x800700aau,"Registration remains serialized while closing");
+                alsoClosing=std::async(std::launch::async,[&]{driver.shutdownForMemory(memory);return 0u;});
+                check(alsoClosing.wait_for(std::chrono::milliseconds(20))==std::future_status::timeout,"Concurrent closer must retain the same callback/memory owner");
+                SetEvent(state.release);
+                check(closing.get()==0&&alsoClosing.get()==0,"Both serialized teardown owners complete");
+                const auto after=driver.counters();
+                sectionFree=TryEnterCriticalSection(&state.originalSection)!=0;
+                if(sectionFree)LeaveCriticalSection(&state.originalSection);
+                check(state.calls.load()==gate+1&&state.normalReturns.load()==gate+1&&!state.submitError.load()&&
+                    state.badToken.load()==0xc000000du&&state.badSpan.load()==0xc000000du&&state.volume.load()==0&&state.selfUnregister.load()==0x800700aau&&memory->read32(mask)==0,
+                    "Admitted closing callback must finish real submit/query and normal guest critical-section leave");
+                check(after.framesSubmitted==before.framesSubmitted+1&&after.samplesQueued==before.samplesQueued+kAudioFramesPerSubmit&&after.deviceErrors==before.deviceErrors&&
+                    !after.workerRunning&&!after.deviceReady,"Final PCM was really queued before exactly-once worker/voice teardown");
+                check(sectionFree,"Teardown must not unwind past the original callback lock release");
+                check(driver.submitFrame(token,pcm)==0xc000000du&&audioDriverVoiceCategoryVolumeChangeMask(token,mask)==0xc000000du,"Closed/stale token never becomes public success");
+                token=0;
+            } catch(...) {
+                SetEvent(state.release);driver.shutdownForMemory(memory);
+                if(state.entered)CloseHandle(state.entered);if(state.release)CloseHandle(state.release);
+                if(!sectionFree){sectionFree=TryEnterCriticalSection(&state.originalSection)!=0;if(sectionFree)LeaveCriticalSection(&state.originalSection);}
+                if(sectionFree)DeleteCriticalSection(&state.originalSection);
+                throw;
+            }
+            CloseHandle(state.entered);CloseHandle(state.release);DeleteCriticalSection(&state.originalSection);
+            gAudioShutdownAdmission=nullptr;
+        }
+    } catch(...) {
+        driver.shutdownForMemory(memory);gAudioShutdownAdmission=nullptr;PPC_LOOKUP_FUNC(base,PPC_CODE_BASE)=original;
+        memory->release(output);memory->release(pcm);memory->release(mask);throw;
+    }
+    PPC_LOOKUP_FUNC(base,PPC_CODE_BASE)=original;memory->release(output);memory->release(pcm);memory->release(mask);
+    puts("Audio quiesce preserves admitted real submits/normal callback returns, foreign rejection, timer lifetime and serialized teardown.");
 }

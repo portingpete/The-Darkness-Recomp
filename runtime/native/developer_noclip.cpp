@@ -1,3 +1,6 @@
+#if defined(__APPLE__)
+#include <intrin.h>
+#endif
 #include "developer_noclip.h"
 #include "runtime.h"
 #include "ppc_recomp_shared.h"

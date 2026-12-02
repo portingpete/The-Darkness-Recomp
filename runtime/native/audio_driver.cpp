@@ -75,14 +75,14 @@ bool audioGuestSpan(Memory* owner, uint32_t address, uint32_t bytes, bool writab
     // Validate the complete span before conversion or any guest output write.
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
-        if (!engineProfileVirtualQuery(EnginePhase::queryAudio, base + cursor, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        if (!engineProfileVirtualQuery(EnginePhase::queryAudio, PPCGuestPointer(base, uint32_t(cursor)), &info, sizeof(info)) || info.State != MEM_COMMIT ||
             (info.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
         const DWORD protection = info.Protect & 0xFFu;
         const bool canWrite = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
                               protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
         if (writable ? !canWrite : !(canWrite || protection == PAGE_READONLY || protection == PAGE_EXECUTE_READ))
             return false;
-        const uint64_t next = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize - base;
+        const uint64_t next = cursor + (static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize - PPCGuestPointer(base, uint32_t(cursor)));
         if (next <= cursor) return false;
         cursor = next < end ? next : end;
     }
@@ -131,6 +131,10 @@ struct AudioRenderDriver::Impl {
         ClientVoiceCallback voiceCb;
         PPCContext workerCtx{};
         std::atomic<bool> active{false};
+        // Driver-mutex protected capability for exactly one admitted original
+        // callback. Quiescing revokes new/public calls, not this callback's
+        // token/voice/memory before its normal return and original lock leave.
+        bool callbackAdmitted = false;
         std::atomic<HRESULT> voiceError{S_OK};
         std::atomic<uint32_t> volumeChangeMask{0};
         // PCM ownership uses the driver mutex; device callbacks never touch it.
@@ -176,6 +180,40 @@ struct AudioRenderDriver::Impl {
 namespace {
 AudioRenderDriver::Impl gDriver;
 std::atomic<HRESULT> nextStartupError{S_OK};
+
+// Caller holds gDriver.mutex. Foreign/stale calls keep the original rejection
+// during close; only the already-admitted owning callback can finish real work.
+AudioRenderDriver::Impl::Client* audioClientForCall(uint32_t token) {
+    auto* client = gDriver.active.get();
+    if (client && client->active.load(std::memory_order_acquire) && token == client->token)
+        return client;
+    client = gDriver.closing.get();
+    if (client && token == client->token && client->callbackAdmitted &&
+        currentContext == &client->workerCtx && GetCurrentThreadId() == client->workerThreadId)
+        return client;
+    return nullptr;
+}
+
+class AudioCallbackAdmission {
+    AudioRenderDriver::Impl::Client* admitted_ = nullptr;
+public:
+    explicit AudioCallbackAdmission(AudioRenderDriver::Impl::Client* client) {
+        auto lock = StallProfiler::lock(gDriver.mutex, "audio-driver-mutex");
+        if (gDriver.active.get() == client && client->active.load(std::memory_order_acquire) &&
+            !client->callbackAdmitted) {
+            client->callbackAdmitted = true;
+            admitted_ = client;
+        }
+    }
+    explicit operator bool() const noexcept { return admitted_ != nullptr; }
+    AudioCallbackAdmission(const AudioCallbackAdmission&) = delete;
+    AudioCallbackAdmission& operator=(const AudioCallbackAdmission&) = delete;
+    ~AudioCallbackAdmission() {
+        if (!admitted_) return;
+        auto lock = StallProfiler::lock(gDriver.mutex, "audio-driver-mutex");
+        admitted_->callbackAdmitted = false;
+    }
+};
 
 void audioNoteError(HRESULT hr) {
     gDriver.deviceErrors++;
@@ -382,6 +420,8 @@ DWORD WINAPI audioDriverWorkerMain(void* raw) {
         const uint64_t submittedBefore = client->workerSubmissions;
         QueryPerformanceCounter(&begin);
         try {
+            AudioCallbackAdmission admission(client.get());
+            if (!admission) break;
             StallProfiler::Scope profile(StallProfiler::Section::Audio, "audio-guest-callback",
                 client->guestCallback, uint32_t(client->workerCtx.lr));
             audioInvokeGuest(client.get());
@@ -499,8 +539,20 @@ void audioJoinAndTeardown(const std::shared_ptr<AudioRenderDriver::Impl::Client>
     if (!client) return;
     if (client->stopEvent) SetEvent(client->stopEvent);
     cancelDispatcherWaits(client->cancellation);
-    // active is already false (or startup was never published). No submit can
-    // rearm the timer. Join it before releasing the client/source voice.
+    if (client->thread) {
+        {
+            StallProfiler::Scope wait(StallProfiler::Section::Wait, "audio-worker-join",
+                currentContext ? currentContext->lastFunction : 0,
+                currentContext ? uint32_t(currentContext->lr) : 0,
+                reinterpret_cast<uintptr_t>(client->thread), "host-audio-worker-thread");
+            WaitForSingleObject(client->thread, INFINITE);
+        }
+        CloseHandle(client->thread);
+        client->thread = nullptr;
+    }
+    // An admitted callback may submit/rearm during quiescing. Join the worker
+    // FIRST; only then can the timer and its raw client context be retired.
+    // Deadline callbacks already decline an inactive/closing client.
     if (client->startupTimer) {
         SetThreadpoolTimer(client->startupTimer, nullptr, 0, 0);
         {
@@ -512,17 +564,6 @@ void audioJoinAndTeardown(const std::shared_ptr<AudioRenderDriver::Impl::Client>
         }
         CloseThreadpoolTimer(client->startupTimer);
         client->startupTimer = nullptr;
-    }
-    if (client->thread) {
-        {
-            StallProfiler::Scope wait(StallProfiler::Section::Wait, "audio-worker-join",
-                currentContext ? currentContext->lastFunction : 0,
-                currentContext ? uint32_t(currentContext->lr) : 0,
-                reinterpret_cast<uintptr_t>(client->thread), "host-audio-worker-thread");
-            WaitForSingleObject(client->thread, INFINITE);
-        }
-        CloseHandle(client->thread);
-        client->thread = nullptr;
     }
     if (client->nullSinkThread) {
         WaitForSingleObject(client->nullSinkThread, INFINITE);
@@ -605,9 +646,8 @@ void audioDriverInjectStartupError(int32_t hr) {
 
 uint32_t audioDriverVoiceCategoryVolumeChangeMask(uint32_t token, uint32_t outMask) {
     auto lock = StallProfiler::lock(gDriver.mutex, "audio-driver-mutex");
-    AudioRenderDriver::Impl::Client* client = gDriver.active.get();
-    if (!client || !client->active.load(std::memory_order_acquire) || token != client->token)
-        return kBadHandle;
+    auto* client = audioClientForCall(token);
+    if (!client) return kBadHandle;
     Memory* owner = client->owner;
     if (!audioGuestWritable(owner, outMask, 4)) return kBadHandle;
     owner->write32(outMask, client->volumeChangeMask.load(std::memory_order_acquire));
@@ -681,7 +721,7 @@ uint32_t AudioRenderDriver::registerClient(uint32_t guestCallback, uint32_t rawA
         client->workerCtx.r1.u64 = client->workerAlloc + 0x2000 + kWorkerStackSize - 0x100;
         owner->initThreadStorage(client->workerAlloc, client->workerAlloc + 0x2000, kWorkerStackSize, 0);
         DWORD oldProtection = 0;
-        if (!VirtualProtect(owner->base() + client->workerAlloc + 0x1000, 0x1000, PAGE_NOACCESS,
+        if (!VirtualProtect(PPCGuestPointer(owner->base(), uint32_t(client->workerAlloc)) + 0x1000, 0x1000, PAGE_NOACCESS,
                             &oldProtection)) return fail(HRESULT_FROM_WIN32(GetLastError()));
         client->voiceCb.client = client.get();
         if (gDriver.nullSink) {
@@ -788,9 +828,8 @@ uint32_t AudioRenderDriver::submitFrame(uint32_t token, uint32_t samplesGuest) {
         return uint32_t(comHr);
     }
     auto lock = StallProfiler::lock(gDriver.mutex, "audio-driver-mutex");
-    Impl::Client* client = gDriver.active.get();
-    if (!client || !client->active.load(std::memory_order_acquire) || token != client->token)
-        return kBadHandle;
+    auto* client = audioClientForCall(token);
+    if (!client) return kBadHandle;
     if (HRESULT err = client->voiceError.load(std::memory_order_acquire); err != S_OK)
         return uint32_t(err);
     Memory* owner = client->owner;
@@ -800,7 +839,7 @@ uint32_t AudioRenderDriver::submitFrame(uint32_t token, uint32_t samplesGuest) {
     XAUDIO2_BUFFER buffer{};
     buffer.AudioBytes = kAudioSubmitBytes;
     auto& interleaved = client->queued.next();
-    audioConvertPlanarBEFloat(owner->base() + samplesGuest, interleaved.data());
+    audioConvertPlanarBEFloat(PPCGuestPointer(owner->base(), uint32_t(samplesGuest)), interleaved.data());
     buffer.pAudioData = reinterpret_cast<const BYTE*>(interleaved.data());
     // Each slot stays owned until its completion is reclaimed. Establish that
     // ownership before the device can read it; steady submissions allocate nothing.
@@ -842,7 +881,11 @@ uint32_t AudioRenderDriver::unregisterClient(uint32_t token) {
     std::shared_ptr<Impl::Client> gone;
     {
         auto lock = StallProfiler::lock(gDriver.mutex, "audio-driver-mutex");
-        if (!gDriver.active || token != gDriver.active->token) return kBadHandle;
+        if (!gDriver.active || token != gDriver.active->token) {
+            // The owning admitted callback cannot join itself, including while
+            // a host closer already waits for its normal completion.
+            return audioClientForCall(token) ? kBusyHresult : kBadHandle;
+        }
         if (GetCurrentThreadId() == gDriver.active->workerThreadId) return kBusyHresult;
         gDriver.active->active.store(false, std::memory_order_release);
         SetEvent(gDriver.active->stopEvent);

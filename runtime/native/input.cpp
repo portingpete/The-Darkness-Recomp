@@ -33,7 +33,7 @@ bool guestSpan(Memory& owner, uint32_t address, uint32_t length, bool writable) 
     uint64_t cursor = address, end = cursor + length;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
-        const auto* pointer = owner.base() + cursor;
+        const auto* pointer = PPCGuestPointer(owner.base(), uint32_t(cursor));
         SIZE_T queried;
         {
             StallProfiler::Scope query(StallProfiler::Section::Other, "input guest-buffer VirtualQuery",
@@ -47,7 +47,7 @@ bool guestSpan(Memory& owner, uint32_t address, uint32_t length, bool writable) 
                         protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
         if (writable ? !canWrite : !(canWrite || protection == PAGE_READONLY || protection == PAGE_EXECUTE_READ))
             return false;
-        uint64_t next = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize - owner.base();
+        uint64_t next = cursor + (static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize - PPCGuestPointer(owner.base(), uint32_t(cursor)));
         if (next <= cursor) return false;
         cursor = (std::min)(next, end);
     }
@@ -372,7 +372,7 @@ void NativeInput::controllerWorker() {
                 }
                 if (result == ERROR_SUCCESS) lastSent[user] = vibration;
                 else if (result != ERROR_DEVICE_NOT_CONNECTED && motorErrors[user] != result)
-                    std::fprintf(stderr, "[Input] Background vibration user=%u status=%lu\n", user, result);
+                    std::fprintf(stderr, "[Input] Background vibration user=%u status=%u\n", user, unsigned(result));
                 motorErrors[user] = result;
                 sent[user] = version;
             }
@@ -982,7 +982,7 @@ DWORD NativeInput::getState(Memory& owner, uint32_t user, uint32_t flags, uint32
     auto lock = StallProfiler::lock(mutex_, "NativeInput::getState input mutex");
     ++counters_.polls;
     if (user != 0) {
-        memset(owner.base() + output, 0, 16);
+        memset(PPCGuestPointer(owner.base(), output), 0, 16);
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     const bool capturingKey = keyboardMenuInputBlocked();
@@ -1007,8 +1007,8 @@ DWORD NativeInput::getState(Memory& owner, uint32_t user, uint32_t flags, uint32
     bool keyboard = user == 0 && window_;
     auto& slot = slots_[user];
     if (status != ERROR_SUCCESS && !(status == ERROR_DEVICE_NOT_CONNECTED && keyboard)) {
-        memset(owner.base() + output, 0, 16);
-        if (slot.connected) fprintf(stderr, "[Input] user=%u disconnected status=%lu\n", user, status);
+        memset(PPCGuestPointer(owner.base(), output), 0, 16);
+        if (slot.connected) fprintf(stderr, "[Input] user=%u disconnected status=%u\n", user, unsigned(status));
         slot.connected = false;
         updatePromptSourceLocked(user, XINPUT_GAMEPAD{}, false, false);
         return status;
@@ -1059,7 +1059,7 @@ DWORD NativeInput::getState(Memory& owner, uint32_t user, uint32_t flags, uint32
     const XINPUT_GAMEPAD neutral{};
     if (memcmp(&neutral, &state.Gamepad, sizeof(neutral)) != 0) ++counters_.nonneutral;
     owner.write32(output, slot.packet);
-    writeGamepad(owner.base() + output + 4, state.Gamepad);
+    writeGamepad(PPCGuestPointer(owner.base(), output) + 4, state.Gamepad);
     return ERROR_SUCCESS;
 }
 DWORD NativeInput::getCapabilities(Memory& owner, uint32_t user, uint32_t flags, uint32_t output) {
@@ -1067,7 +1067,7 @@ DWORD NativeInput::getCapabilities(Memory& owner, uint32_t user, uint32_t flags,
         return ERROR_INVALID_PARAMETER;
     auto lock = StallProfiler::lock(mutex_, "NativeInput::getCapabilities input mutex");
     if (user != 0) {
-        memset(owner.base() + output, 0, 20);
+        memset(PPCGuestPointer(owner.base(), output), 0, 20);
         return ERROR_DEVICE_NOT_CONNECTED;
     }
     XINPUT_CAPABILITIES caps{};
@@ -1078,7 +1078,7 @@ DWORD NativeInput::getCapabilities(Memory& owner, uint32_t user, uint32_t flags,
     if (status == ERROR_SUCCESS) status = physicalCapabilities(hostUser, flags, caps);
     bool keyboard = user == 0 && window_;
     if (status != ERROR_SUCCESS && !(status == ERROR_DEVICE_NOT_CONNECTED && keyboard)) {
-        memset(owner.base() + output, 0, 20);
+        memset(PPCGuestPointer(owner.base(), output), 0, 20);
         return status;
     }
     if (status != ERROR_SUCCESS) {
@@ -1091,7 +1091,7 @@ DWORD NativeInput::getCapabilities(Memory& owner, uint32_t user, uint32_t flags,
         caps.Gamepad.bLeftTrigger = caps.Gamepad.bRightTrigger = 255;
         caps.Gamepad.sThumbLX = caps.Gamepad.sThumbLY = caps.Gamepad.sThumbRX = caps.Gamepad.sThumbRY = -1;
     }
-    auto* out = owner.base() + output;
+    auto* out = PPCGuestPointer(owner.base(), output);
     out[0] = caps.Type; out[1] = caps.SubType;
     write16(out + 2, caps.Flags);
     writeGamepad(out + 4, caps.Gamepad);
@@ -1104,7 +1104,7 @@ DWORD NativeInput::setState(Memory& owner, uint32_t user, uint32_t flags, uint32
         return ERROR_INVALID_PARAMETER;
     auto lock = StallProfiler::lock(mutex_, "NativeInput::setState input mutex");
     if (user != 0) return ERROR_DEVICE_NOT_CONNECTED;
-    XINPUT_VIBRATION vibration{read16(owner.base() + input), read16(owner.base() + input + 2)};
+    XINPUT_VIBRATION vibration{read16(PPCGuestPointer(owner.base(), input)), read16(PPCGuestPointer(owner.base(), input) + 2)};
     bool requested = vibration.wLeftMotorSpeed || vibration.wRightMotorSpeed;
     if (settingsOpen_ || (window_ && !focused_)) vibration = {};
     XINPUT_STATE state{};

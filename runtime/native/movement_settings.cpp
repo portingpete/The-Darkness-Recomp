@@ -18,7 +18,10 @@ bool setMovementStyle(MovementStyle style) noexcept {
 }
 MovementStyle loadMovementStyle(const std::filesystem::path& path) noexcept {
     wchar_t text[32]{};
-    const auto size = GetPrivateProfileStringW(L"Game", L"MovementStyle", L"original", text, 32, path.c_str());
+    DWORD size;
+    try {
+        size = GetPrivateProfileStringW(L"Game", L"MovementStyle", L"original", text, 32, path.wstring().c_str());
+    } catch (...) { return MovementStyle::Original; }
     // Preserve existing selections of the renamed option. Removed HL2 falls back to Original.
     if ((size == 9 && _wcsicmp(text, L"alternate") == 0) ||
         (size == 4 && _wcsicmp(text, L"doom") == 0)) return MovementStyle::Alternate;
@@ -27,18 +30,19 @@ MovementStyle loadMovementStyle(const std::filesystem::path& path) noexcept {
 bool saveMovementStyle(const std::filesystem::path& path, MovementStyle style) noexcept {
     if (!validMovementStyle(style)) return false;
     try {
-        const auto attributes = GetFileAttributesW(path.c_str());
+        const auto filename = path.wstring();
+        const auto attributes = GetFileAttributesW(filename.c_str());
         if (attributes != INVALID_FILE_ATTRIBUTES) {
             if (attributes & FILE_ATTRIBUTE_READONLY) return false;
         } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
         wchar_t temporary[MAX_PATH]{};
-        if (!GetTempFileNameW(path.parent_path().c_str(), L"dmv", 0, temporary)) return false;
+        if (!GetTempFileNameW(path.parent_path().wstring().c_str(), L"dmv", 0, temporary)) return false;
         struct Cleanup { const wchar_t* path; ~Cleanup() { DeleteFileW(path); } } cleanup{temporary};
-        if (attributes != INVALID_FILE_ATTRIBUTES && !CopyFileW(path.c_str(), temporary, FALSE)) return false;
+        if (attributes != INVALID_FILE_ATTRIBUTES && !CopyFileW(filename.c_str(), temporary, FALSE)) return false;
         const auto* value = style == MovementStyle::Alternate ? L"alternate" : L"original";
         if (!WritePrivateProfileStringW(L"Game", L"MovementStyle", value, temporary)) return false;
         WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary);
-        return MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        return MoveFileExW(temporary, filename.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     } catch (...) { return false; }
 }
 void requestMovementStyleSave() noexcept { pending.store(true); }

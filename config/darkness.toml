@@ -1,4 +1,4 @@
-# Register profile. Host compilation is optimized; guest state is kept in
+# Default register profile. Host compilation is optimized; guest state is kept in
 # PPCContext except where no native code or guest code can observe it:
 # - CTR, XER, the reservation and the condition registers never carry values
 #   across a call under the Xbox ABI (CR2-CR4 are callee-saved, which
@@ -47,6 +47,21 @@ non_volatile_context_functions = [0x827CC6B8, 0x827CC910, 0x827CCBE8, 0x827FF8C8
 # 824CD220 branches to 824CD2A4 with r11 still live.
 non_argument_local_ranges = [[0x820C0000, 0x82890000]]
 non_argument_context_functions = [0x824CD220, 0x824CD2A4]
+
+# The macOS frame witness reads r25/r31 at the VdSwap import (LR 0x828678D8).
+# The guest-thread dispatch and QoS observers also read r30/r31 across indirect
+# calls, where register_sync cannot publish locals. Preserve the full context
+# at these boundaries and for native paths that use the active guest context.
+[macos]
+register_sync = []
+
+[macos.main]
+ctr_as_local = false
+xer_as_local = false
+reserved_as_local = false
+cr_as_local = false
+non_volatile_local_ranges = []
+non_argument_local_ranges = []
 
 # Stack probe: reads the requested frame size in r12 from every caller.
 [[register_sync]]

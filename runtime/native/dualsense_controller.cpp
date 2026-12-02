@@ -3,6 +3,13 @@
 #include <cstring>
 
 namespace DarkRecomp::Native {
+#if defined(__APPLE__)
+ControllerApi productionControllerApi() {
+    ControllerApi api{};
+    api.playStation = darkMacControllerIsPlayStation;
+    return api;
+}
+#else
 namespace {
 struct SonyGamepad {
     uint16_t buttons;uint8_t leftTrigger,rightTrigger;
@@ -60,4 +67,5 @@ ControllerApi productionControllerApi() {
     ControllerApi api{controllerState,controllerCapabilities,controllerVibration,&GetTickCount64};
     api.hostCount=8;api.playStation=playStationSlot;return api;
 }
+#endif
 }

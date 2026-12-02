@@ -3,6 +3,9 @@
 #include "renderer/engine/world_mesh.h"
 #include "runtime/native/runtime.h"
 #include "ppc_recomp_shared.h"
+#if defined(__APPLE__)
+#include "platform/macos/floating_point.h"
+#endif
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +23,13 @@ constexpr uint32_t validBits=fixture+0x400,resource=fixture+0x800;
 constexpr uint32_t primary=fixture+0x1000,alternate=fixture+0x1100,direct=fixture+0x1200;
 constexpr uint32_t program=fixture+0x2000,name=fixture+0x2100,device=fixture+0x4000;
 uint64_t comparisons=0,originalCalls=0;
+uint32_t hostFloatingPointState() {
+#if defined(__APPLE__)
+    return DarkMacGetMxcsr();
+#else
+    return _mm_getcsr();
+#endif
+}
 void require(bool ok,const char* why) { if(!ok)throw std::runtime_error(why); }
 void put(uint32_t address,uint32_t value) { memory->write32(address,value); }
 void half(uint32_t address,uint16_t value) {
@@ -82,10 +92,10 @@ WorldDraw capture(const StoredDraw& draw,unsigned slot,uint32_t expected,const c
     auto* base=memory->base();
     const std::vector<uint8_t> before(base+fixture,base+fixture+extent),
         contextBefore(base+context,base+context+18200);
-    const auto fp=_mm_getcsr();
+    const auto fp=hostFloatingPointState();
     WorldDraw output;
     require(snapshotWorldDraw(base,draw,output),"CPU draw fixture rejected");
-    require(_mm_getcsr()==fp && !std::memcmp(before.data(),base+fixture,extent) &&
+    require(hostFloatingPointState()==fp && !std::memcmp(before.data(),base+fixture,extent) &&
         !std::memcmp(contextBefore.data(),base+context,18200),"Snapshot changed original memory or FP state");
     require(memory->read32(device+12536+slot*4)==expected,"Original completed binding differs from fixture expectation");
     if(output.textureObjects[slot].object!=expected) {

@@ -13,7 +13,11 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#if defined(__APPLE__)
+#include <intrin.h>
+#else
 #include <xmmintrin.h>
+#endif
 
 namespace {
 using namespace DarkRecomp::Native;
@@ -250,7 +254,7 @@ uint32_t dispatchMenuPointer(PPCContext& ctx, uint8_t* base, uint32_t root,
     // title's normal button/menu callback route, including option buttons,
     // profile dialogs and custom native settings rows; it is never an XInput
     // press that can accidentally survive into the next menu or gameplay.
-    std::memset(base + message, 0, 64);
+    std::memset(PPCGuestPointer(base, uint32_t(message)), 0, 64);
     PPC_STORE_U32(message, 3);
     PPC_STORE_U32(message + 4, 0x820510B0); // original empty CStr backing
     PPC_STORE_U32(message + 8, 228);       // interface confirm
@@ -385,7 +389,7 @@ PPC_FUNC(sub_82354DE0) {
             auto calculation = ctx;
             calculation.r1.u64 -= 1024;
             const uint32_t computedViewport = calculation.r1.u32 + 80;
-            std::memcpy(base + computedViewport, base + viewport, 416);
+            std::memcpy(PPCGuestPointer(base, uint32_t(computedViewport)), PPCGuestPointer(base, uint32_t(viewport)), 416);
             calculation.r3.u64 = computedViewport;
             const unsigned originalMathMode = _mm_getcsr();
             sub_8275EEF8(calculation, base);

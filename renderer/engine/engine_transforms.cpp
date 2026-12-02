@@ -1,7 +1,17 @@
 #include "engine_transforms.h"
 #include "simple_mesh.h"
-#include <Windows.h>
+#include <windows.h>
+#if defined(__APPLE__)
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <x86/sse.h>
+#include "platform/macos/floating_point.h"
+#undef _mm_getcsr
+#undef _mm_setcsr
+#define _mm_getcsr DarkMacGetMxcsr
+#define _mm_setcsr DarkMacSetMxcsr
+#else
 #include <xmmintrin.h>
+#endif
 #include <atomic>
 #include <bit>
 #include <cmath>

@@ -32,14 +32,14 @@ bool fileGuestSpan(uint32_t address, uint32_t bytes, bool writable) {
     uint64_t cursor = address, end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
-        if (!engineProfileVirtualQuery(EnginePhase::queryFile, memory->base() + cursor, &info, sizeof(info)) || info.State != MEM_COMMIT ||
+        if (!engineProfileVirtualQuery(EnginePhase::queryFile, PPCGuestPointer(memory->base(), uint32_t(cursor)), &info, sizeof(info)) || info.State != MEM_COMMIT ||
             (info.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
         const DWORD protection = info.Protect & 0xff;
         const bool canWrite = protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
                               protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
         if (writable ? !canWrite : !(canWrite || protection == PAGE_READONLY || protection == PAGE_EXECUTE_READ))
             return false;
-        const uint64_t next = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize - memory->base();
+        const uint64_t next = cursor + (static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize - PPCGuestPointer(memory->base(), uint32_t(cursor)));
         if (next <= cursor) return false;
         cursor = (std::min)(next, end);
     }
@@ -50,8 +50,8 @@ template<class T> T nt(PPCContext& ctx, const char* name) {
     if (!fn) PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), name);
     return fn;
 }
-uint64_t read64(uint32_t address) { return _byteswap_uint64(*reinterpret_cast<uint64_t*>(memory->base() + address)); }
-void write64(uint32_t address, uint64_t value) { *reinterpret_cast<uint64_t*>(memory->base() + address) = _byteswap_uint64(value); }
+uint64_t read64(uint32_t address) { return _byteswap_uint64(*reinterpret_cast<uint64_t*>(PPCGuestPointer(memory->base(), uint32_t(address)))); }
+void write64(uint32_t address, uint64_t value) { *reinterpret_cast<uint64_t*>(PPCGuestPointer(memory->base(), uint32_t(address))) = _byteswap_uint64(value); }
 void ioStatus(uint32_t pointer, uint32_t status, uint32_t bytes) {
     if (pointer) { memory->write32(pointer, status); memory->write32(pointer + 4, bytes); }
 }
@@ -84,7 +84,7 @@ PathResult resolve(uint32_t attributes) {
     // The guest supplies a counted string; MaximumLength and a terminator are
     // not part of the bytes consumed by path resolution.
     if (!fileGuestSpan(pointer, length, false)) { result.status = accessViolation; return result; }
-    std::string name(reinterpret_cast<char*>(memory->base() + pointer), length);
+    std::string name(reinterpret_cast<char*>(PPCGuestPointer(memory->base(), uint32_t(pointer))), length);
     if (name.find('\0') != std::string::npos || std::any_of(name.begin(), name.end(), [](unsigned char c) { return c >= 128; })) {
         result.status = nameInvalid; return result;
     }
@@ -134,6 +134,9 @@ PathResult resolve(uint32_t attributes) {
     }
     while (prefix < name.size() && name[prefix] == '\\') ++prefix;
     std::string relative = name.substr(prefix);
+#if defined(__APPLE__)
+    std::replace(relative.begin(), relative.end(), '\\', '/');
+#endif
     if (relative.find(':') != std::string::npos) { result.status = nameInvalid; return result; }
     for (const auto& component : std::filesystem::path(relative)) {
         if (component == "..") { result.status = nameInvalid; return result; }
@@ -154,16 +157,28 @@ PathResult resolve(uint32_t attributes) {
     auto rootString = std::filesystem::weakly_canonical(mount).wstring();
     auto pathString = result.path.wstring();
     if (pathString.size() < rootString.size() || _wcsnicmp(pathString.c_str(), rootString.c_str(), rootString.size()) ||
-        (pathString.size() > rootString.size() && pathString[rootString.size()] != L'\\')) result.status = nameInvalid;
+        (pathString.size() > rootString.size() && pathString[rootString.size()] != std::filesystem::path::preferred_separator)) result.status = nameInvalid;
     // The prepared archive preserves the user's localized strings and fonts.
     // Its menu cache either matches the generated menu or defers to the loose
     // override. Shipped (often hardlinked) assets remain untouched.
     const std::filesystem::path* replacement = nullptr;
     if (!result.status && !result.writable) {
         const auto relativePath = result.path.lexically_relative(memory->gameDirectory()).make_preferred();
-        if (_wcsicmp(relativePath.c_str(), L"Content\\Gui\\CubeWnd.xcr") == 0)
+        if (_wcsicmp(relativePath.wstring().c_str(),
+#if defined(__APPLE__)
+            L"Content/Gui/CubeWnd.xcr"
+#else
+            L"Content\\Gui\\CubeWnd.xcr"
+#endif
+            ) == 0)
             replacement = &memory->nativeMenuAssets().menu;
-        else if (_wcsicmp(relativePath.c_str(), L"Content\\Xdf\\GameContext_Create.XDF") == 0)
+        else if (_wcsicmp(relativePath.wstring().c_str(),
+#if defined(__APPLE__)
+            L"Content/Xdf/GameContext_Create.XDF"
+#else
+            L"Content\\Xdf\\GameContext_Create.XDF"
+#endif
+            ) == 0)
             replacement = &memory->nativeMenuAssets().archive;
     }
     if (replacement && !replacement->empty()) {
@@ -237,14 +252,14 @@ uint32_t create(PPCContext& ctx, uint32_t out, uint32_t access, uint32_t attribu
             stored->videoModReadLease = std::move(videoLease);
             if (stored->videoModFile && stored->videoModFile->firstOpen())
                 std::printf("[VideoMods] Opened replacement for '%ls' (%llu bytes).\n",
-                    stored->path.c_str(), static_cast<unsigned long long>(stored->videoModFile->bytes));
+                    stored->path.wstring().c_str(), static_cast<unsigned long long>(stored->videoModFile->bytes));
             memory->write32(out, id);
         }
     }
     ioStatus(ios, status, int32_t(status) >= 0 ? uint32_t(nativeIo.Information) : 0);
     if (FileTraceEnabled() || int32_t(status) < 0)
         fprintf(stderr, "[File] open '%ls' access=0x%08X options=0x%08X status=0x%08X\n",
-                resolved.path.c_str(), access, options, status);
+                resolved.path.wstring().c_str(), access, options, status);
     return status;
 }
 }
@@ -279,13 +294,13 @@ PPC_FUNC(__imp__NtQueryFullAttributesFile) {
         using Query = NTSTATUS (NTAPI*)(POBJECT_ATTRIBUTES, PVOID);
         status = uint32_t(nt<Query>(ctx, "NtQueryFullAttributesFile")(&attrs, result));
         if (int32_t(status) >= 0) {
-            memset(base + out, 0, 56);
+            memset(PPCGuestPointer(base, uint32_t(out)), 0, 56);
             for (uint32_t i = 0; i < 6; ++i) write64(out + i * 8, reinterpret_cast<uint64_t*>(result)[i]);
             memory->write32(out + 48, *reinterpret_cast<uint32_t*>(result + 48));
         }
     }
     if (FileTraceEnabled() || int32_t(status) < 0)
-        fprintf(stderr, "[File] attributes '%ls' status=0x%08X\n", resolved.path.c_str(), status);
+        fprintf(stderr, "[File] attributes '%ls' status=0x%08X\n", resolved.path.wstring().c_str(), status);
     ctx.r3.u64 = status;
 }
 PPC_FUNC(__imp__NtReadFile) {
@@ -331,7 +346,7 @@ PPC_FUNC(__imp__NtReadFile) {
             if (!file->cachedWeaponFile->covers(uint64_t(position.QuadPart), count)) {
                 status = 0xc000003e; // STATUS_DATA_ERROR: requested bytes were not cached.
                 std::fprintf(stderr, "[Weapons] Uncached read '%ls' offset=%llu bytes=%u.\n",
-                    file->path.filename().c_str(), uint64_t(position.QuadPart), count);
+                    file->path.filename().wstring().c_str(), uint64_t(position.QuadPart), count);
             }
         }
         if (int32_t(status) < 0) {
@@ -342,7 +357,7 @@ PPC_FUNC(__imp__NtReadFile) {
     if (!completion) { ioStatus(ios, 0xc0000017, 0); ctx.r3.u64 = 0xc0000017; return; }
     IO_STATUS_BLOCK result{};
     std::unique_ptr<void, decltype(&_aligned_free)> aligned(nullptr, _aligned_free);
-    void* destination = base + ctx.r8.u32;
+    void* destination = PPCGuestPointer(base, uint32_t(ctx.r8.u32));
     if (file->unbuffered && ctx.r9.u32) {
         aligned.reset(_aligned_malloc(ctx.r9.u32, 4096));
         if (!aligned) { CloseHandle(completion); ioStatus(ios, 0xc0000017, 0); ctx.r3.u64 = 0xc0000017; return; }
@@ -365,7 +380,7 @@ PPC_FUNC(__imp__NtReadFile) {
     // Notify only actual completions, including completed errors such as EOF.
     const bool completed = WaitForSingleObject(completion, 0) == WAIT_OBJECT_0;
     CloseHandle(completion);
-    if (aligned && result.Information) memcpy(base + ctx.r8.u32, aligned.get(), size_t(result.Information));
+    if (aligned && result.Information) memcpy(PPCGuestPointer(base, uint32_t(ctx.r8.u32)), aligned.get(), size_t(result.Information));
     ioStatus(ios, status, uint32_t(result.Information));
     if (completed) {
         if (apc & ~1u) queueGuestApc(ctx, apc, argument, ios);
@@ -373,7 +388,7 @@ PPC_FUNC(__imp__NtReadFile) {
     }
     if (FileTraceEnabled() || int32_t(status) < 0)
         fprintf(stderr, "[File] read '%ls' offset=0x%llX bytes=%llu status=0x%08X\n",
-                file->path.filename().c_str(), uint64_t(offset.QuadPart), uint64_t(result.Information), status);
+                file->path.filename().wstring().c_str(), uint64_t(offset.QuadPart), uint64_t(result.Information), status);
     ctx.r3.u64 = status;
 }
 PPC_FUNC(__imp__NtQueryInformationFile) {
@@ -411,13 +426,13 @@ PPC_FUNC(__imp__NtQueryInformationFile) {
     }
     if (FileTraceEnabled() || int32_t(status) < 0)
         fprintf(stderr, "[File] information '%ls' class=%u bytes=%llu status=0x%08X\n",
-                file->path.filename().c_str(), kind, uint64_t(result.Information), status);
+                file->path.filename().wstring().c_str(), kind, uint64_t(result.Information), status);
     if (int32_t(status) >= 0) {
-        memset(base + out, 0, size);
+        memset(PPCGuestPointer(base, uint32_t(out)), 0, size);
         uint32_t qwords = kind == 4 ? 4 : kind == 5 ? 2 : kind == 34 ? 6 : (kind == 6 || kind == 14) ? 1 : 0;
         for (uint32_t i = 0; i < qwords; ++i) write64(out + i * 8, reinterpret_cast<uint64_t*>(bytes)[i]);
         if (kind == 4 || kind == 5 || kind == 34) memory->write32(out + qwords * 8, *reinterpret_cast<uint32_t*>(bytes + qwords * 8));
-        if (kind == 5) memcpy(base + out + 20, bytes + 20, 2);
+        if (kind == 5) memcpy(PPCGuestPointer(base, uint32_t(out)) + 20, bytes + 20, 2);
         if (kind == 16 || kind == 17) memory->write32(out, *reinterpret_cast<uint32_t*>(bytes));
     }
     ioStatus(ios, status, int32_t(status) >= 0 ? size : 0);
@@ -453,7 +468,7 @@ PPC_FUNC(__imp__NtSetInformationFile) {
     }
     alignas(8) uint8_t input[8]{};
     if (kind == 13) {
-        input[0] = base[in] ? 1 : 0;
+        input[0] = (*PPCGuestPointer(base, uint32_t(in))) ? 1 : 0;
     } else {
         int64_t value = int64_t(read64(in));
         if (value < 0 && kind != 14) {
@@ -503,7 +518,7 @@ PPC_FUNC(__imp__NtQueryDirectoryFile) {
         if (count && !fileGuestSpan(pointer, count, false)) {
             ioStatus(ios, accessViolation, 0); ctx.r3.u64 = accessViolation; return;
         }
-        for (uint32_t i = 0; i < count; ++i) pattern.push_back(base[pointer + i]);
+        for (uint32_t i = 0; i < count; ++i) pattern.push_back((*PPCGuestPointer(base, uint32_t(pointer + i))));
     }
     UNICODE_STRING filter{USHORT(pattern.size() * 2), USHORT(pattern.size() * 2), pattern.data()};
     auto lock = StallProfiler::lock(file->ioMutex, "file-io-mutex");
@@ -534,28 +549,35 @@ PPC_FUNC(__imp__NtQueryDirectoryFile) {
     if (int32_t(status) >= 0) {
         uint32_t nameBytes = *reinterpret_cast<const uint32_t*>(record + 60);
         if (nameBytes > sizeof(native) - 64 || (nameBytes & 1)) PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "invalid native directory record");
+        #if defined(__APPLE__)
+        const auto* name16 = reinterpret_cast<const uint16_t*>(record + 64);
+        std::wstring nativeName;
+        for (uint32_t i = 0; i < nameBytes / 2; ++i) nativeName.push_back(wchar_t(name16[i]));
+        const auto* name = nativeName.c_str();
+#else
         auto* name = reinterpret_cast<const wchar_t*>(record + 64);
+#endif
         int count = WideCharToMultiByte(CP_UTF8, 0, name, nameBytes / 2, nullptr, 0, nullptr, nullptr);
         std::string utf8(count, '\0');
         WideCharToMultiByte(CP_UTF8, 0, name, nameBytes / 2, utf8.data(), count, nullptr, nullptr);
         written = 64 + (std::min)(length - 64, uint32_t(utf8.size()));
-        memset(base + out, 0, written);
+        memset(PPCGuestPointer(base, uint32_t(out)), 0, written);
         memory->write32(out + 4, *reinterpret_cast<const uint32_t*>(record + 4));
         for (uint32_t i = 1; i <= 6; ++i) write64(out + i * 8, reinterpret_cast<const uint64_t*>(record)[i]);
         memory->write32(out + 56, *reinterpret_cast<const uint32_t*>(record + 56));
         memory->write32(out + 60, uint32_t(utf8.size()));
-        memcpy(base + out + 64, utf8.data(), written - 64);
+        memcpy(PPCGuestPointer(base, uint32_t(out)) + 64, utf8.data(), written - 64);
         if (written - 64 < utf8.size()) {
             status = 0x80000005;
             if (record == native) file->pendingDirectoryEntry.assign(native, native + 64 + nameBytes);
         } else file->pendingDirectoryEntry.clear();
         if (FileTraceEnabled() || int32_t(status) < 0)
-            fprintf(stderr, "[File] directory '%ls': %s\n", file->path.c_str(), utf8.c_str());
+            fprintf(stderr, "[File] directory '%ls': %s\n", file->path.wstring().c_str(), utf8.c_str());
     }
     ioStatus(ios, status, written);
     if (FileTraceEnabled() || int32_t(status) < 0)
         fprintf(stderr, "[File] directory query '%ls' filter='%ls' class=1 restart=%u length=%u status=0x%08X completed=%u\n",
-                file->path.c_str(), pattern.c_str(), unsigned(restart), length, status, unsigned(completed));
+                file->path.wstring().c_str(), pattern.c_str(), unsigned(restart), length, status, unsigned(completed));
     if (completed) {
         if (ctx.r5.u32 & ~1u) queueGuestApc(ctx, ctx.r5.u32, ctx.r6.u32, ios);
         if (event) SetEvent(event->handle);
@@ -592,11 +614,11 @@ PPC_FUNC(__imp__NtWriteFile) {
     if (!completion) { ioStatus(ios, 0xc0000017, 0); ctx.r3.u64 = 0xc0000017; return; }
     IO_STATUS_BLOCK result{};
     std::unique_ptr<void, decltype(&_aligned_free)> aligned(nullptr, _aligned_free);
-    const void* source = base + ctx.r8.u32;
+    const void* source = PPCGuestPointer(base, uint32_t(ctx.r8.u32));
     if (file->unbuffered && ctx.r9.u32) {
         aligned.reset(_aligned_malloc(ctx.r9.u32 ? ctx.r9.u32 : 1, 4096));
         if (!aligned) { CloseHandle(completion); ioStatus(ios, 0xc0000017, 0); ctx.r3.u64 = 0xc0000017; return; }
-        if (ctx.r9.u32) memcpy(aligned.get(), base + ctx.r8.u32, ctx.r9.u32);
+        if (ctx.r9.u32) memcpy(aligned.get(), PPCGuestPointer(base, uint32_t(ctx.r8.u32)), ctx.r9.u32);
         source = aligned.get();
     }
     using Write = NTSTATUS (NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
@@ -617,7 +639,7 @@ PPC_FUNC(__imp__NtWriteFile) {
     }
     if (FileTraceEnabled() || int32_t(status) < 0)
         fprintf(stderr, "[File] write '%ls' offset=0x%llX bytes=%llu status=0x%08X\n",
-                file->path.filename().c_str(), uint64_t(offset.QuadPart), uint64_t(result.Information), status);
+                file->path.filename().wstring().c_str(), uint64_t(offset.QuadPart), uint64_t(result.Information), status);
     ctx.r3.u64 = status;
 }
 PPC_FUNC(__imp__NtFlushBuffersFile) {
@@ -633,6 +655,6 @@ PPC_FUNC(__imp__NtFlushBuffersFile) {
     uint32_t status = uint32_t(nt<Flush>(ctx, "NtFlushBuffersFile")(file->handle, &result));
     ioStatus(ios, status, 0);
     if (FileTraceEnabled() || int32_t(status) < 0)
-        fprintf(stderr, "[File] flush '%ls' status=0x%08X\n", file->path.filename().c_str(), status);
+        fprintf(stderr, "[File] flush '%ls' status=0x%08X\n", file->path.filename().wstring().c_str(), status);
     ctx.r3.u64 = status;
 }

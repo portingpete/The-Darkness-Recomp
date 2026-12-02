@@ -1,10 +1,60 @@
 #pragma once
+#if defined(__APPLE__)
+#include "original_bc_texture.h"
+#include "runtime/native/frame_lifecycle.h"
+#include "runtime/native/frame_integrity.h"
+#include "runtime/native/render_frame_witness.h"
+#endif
 #include <array>
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstddef>
 #include <memory>
+#if defined(__APPLE__)
+#include <vector>
+
+namespace DarkRecomp {
+namespace Native {
+// One source intent, created before capture. Intermediate fallback attempts
+// share this scope; only the final queue/safe-empty/lost outcome is counted.
+class PreviewCaptureScope {
+    FrameIntegrityTicket ticket_;
+    FrameIntegrityOutcome outcome_ = FrameIntegrityOutcome::unknown;
+    FrameIntegrityReason reason_ = FrameIntegrityReason::capture;
+    unsigned acceptedOutputs_ = 0;
+    bool terminalUnsafe_ = false;
+    bool captureAllowed_ = true, admission_ = false;
+    RenderFrameWitness::Intent renderIntent_;
+public:
+    explicit PreviewCaptureScope(bool enabled = true, FrameIntegrityReason unresolved = FrameIntegrityReason::capture,
+                                 RenderFrameWitness::SourceSpec source = {});
+    ~PreviewCaptureScope() noexcept;
+    PreviewCaptureScope(const PreviewCaptureScope&) = delete;
+    PreviewCaptureScope& operator=(const PreviewCaptureScope&) = delete;
+    void accepted(bool equivalentFallback = false) noexcept;
+    void empty() noexcept;
+    void rejected(FrameIntegrityReason reason) noexcept;
+    void unknown(FrameIntegrityReason reason) noexcept;
+    void finish() noexcept;
+    RenderFrameWitness::Command commandWitness() noexcept; // Existing queue lock held.
+    bool captureAllowed() const noexcept { return captureAllowed_; }
+};
+// The real video-only evidence lease, also usable by queue contract tests.
+// It owns no decoded pixels or guest resources.
+class PreviewVideoCaptureScope {
+    bool known_=false, allowed_=true, admitted_=false;
+    RenderFrameWitness::Intent intent_;
+public:
+    explicit PreviewVideoCaptureScope(uint8_t* base);
+    ~PreviewVideoCaptureScope() noexcept;
+    PreviewVideoCaptureScope(const PreviewVideoCaptureScope&)=delete;
+    PreviewVideoCaptureScope& operator=(const PreviewVideoCaptureScope&)=delete;
+    bool captureAllowed() const noexcept { return allowed_; }
+    void known(bool value=true) noexcept { known_=value; }
+};
+struct WorldDraw;struct WorldClear;struct WorldResolve;struct WorldTexture;struct StoredDraw;struct WorldQuery;struct DisplayGamma;
+#else
 #include <optional>
 #include <span>
 #include <vector>
@@ -23,6 +73,7 @@ struct WorldGeometry {
     uint32_t pinEpoch=0; // As StoredDraw::pinEpoch: nonzero when the two references own nothing.
     explicit operator bool() const {return vertices && indices;}
 };
+#endif
 enum class PromptRenderContext : uint8_t { Menu = 0, Gameplay = 1 };
 // Original UI owners scope the producer; queued draws retain their own copy.
 // Outside a verified gameplay HUD owner, menu alternatives remain available.
@@ -73,6 +124,11 @@ struct AlphaImage {
     uint32_t width = 0, height = 0;
     std::vector<uint8_t> pixels;
 };
+#if defined(__APPLE__)
+struct ColorImage {
+    uint32_t width = 0, height = 0;
+    uint32_t faces = 1;
+#else
 // Cache-line aligned: std::make_shared then keeps the reference counts, which
 // the engine thread writes for every draw that samples the image, off the
 // line holding the fields the display thread reads for every such draw.
@@ -81,6 +137,7 @@ struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
     uint32_t width = 0, height = 0;
     uint32_t faces = 1;
     GpuCacheLink gpuImgLink;
+#endif
     std::vector<uint8_t> pixels; // Owned, tightly packed RGBA8.
     uint32_t sourceCodec = 0; // Decoder provenance only; all owned levels contain RGBA8 pixels.
     // Only host-rasterized subtitle atlases exceed the authored image cap.
@@ -98,6 +155,13 @@ struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
     // Original resource-relative index of the first uploaded level. Missing
     // leading levels stay empty; dimensions and mip indices are never rebased.
     unsigned firstMip = 0;
+#if defined(__APPLE__)
+    // Optional exact source blocks, independently budgeted. Copying this
+    // image drops the proof; moving/sharing unchanged ownership retains it.
+    // In-place pixel transforms must reset it before editing. Existing RGBA
+    // validation and bytes() accounting intentionally remain unchanged.
+    OriginalBCTextureCache originalBC;
+#endif
     bool valid() const {
         if(!width || !height || width>(generatedSubtitleFont?4096u:2048u) || height>2048 ||
            (generatedSubtitleFont && faces!=1) || (faces!=1 && faces!=6) ||
@@ -123,6 +187,16 @@ struct VideoFrame {
     double timestampSeconds = 0;
 };
 struct SimpleMesh {
+#if defined(__APPLE__)
+    Native::RenderFrameWitness::Command renderWitness;
+    std::shared_ptr<const Native::DisplayGamma> displayGamma;
+    std::shared_ptr<Native::WorldQuery> worldQuery;
+    bool worldQueryBegin=false;
+    std::shared_ptr<const Native::WorldDraw> world;
+    std::shared_ptr<const Native::WorldClear> worldClear;
+    std::shared_ptr<const Native::WorldResolve> worldResolve;
+    std::shared_ptr<const Native::WorldTexture> worldPresent;
+#else
     // Hot world-repeat fields live on the first 64-byte cache line for EnginePreviewD3D11::render.
     std::shared_ptr<const Native::WorldDraw> world;
     Native::WorldGeometry repeat;
@@ -140,16 +214,24 @@ struct SimpleMesh {
     bool subtitle = false;
     bool opaque = false;
     uint32_t textureId = 0;
+#endif
     std::vector<SimpleVertex> vertices;
     std::vector<uint16_t> indices;
     std::array<float, 16> projection{};
     std::shared_ptr<const AlphaImage> texture;
     std::shared_ptr<const VideoFrame> video;
     std::shared_ptr<const ColorImage> colorTexture;
+#if defined(__APPLE__)
+    uint32_t textureId = 0;
+    bool opaque = false;
+    Native::PromptRenderContext promptContext = Native::PromptRenderContext::Menu;
+    bool subtitle = false;
+#endif
 };
 
 namespace Native {
 bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size);
+#if !defined(__APPLE__)
 struct RenderMemoryRead {
     uint64_t address;
     void* output;
@@ -161,6 +243,7 @@ inline constexpr size_t maxRenderMemoryBatchReads = 8;
 // written and later outputs remain untouched. Callers publish only on success.
 // Batch only independent reads whose original path had no intervening checks.
 bool copyRenderMemoryBatch(uint8_t* base, std::span<const RenderMemoryRead> reads);
+#endif
 // Compare an owned snapshot with the current readable bytes. A mismatch or
 // inaccessible range fails; no second temporary copy of the bank is needed.
 bool equalRenderMemory(uint8_t* base, uint64_t address, const void* expected, size_t size);
@@ -183,7 +266,9 @@ void previewPrepareTexture(uint32_t textureId);
 // from borrowing another generation or a different texture subobject.
 std::shared_ptr<const ColorImage> previewCapturedTexture(uint32_t id,uint32_t resource);
 void previewPublishTexture(uint32_t id,uint32_t resource,std::shared_ptr<const ColorImage> image);
+#if !defined(__APPLE__)
 void previewTouchTextureGeneration(uint32_t id);
+#endif
 // Optional render-thread preloading of completed immutable upload snapshots.
 // The bounded queue retains weak references only. A successful pop may yield
 // nullptr when the source expired; false means the queue is empty.
@@ -230,17 +315,65 @@ void printPromptOriginCounters();
 uint64_t promptOriginAttempts();
 uint64_t promptOriginClassified();
 void previewObserveTriangles(uint8_t* base, uint32_t indices, uint32_t triangles);
+#if defined(__APPLE__)
+void previewObserveWorld(uint8_t* base,const StoredDraw&,PreviewCaptureScope* = nullptr);
+void previewObserveWorld(uint8_t* base,StoredDraw&&,PreviewCaptureScope* = nullptr);
+void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t indexCount,PreviewCaptureScope* = nullptr);
+#else
 void previewObserveWorld(uint8_t* base,const StoredDraw&);
 void previewObserveWorld(uint8_t* base,StoredDraw&&);
 void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t indexCount);
+#endif
 void previewObserveClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,float depth,uint32_t stencil,const std::array<int32_t,4>& rectangle);
 // Output of original 8225F320 at the triangle draw call site in 8225DE78.
 // Counts are indices, not packet words or triangles.
 void previewObserveDecodedTriangles(uint8_t* base, uint32_t indices, uint32_t capacity, uint32_t produced);
+#if defined(__APPLE__)
+enum class PreviewCaptureBoundaryKind : uint32_t { none=0, originalSdk=1, outerPageFlip=2 };
+struct PreviewCaptureCloseSnapshot {
+    bool requested=false, supported=false, closed=false, finalBodyPublished=false;
+    PreviewCaptureBoundaryKind boundaryKind=PreviewCaptureBoundaryKind::none;
+    uint64_t finalEpoch=0, finalFrameId=0, finalSwapOccurrence=0;
+    uint64_t sourceScopes=0, videoScopes=0, boundaryScopes=0, failureReasons=0;
+};
+// Main requests closure while continuing to consume/render every real part.
+// Closure is acknowledged only after the actual boundary body has returned.
+bool requestPreviewCaptureClose() noexcept;
+PreviewCaptureCloseSnapshot previewCaptureCloseStatus() noexcept;
+class PreviewCaptureBoundary {
+    friend struct PreviewCaptureBoundaryAccess;
+    PreviewCaptureBoundaryKind kind_;
+    bool admitted_=false, captureAllowed_=true, tail_=false;
+    uint64_t epoch_=0, frame_=0, generation_=0;
+    RenderFrameWitness::Part part_;
+    void finish(const RenderFrameWitness::BodyReceipt*,bool published,bool normal) noexcept;
+public:
+    explicit PreviewCaptureBoundary(PreviewCaptureBoundaryKind,bool collect=true) noexcept;
+    ~PreviewCaptureBoundary() noexcept;
+    PreviewCaptureBoundary(const PreviewCaptureBoundary&)=delete;
+    PreviewCaptureBoundary& operator=(const PreviewCaptureBoundary&)=delete;
+    bool captureAllowed() const noexcept { return captureAllowed_; }
+    void returned(const RenderFrameWitness::BodyReceipt&,bool published) noexcept;
+    void returned() noexcept; // Actual normal outer-pageflip return; no SDK receipt.
+};
+void previewEndFrame(PreviewCaptureBoundary* boundary=nullptr);
+enum class PreviewLifecycleScopeFallback : uint64_t {
+    contentChanged = 1, identityChanged = 2, proofChanged = 4,
+    epochChanged = 8, generationExhausted = 16, configurationChanged = 32
+};
+// Read-only diagnostic/test witness for the real queue wait; no mutable escape.
+struct PreviewLifecycleQueueDiagnostic {
+    uint64_t contentGeneration = 0;
+    size_t waitingPublishers = 0;
+    bool generationExhausted = false;
+};
+PreviewLifecycleQueueDiagnostic previewLifecycleQueueDiagnostic();
+#else
 void previewEndFrame();
 // The producer and all streamed parts share one motion setting until the
 // logical frame ends. This also guards the original velocity queue emitter.
 bool previewMotionBlurEnabled();
+#endif
 // The live renderer must consume every frame: resolves can feed later frames.
 // Disable before stopping the consumer to release a waiting producer.
 // Streaming bounds the live handoff without dropping the tail of a large
@@ -249,6 +382,19 @@ void setPreviewFrameBackpressure(bool enabled,bool streamLargeFrames=false);
 bool previewWorldActive();
 void previewObserveResolve(uint8_t*,uint32_t device,uint32_t flags,uint32_t rectangle,uint32_t destination,
                            uint32_t offset,uint32_t color,float depth,uint32_t stencil,uint32_t face,uint32_t mip);
+#if defined(__APPLE__)
+void previewObservePresent(uint8_t*,uint32_t frontbuffer,uint32_t device=0);
+// Observe the original completed display table at its PM4 emission boundary.
+void previewObserveDisplayGamma(uint8_t*,uint32_t ramp,bool piecewise,uint32_t device=0);
+// Original histogram callbacks bracket draws and consume prior completed bins.
+void previewBeginHistogram(unsigned bin,RenderFrameWitness::SourceSpec source={});
+void previewEndHistogram(RenderFrameWitness::SourceSpec source={});
+bool previewReadHistogram(unsigned bin,uint64_t& samples);
+// Original flare visibility callbacks use u16 IDs independently of exposure
+// bins and read the latest completed logical-pixel count without blocking.
+void previewBeginFlare(unsigned id,RenderFrameWitness::SourceSpec source={});
+void previewEndFlare(RenderFrameWitness::SourceSpec source={});
+#else
 void previewObservePresent(uint8_t*,uint32_t frontbuffer);
 // Observe the original completed display table at its PM4 emission boundary.
 void previewObserveDisplayGamma(uint8_t*,uint32_t ramp,bool piecewise);
@@ -260,11 +406,19 @@ bool previewReadHistogram(unsigned bin,uint64_t& samples);
 // bins and read the latest completed logical-pixel count without blocking.
 void previewBeginFlare(unsigned id);
 void previewEndFlare();
+#endif
 bool previewReadFlare(unsigned id,uint64_t& samples);
 // A bounded wait lets the window consume a late frame immediately instead of
 // adding another display-period delay. Zero retains nonblocking behavior.
 struct PreviewFramePart {
     bool first=true,last=true;
+#if defined(__APPLE__)
+    FrameLifecycle lifecycle;
+    FrameIntegrityPart integrity;
+    RenderFrameWitness::Part renderWitness;
+};
+bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds=0,PreviewFramePart* part=nullptr);
+#else
     std::optional<bool> motionBlur;
     // Populated only on the final part when explicitly configured at startup.
     std::optional<PreviewFrameDiagnostics> diagnostics;
@@ -282,6 +436,7 @@ bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds=0
 // use is therefore released once two further sets have been closed and the
 // parts that shared its set are gone.
 inline constexpr unsigned previewPinEpochFrames=8;
+#endif
 void printPreviewCounters();
 void recordPreviewRender(size_t meshCount);
 }

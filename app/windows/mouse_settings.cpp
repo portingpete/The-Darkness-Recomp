@@ -43,7 +43,7 @@ bool parseMouseSensitivity(std::wstring_view text, float& value) noexcept {
 
 float loadMouseSensitivity(const std::filesystem::path& path) noexcept {
     wchar_t text[32]{};
-    const auto length = GetPrivateProfileStringW(L"Mouse", L"Sensitivity", L"", text, 32, path.c_str());
+    const auto length = GetPrivateProfileStringW(L"Mouse", L"Sensitivity", L"", text, 32, path.wstring().c_str());
     float value = kDefaultMouseSensitivity;
     if (length >= 31 || !parseDecimalSensitivity(std::wstring_view(text, length),
                                                kLegacyMaximumMouseSensitivity, value))
@@ -64,20 +64,20 @@ bool saveMouseSensitivity(const std::filesystem::path& path, float value) noexce
     wchar_t text[32]{};
     for (size_t i = 0; i < size_t(converted.ptr - decimal); ++i) text[i] = wchar_t(decimal[i]);
     try {
-        const auto attributes = GetFileAttributesW(path.c_str());
+        const auto attributes = GetFileAttributesW(path.wstring().c_str());
         if (attributes != INVALID_FILE_ATTRIBUTES) {
             if (attributes & FILE_ATTRIBUTE_READONLY) return false;
         } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
         // Change only the private copy. A failed write or final replacement
         // leaves the original mouse, keyboard and display settings intact.
         wchar_t temporary[MAX_PATH]{};
-        if (!GetTempFileNameW(path.parent_path().c_str(), L"dms", 0, temporary)) return false;
+        if (!GetTempFileNameW(path.parent_path().wstring().c_str(), L"dms", 0, temporary)) return false;
         struct Cleanup { const wchar_t* path; ~Cleanup() { DeleteFileW(path); } } cleanup{temporary};
-        if (attributes != INVALID_FILE_ATTRIBUTES && !CopyFileW(path.c_str(), temporary, FALSE)) return false;
+        if (attributes != INVALID_FILE_ATTRIBUTES && !CopyFileW(path.wstring().c_str(), temporary, FALSE)) return false;
         if (!WritePrivateProfileStringW(L"Mouse", L"Sensitivity", text, temporary)) return false;
         // The profile API returns zero when it flushes its cache successfully.
         WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary);
-        return MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        return MoveFileExW(temporary, path.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     } catch (...) { return false; }
 }
 }

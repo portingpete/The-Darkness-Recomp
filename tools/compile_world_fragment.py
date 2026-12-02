@@ -132,7 +132,7 @@ def select_template(source, flags, includes=None):
     return '\n'.join(emit(nodes))
 
 
-def compile_source(source, logical_lookup_slot=None):
+def compile_source(source, logical_lookup_slot=None, *, metal_native_ops=False, metal_precise_masks=False):
     if logical_lookup_slot not in (None, 1, 2):
         raise ValueError('Unsupported color lookup slot')
     # Original Xenon preprocessing822441E8 installs precision aliases.
@@ -168,7 +168,13 @@ def compile_source(source, logical_lookup_slot=None):
     declarations, body, textures, symbols = [], [], {}, set()
     uses_pcf4x4 = False
     uses_color_lookup = False
+    uses_rsq = False
     output = None
+    # glslang does not propagate HLSL precise through masked lvalues, even
+    # .xyzw. Reserve generated names against the complete original source,
+    # including declarations/references that occur after the current opcode.
+    source_names = set(re.findall(r'\b[A-Za-z_]\w*\b', source)) if metal_precise_masks else set()
+    masked_temporary = 0
 
     def operand(value):
         if value.startswith('{') and value.endswith('}'):
@@ -303,13 +309,30 @@ def compile_source(source, logical_lookup_slot=None):
             elif op == 'MAD': expr = f'{a[0]} * {a[1]} + {a[2]}'
             elif op == 'LRP': expr = f'{a[1]} * {a[0]} + {a[2]} * (1 - {a[0]})'
             elif op == 'RCP': expr = f'((float4)(1.0 / {a[0]}.x))'
-            elif op == 'RSQ': expr = f'((float4)(1.0 / sqrt(abs({a[0]}.x))))'
+            elif op == 'RSQ':
+                uses_rsq = True
+                # Tag only this original opcode in the opt-in Metal output.
+                # Its default macro preserves the existing strict expression;
+                # the Metal compiler can select an intrinsic per shader.
+                expr = (f'((float4)(DARK_ARB_RSQ_SCALAR({a[0]}.x)))' if metal_native_ops else
+                        f'((float4)(1.0 / sqrt(abs({a[0]}.x))))')
             # ARB leaves negative POW bases undefined; abs also matches PS2 pow.
             elif op == 'POW': expr = f'((float4)pow(abs({a[0]}.x), {a[1]}.x))'
             else: expr = f'{op.lower()}({a[0]}, {a[1]})'
-        if saturate:
-            expr = f'saturate({expr})'
-        body.append(f'{dest}{mask} = ({expr}){mask};')
+        if metal_precise_masks and mask:
+            while (temporary := f'_dark_metal_mask_{masked_temporary}') in source_names:
+                masked_temporary += 1
+            masked_temporary += 1
+            declarations.append(f'precise float4 {temporary} = 0;')
+            # The unmasked assignment establishes NoContraction on the
+            # original arithmetic before SAT or the lane-preserving copy.
+            # This evaluates aliased RHS registers before changing dest.
+            stored = f'saturate({temporary})' if saturate else temporary
+            body.append(f'{temporary} = ({expr});\n{dest}{mask} = ({stored}){mask};')
+        else:
+            if saturate:
+                expr = f'saturate({expr})'
+            body.append(f'{dest}{mask} = ({expr}){mask};')
     if not output:
         raise ValueError('Missing color output')
     source = 'cbuffer FragmentConstants : register(b0) { float4 env[256]; }\ncbuffer TextureScales : register(b1) { float4 sampleScale[16]; }\n'
@@ -385,10 +408,14 @@ float nativeShadow4x4(float4 position) {
 '''
     source += 'struct Fragment { float4 position : SV_Position; float4 tex[8] : TEXCOORD0; float4 color : COLOR0; };\n'
     source += 'float4 pixelMain(Fragment input) : SV_Target {\n' + '\n'.join(declarations + body) + f'\nreturn {output};\n}}\n'
+    if metal_native_ops and uses_rsq:
+        source = ('#ifndef DARK_ARB_RSQ_SCALAR\n'
+                  '#define DARK_ARB_RSQ_SCALAR(x) (1.0 / sqrt(abs(x)))\n'
+                  '#endif\n' + source)
     return source, {'textures': textures, 'instruction_count': len(body), 'conditions': {'dynmip': False, 'support_normalize': False, 'platform_pc': False, 'xenon': True}}
 
 
-def compile_template(source, name, flags, includes=None):
+def compile_template(source, name, flags, includes=None, *, metal_native_ops=False, metal_precise_masks=False):
     # These named original permutations interpret the texture as a color cube.
     # Other CCFuser permutations copy/lerp spatial pixels; other Final5 flags
     # have no lookup at all. Keep their generated HLSL byte-for-byte unchanged.
@@ -409,13 +436,14 @@ def compile_template(source, name, flags, includes=None):
                 len(original_tail.findall(selected)) != 1):
             raise ValueError('Unexpected original GUI fade output')
         selected = original_tail.sub(lambda match: match[0] + match[1] + 'LRP oCol.xyz, p1.z, c0.xxxx, t0;', selected)
-    shader, metadata = compile_source(selected, lookup_slot)
+    shader, metadata = compile_source(selected, lookup_slot, metal_native_ops=metal_native_ops,
+                                      metal_precise_masks=metal_precise_masks)
     if source_rgb_gui_fade:
         metadata['native_adjustment'] = 'source_rgb_with_original_gui_fade'
     return shader, metadata
 
 
-def compile_fixed(source):
+def compile_fixed(source, *, metal_precise_masks=False):
     # Translate the shipped PS2 assembly through the same masked ARB arithmetic.
     source = re.sub(r'/\*.*?\*/', '', source, flags=re.S)
     lines = [x.strip() for x in source.splitlines() if x.strip()]
@@ -434,13 +462,42 @@ def compile_fixed(source):
         elif m := re.fullmatch(r'(mov|lrp|mul) (.+)', line):
             code.append(m[1].upper() + ' ' + m[2].replace('oC0', 'outColor') + ';')
         else: raise ValueError(f'Unknown fixed instruction: {line}')
-    return compile_source('\n'.join(code))
+    return compile_source('\n'.join(code), metal_precise_masks=metal_precise_masks)
+
+
+METAL_PRECISION_FIXTURES = (
+    ('x', 'MOV o, keep; MAD o.x, a, b, c;', 1, False),
+    ('xyz', 'MOV o, keep; MAD o.xyz, a, b, c;', 7, False),
+    ('xyzw', 'MOV o, keep; MAD o.xyzw, a, b, c;', 15, False),
+    ('alias', 'MOV t, a; MAD t.x, t, b, c; MOV o, t;', 1, True),
+    ('saturate', 'MOV o, keep; MAD_SAT o.xyz, -a, b, -c;', 7, False),
+    ('kill', 'MAD t.x, a, b, c; KIL t.x; MOV o, keep;', 0, False),
+)
+
+
+def metal_precision_fixture_header():
+    # Generated by the same lowering as authored shaders. Uniform operands
+    # prevent constant folding; the GPU test supplies (1+2^-23),(1-2^-23),-1.
+    prefix = ('OUTPUT o = result.color; PARAM a = program.env[0]; '
+              'PARAM b = program.env[1]; PARAM c = program.env[2]; '
+              'PARAM keep = program.env[3]; TEMP t; ')
+    records = []
+    for name, instructions, mask, alias in METAL_PRECISION_FIXTURES:
+        shader, _ = compile_source(prefix + instructions + ' END;', metal_precise_masks=True)
+        records.append(f'{{"{name}", R"DARKMASK({shader})DARKMASK", {mask}, {str(alias).lower()}}}')
+    return ('namespace MetalPrecisionFixtures {\n'
+            'struct Case {const char* name; const char* source; unsigned laneMask; bool alias;};\n'
+            'inline constexpr Case cases[]{' + ',\n'.join(records) + '};\n}\n')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game-dir', required=True, type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
+    parser.add_argument('--metal-native-ops', action='store_true',
+                        help='Tag original RSQ operations for optional Metal-only intrinsic selection; legacy fallback is unchanged')
+    parser.add_argument('--metal-precise-masks', action='store_true',
+                        help='Preserve precise arithmetic on masked writes through full-assignment temporaries for Metal')
     args = parser.parse_args()
     sources = {}
     for name, expected in ASSETS.items():
@@ -455,10 +512,12 @@ def main():
     for name, variants in variants_by_name.items():
       for flags in variants:
         if name.startswith('MRenderXenon_Attrib_'):
-            shader, manifest = compile_fixed(sources[f'System/Xenon/FragmentProgram/{name}.fp'])
+            shader, manifest = compile_fixed(sources[f'System/Xenon/FragmentProgram/{name}.fp'],
+                metal_precise_masks=args.metal_precise_masks)
         else:
             shader, manifest = compile_template(sources[f'System/Gl/ARB_fragment_program/{name}.fp'], name, flags,
-                {Path(p).name: text for p, text in sources.items() if p.endswith('.fph')})
+                {Path(p).name: text for p, text in sources.items() if p.endswith('.fph')},
+                metal_native_ops=args.metal_native_ops, metal_precise_masks=args.metal_precise_masks)
         key = name if flags == 0 else f'{name}_{flags}'
         (args.output_dir / f'{key}.native.hlsl').write_text(shader, encoding='utf-8', newline='\n')
         header += f'inline constexpr char {key}Source[] = R"DARKFP({shader})DARKFP";\n'
@@ -469,6 +528,8 @@ def main():
         bindings.append(f'{{"{name}", {flags}, {mask}, {cube}}}')
     header += 'struct WorldFragmentSource {const char* name; unsigned flags, textures, cubes; const char* source;};\n'
     header += 'inline constexpr WorldFragmentSource worldFragmentSources[]{' + ',\n'.join(records) + '};\n'
+    if args.metal_precise_masks:
+        header += metal_precision_fixture_header()
     outputs = {'engine_world_fragments.generated.h': header + '}\n',
                'engine_world_fragment_bindings.generated.h': '#pragma once\nnamespace DarkRecomp {\n'
                    'struct WorldFragmentBinding {const char* name; unsigned flags, textures, cubes;};\n'

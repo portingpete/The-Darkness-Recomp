@@ -1,6 +1,6 @@
 #include "engine_texture_constants.h"
 #include "simple_mesh.h"
-#include <Windows.h>
+#include <windows.h>
 #include <atomic>
 #include <bit>
 #include <cstdio>

@@ -6,7 +6,7 @@
 #include <psapi.h>
 #include <array>
 #include <cstdint>
-#include "ppc_config.h"
+#include "ppc_context.h"
 
 namespace DarkRecomp::Native {
 enum class DispatcherImageSpanStatus { fallback, accepted, denied };
@@ -39,8 +39,8 @@ template<class Query> inline DispatcherImageSpanResult dispatcherImageSpan(
     if (last - first > pageBytes) return result;
     result.pages = first == last ? 1 : 2;
     std::array<PSAPI_WORKING_SET_EX_INFORMATION, 2> pages{};
-    pages[0].VirtualAddress = base + first;
-    if (result.pages == 2) pages[1].VirtualAddress = base + last;
+    pages[0].VirtualAddress = PPCGuestPointer(base, first);
+    if (result.pages == 2) pages[1].VirtualAddress = PPCGuestPointer(base, last);
     if (!query(pages.data(), DWORD(result.pages * sizeof(pages[0])))) {
         result.apiFailure = true;
         return result;
@@ -58,7 +58,7 @@ template<class Query> inline DispatcherImageSpanResult dispatcherImageSpan(
         }
     }
     result.status = DispatcherImageSpanStatus::accepted;
-    result.checkedEnd = base + uint64_t(last) + pageBytes;
+    result.checkedEnd = PPCGuestPointer(base, last) + pageBytes;
     return result;
 }
 }

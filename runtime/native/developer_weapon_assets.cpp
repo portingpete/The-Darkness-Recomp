@@ -345,8 +345,11 @@ void materializeStreamedMips(std::map<std::string, File>& files,
     std::map<std::string, StreamedFile> sources;
     for (const auto& mip : images) {
         const auto container = mip.textureOne ? texture1 : texture0;
-        const auto filename = std::string(container) + (mip.xtOne ? ".xt1" : ".xt0");
-        auto [source, inserted] = sources.try_emplace(filename, gameDirectory / L"Content" / filename);
+        const auto extension = mip.xtOne ? ".xt1" : ".xt0";
+        const auto filename = std::string(container) + extension;
+        const auto sourcePath = std::string(mip.textureOne ? "Textures/AllTextures.001.xtc" :
+                                                           "Textures/AllTextures.000.xtc") + extension;
+        auto [source, inserted] = sources.try_emplace(filename, gameDirectory / L"Content" / sourcePath);
         if (inserted) {
             sourceHash.add(filename); sourceHash.add("\n");
             sourceHash.add(std::to_string(source->second.size)); sourceHash.add("\n");
@@ -408,7 +411,7 @@ Bytes inflate(PPCContext& context, uint8_t* base, std::span<const uint8_t> compr
     constexpr uint32_t chunk = 65536;
     auto call = context;
     GuestBuffer stream(call, base, 4096), input(call, base, chunk), output(call, base, chunk);
-    std::memset(base + stream.address, 0, 4096);
+    std::memset(PPCGuestPointer(base, uint32_t(stream.address)), 0, 4096);
     call.r3.u64 = stream.address;
     sub_8222B248(call, base);
     if (call.r3.s32 != 0) invalid("Cannot initialize original developer weapon decompressor.");
@@ -425,7 +428,7 @@ Bytes inflate(PPCContext& context, uint8_t* base, std::span<const uint8_t> compr
     for (size_t iteration = 0; iteration < maximumSteps && status != 1; ++iteration) {
         if (!PPC_LOAD_U32(stream.address + 4) && supplied < compressed.size()) {
             const auto count = uint32_t((std::min)(size_t(chunk), compressed.size() - supplied));
-            std::memcpy(base + input.address, compressed.data() + supplied, count);
+            std::memcpy(PPCGuestPointer(base, uint32_t(input.address)), compressed.data() + supplied, count);
             supplied += count;
             PPC_STORE_U32(stream.address, input.address);
             PPC_STORE_U32(stream.address + 4, count);
@@ -445,7 +448,7 @@ Bytes inflate(PPCContext& context, uint8_t* base, std::span<const uint8_t> compr
         if (remaining > offered || offered - remaining > size_t(size) - produced)
             invalid("Developer weapon decompression exceeded its cache records.");
         const auto count = offered - remaining;
-        std::memcpy(payload.data() + produced, base + output.address, count);
+        std::memcpy(payload.data() + produced, PPCGuestPointer(base, uint32_t(output.address)), count);
         produced += count;
         if (!status && oldInput == PPC_LOAD_U32(stream.address + 8) &&
             oldOutput == PPC_LOAD_U32(stream.address + 20))
@@ -478,10 +481,10 @@ void store(const std::filesystem::path& path, const File& file) {
     }
     std::filesystem::create_directories(path.parent_path());
     // Keep the staging basename short enough to fit alongside the cache file.
-    static std::atomic<DWORD> nextTemporary{GetTickCount()};
+    static std::atomic<DWORD> nextTemporary{DWORD(GetTickCount64())};
     wchar_t temporaryName[19]{};
-    swprintf_s(temporaryName, std::size(temporaryName), L"dw%08lX%08lX",
-        GetCurrentProcessId(), nextTemporary.fetch_add(1, std::memory_order_relaxed));
+    swprintf_s(temporaryName, L"dw%08X%08X",
+        unsigned(GetCurrentProcessId()), unsigned(nextTemporary.fetch_add(1, std::memory_order_relaxed)));
     const auto temporary = path.parent_path() / temporaryName;
     HANDLE output = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -515,7 +518,7 @@ void store(const std::filesystem::path& path, const File& file) {
 bool guestSpan(uint8_t* base, uint32_t address, uint32_t size, bool writable) {
     if (!memory || base != memory->base() || !address || !size ||
         uint64_t(address) + size > PPC_MEMORY_SIZE) return false;
-    auto* cursor = base + address;
+    auto* cursor = PPCGuestPointer(base, uint32_t(address));
     const auto* end = cursor + size;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
@@ -547,7 +550,7 @@ bool cachedLogicalRead(PPCContext& ctx, uint8_t* base) {
         if (guestSpan(base, context + 88, 1, true)) PPC_STORE_U8(context + 88, 0);
         ctx.r3.u64 = 0;
         std::fprintf(stderr, "[Weapons] Logical read failed '%ls' offset=%llu bytes=%u: %s.\n",
-            file->path.filename().c_str(), position, requested, reason);
+            file->path.filename().wstring().c_str(), position, requested, reason);
     };
     // The original logical reader updates these counters only after memcpy,
     // and sets byte +88 to zero if its read buffer cannot supply the bytes.
@@ -574,7 +577,7 @@ bool cachedLogicalRead(PPCContext& ctx, uint8_t* base) {
         if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size())) {
             fail("cannot read complete cached bytes"); return true;
         }
-        std::memcpy(base + destination, bytes.data(), bytes.size());
+        std::memcpy(PPCGuestPointer(base, uint32_t(destination)), bytes.data(), bytes.size());
         PPC_STORE_U64(context + 32, position + count);
         PPC_STORE_U64(context + 40, PPC_LOAD_U64(context + 40) + count);
         if (count != requested) PPC_STORE_U8(context + 88, 0);
@@ -770,7 +773,9 @@ DeveloperWeaponAssets prepareDeveloperWeaponAssets(PPCContext& ctx, uint8_t* bas
     const auto directory = cacheRoot / sourceHash.finish();
     DeveloperWeaponAssets result;
     for (const auto& [name, file] : files) {
-        const auto path = directory / std::filesystem::path(name);
+        auto relative = name;
+        std::replace(relative.begin(), relative.end(), '\\', '/');
+        const auto path = directory / relative;
         if (!cacheDirectory.empty()) requireOrdinaryUserDataPath(path, UserDataPathKind::File);
         store(path, file);
         auto prepared = std::make_shared<CachedWeaponFile>();

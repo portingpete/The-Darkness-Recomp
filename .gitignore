@@ -16,6 +16,7 @@ refs/
 # --- Build outputs ---
 build/
 build_native/
+build_macos/
 build_clang/
 out/
 $canaryDir/
