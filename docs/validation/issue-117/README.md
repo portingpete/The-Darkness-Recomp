@@ -28,7 +28,7 @@ transfer passage, turns in Canal Street station and holds the final view.
 Check the selected mode in the log. The benchmark prototypes used notifications
 by default and selected yield with `DARK_APP_POLL=1`.
 
-## Windows measurements
+## Original Windows measurements (PR #191)
 
 The host was an i9-14900K with an RTX 5080 running native D3D11. Worker CPU
 is user plus kernel CPU time divided by elapsed time, expressed as a
@@ -66,10 +66,9 @@ staircase view. The full-window guest rates were 159.97 Hz for yield and
 and 166.56 Hz respectively. Steady-state throughput is inconclusive.
 
 Yield remains the default. The experimental notification mode is available to
-investigate application-thread CPU use. The measured hitches and cutscene
-timing make it unsuitable as a general fix for issue #117.
+investigate application-thread CPU use. The hitches and cutscene difference in these runs motivated the follow-up below.
 
-## Proton smoke
+## Original Proton smoke (PR #191)
 
 The opt-in runtime reached Fulton Street in Ubuntu WSL2 with GE-Proton 11-12,
 DXVK 3.1.1 and Mesa llvmpipe 25.2.8. With `DARK_APP_POLL=notify`, one
@@ -79,3 +78,69 @@ stairs and an NPC. The game and launcher exited with status 0 after 135 s.
 This run used software Vulkan and private saves, settings, prefix and caches.
 A separate Windows boot confirmed `--app-poll notify` overrides
 `DARK_APP_POLL=1` and exits normally on a quit request.
+
+## Four-core high-resolution wait
+
+The comparison uses the same i9-14900K four-E-core mask, private desktop,
+720p render and output, warm shader seed, 60 FPS cap and Chinatown entry as
+the original four-core experiment. Each run played through the transfer
+passage into Canal Street. The walking interval ends at the final view of
+Nicky Barrucci, followed by a 40-second stationary sample. The test counts
+guest-frame gaps whose lower bound exceeds 33.33 ms. The counter is sampled
+outside the game. The private window was occluded, so displayed frame
+intervals and physical Steam Deck performance remain unmeasured.
+
+| Four-core run | Walking CPU | Walking p99 | Walking gaps | Hold CPU | Hold p99 | Hold gaps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Yield control | 91.2% | 20.40 ms | 2 | 90.1% | 18.71 ms | 0 |
+| PR #191 notification control | 20.7% | 27.90 ms | 3 | 19.6% | 22.72 ms | 8 |
+| High-resolution run 1 | 23.8% | 22.95 ms | 0 | 28.6% | 19.92 ms | 0 |
+| High-resolution run 2 | 22.2% | 20.05 ms | 0 | 19.5% | 19.61 ms | 1 |
+| Scoped event ownership | 22.8% | 20.62 ms | 5 | 21.1% | 18.30 ms | 0 |
+| Final pair, yield | 92.8% | 20.01 ms | 0 | 91.4% | 18.35 ms | 0 |
+| Final pair, reviewed notifications | 20.4% | 20.29 ms | 0 | 19.3% | 18.29 ms | 0 |
+
+CPU is the measured application worker's share of one logical processor.
+The high-resolution runs reached the matching corridor and final NPC view
+and exited normally. The arrival cutscene started at slightly different
+points in the timed replay, so the table excludes transition timings.
+
+The earlier condition-variable timeout used Windows' millisecond wait.
+A separate 120-sample host probe measured a 15.02 ms p99 for a requested
+1 ms timeout at ordinary timer resolution. The interruptible event wait
+had a 1.62 ms p99. With a 1 ms multimedia timer request, the corresponding
+p99s were 3.05 and 1.72 ms. This probe measures timeout granularity.
+The gameplay comparison measures the combined change to event signaling
+and timeout handling. Individual frame gaps can also include scheduling
+delays and other game work.
+
+The scoped-ownership build used the same timer and also released the event
+claim on unwinding. Its hold had zero confirmed long gaps. Its walk included
+a gap of at least 124 ms. Walking hitches have also occurred in yield mode,
+and these samples do not distinguish the cause of each one.
+
+At the uncapped Chinatown staircase, one matched 25-second pair counted
+159.17 guest render boundaries/s with high-resolution notifications and
+159.86 with yield. The five-second bins varied within both runs.
+
+The reviewed build uses yield on subsequent passes of the frame callback if
+a precision timer cannot be created or armed. Separate Windows fault
+injection checks exercised both failures and verified that a guest object
+wait still used its existing fallback. In WSL2, GE-Proton 11-12 and DXVK
+3.1.1 on llvmpipe reached Fulton Street with player controls active. The
+reviewed executable recorded 84,039 queue waits, including 81,846 timer
+expirations, and exited normally. This was a software Vulkan functional run.
+
+In the final paired replay, the reviewed executable and yield control both
+reached the station corridor and final NPC view. Neither had a confirmed
+gap over 33.33 ms during the walk or the hold. Hold guest rates were
+59.98 Hz in both modes. The reviewed notification hold used 19.3% of a
+logical CPU, compared with 91.4% for its yield control and 19.6% in the
+earlier notification control. The four high-resolution hold samples had
+0, 1, 0 and 0 long gaps. Walking remained variable across runs. Yield
+remains the default and `--app-poll notify` selects the high-resolution wait.
+
+The yield and PR #191 notification controls used executable SHA-256
+`04d0cf3b94193e9c0b90d467d25d232b199aec65255b3aaab716d2c8acece39d`.
+The reviewed Windows and Proton executable was
+`338575bd0205be18a62ef0989b5e8e68b7143a4a4589b542cce9f96d0bb80831`.

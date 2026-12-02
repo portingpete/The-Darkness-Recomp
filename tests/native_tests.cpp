@@ -3,6 +3,7 @@
 #include "runtime/native/display_mode.h"
 #include "runtime/native/thread_topology.h"
 #include "runtime/native/application_poll.h"
+#include "runtime/native/application_poll_signal.h"
 #include "runtime/native/objects.h"
 #include "renderer/engine/simple_mesh.h"
 #include "app/windows/stall_watch.h"
@@ -526,6 +527,19 @@ static void testSynchronization(PPCContext& ctx, uint32_t scratch) {
         check(applicationPollPass(true,0x825A4388) && !applicationPollPass(false,0x825A4388) &&
               !applicationPollPass(true,0x825A42A0) && !applicationPollPass(true,0x825A42E4),
               "Application poll yields outside the unpaced pump pass");
+
+        ApplicationPollSignal publication;
+        check(publication.tryClaim(), "Frame callback could not claim its publication signal");
+        publication.publish();
+        check(!publication.tryClaim(), "A second waiter could consume the frame callback's signal");
+        publication.publish();
+        check(publication.wait() == WAIT_OBJECT_0, "Publication before the empty pump wait was lost");
+        const DWORD idleWait = publication.wait();
+        check(idleWait == WAIT_TIMEOUT || idleWait == WAIT_FAILED,
+              "Repeated publications left a stale wake");
+        publication.release();
+        check(publication.tryClaim(), "Next frame could not claim the released signal");
+        publication.release();
     }
     auto* base = memory->base();
     auto wait = [&](uint32_t handle) {

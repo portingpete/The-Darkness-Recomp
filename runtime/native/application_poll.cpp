@@ -1,10 +1,8 @@
 #include "application_poll.h"
+#include "application_poll_signal.h"
 #include "ppc_recomp_shared.h"
 
 #include <windows.h>
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 
@@ -47,36 +45,48 @@ struct PollState {
     bool insideWait = false;
     bool frameWait = false;
     bool sawFence = false;
-    uint64_t observed = 0, parks = 0;
+    uint64_t parks = 0, timeouts = 0, lateWakes = 0;
     uint64_t waits = 0, passes = 0, yields = 0, reportStart = 0;
     unsigned reports = 0;
 };
 thread_local PollState poll;
 
-// More than one guest thread can produce work. The generation preserves a
-// publication between the guest's last empty check and the host wait.
-std::mutex queueMutex;
-std::condition_variable queueChanged;
-uint64_t generation = 0;
+ApplicationPollSignal& queueSignal() {
+    static ApplicationPollSignal signal;
+    return signal;
+}
+
+struct PollWaitScope {
+    const bool previousInside = poll.insideWait;
+    const bool previousFrameWait = poll.frameWait;
+    const bool previousSawFence = poll.sawFence;
+    const bool ownsSignal;
+
+    explicit PollWaitScope(uint32_t caller)
+        : ownsSignal(!previousInside && caller == applicationFrameWaitReturn &&
+              applicationPollMode() == ApplicationPollMode::notify && queueSignal().tryClaim()) {
+        poll.insideWait = true;
+        poll.frameWait = ownsSignal;
+    }
+    ~PollWaitScope() {
+        if (ownsSignal) queueSignal().release();
+        poll.insideWait = previousInside;
+        poll.frameWait = previousFrameWait;
+        poll.sawFence = previousSawFence;
+    }
+};
 
 void publish() {
-    if (applicationPollMode() != ApplicationPollMode::notify) return;
-    {
-        std::lock_guard lock(queueMutex);
-        ++generation;
-    }
-    queueChanged.notify_all();
+    if (applicationPollMode() == ApplicationPollMode::notify) queueSignal().publish();
 }
 
 void waitForPublication() {
-    std::unique_lock lock(queueMutex);
-    if (generation == poll.observed) {
-        ++poll.parks;
-        // Bound the delay for other guest state changes without a publisher.
-        queueChanged.wait_for(lock, std::chrono::milliseconds(1),
-            [] { return generation != poll.observed; });
-    }
-    poll.observed = generation;
+    const auto start = qpcNow();
+    ++poll.parks;
+    const DWORD result = queueSignal().wait();
+    if (result == WAIT_TIMEOUT) ++poll.timeouts;
+    if (result == WAIT_FAILED) poll.frameWait = false; // Yield on subsequent passes.
+    if (qpcNow() - start > qpcFrequency() / 250) ++poll.lateWakes;
 }
 
 void report() {
@@ -84,12 +94,13 @@ void report() {
     if (!poll.reportStart) { poll.reportStart = now; return; }
     if (now - poll.reportStart < qpcFrequency() * 30 || poll.reports >= 32) return;
     ++poll.reports;
-    std::fprintf(stderr, "[ApplicationPoll] tid=%u mode=%s seconds=%.1f waits=%llu passes=%llu yieldedToReadyThreads=%llu queueWaits=%llu\n",
+    std::fprintf(stderr, "[ApplicationPoll] tid=%u mode=%s seconds=%.1f waits=%llu passes=%llu yieldedToReadyThreads=%llu queueWaits=%llu queueTimeouts=%llu queueWaitsOver4ms=%llu\n",
         unsigned(GetCurrentThreadId()), modeName(applicationPollMode()),
         double(now - poll.reportStart) / double(qpcFrequency()), static_cast<unsigned long long>(poll.waits),
         static_cast<unsigned long long>(poll.passes), static_cast<unsigned long long>(poll.yields),
-        static_cast<unsigned long long>(poll.parks));
-    poll.waits = poll.passes = poll.yields = poll.parks = 0;
+        static_cast<unsigned long long>(poll.parks), static_cast<unsigned long long>(poll.timeouts),
+        static_cast<unsigned long long>(poll.lateWakes));
+    poll.waits = poll.passes = poll.yields = poll.parks = poll.timeouts = poll.lateWakes = 0;
     poll.reportStart = now;
 }
 }
@@ -98,18 +109,8 @@ extern "C" PPC_FUNC(__imp__sub_825A4278);
 PPC_FUNC(sub_825A4278) {
     ++poll.waits;
     report();
-    const bool outer = !poll.insideWait;
-    const bool previousFrameWait = poll.frameWait;
-    poll.frameWait = outer && ctx.lr == applicationFrameWaitReturn &&
-        applicationPollMode() == ApplicationPollMode::notify;
-    if (poll.frameWait) {
-        std::lock_guard lock(queueMutex);
-        poll.observed = generation;
-    }
-    poll.insideWait = true;
+    PollWaitScope scope(uint32_t(ctx.lr));
     __imp__sub_825A4278(ctx, base);
-    poll.frameWait = previousFrameWait;
-    if (outer) poll.insideWait = false;
 }
 
 extern "C" PPC_FUNC(__imp__sub_822360B8);

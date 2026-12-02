@@ -6,10 +6,13 @@
 
 namespace DarkRecomp::Native {
 
+enum class TimerFallback { millisecondWait, returnFailure };
+
 // Preserve the guest's signed 100 ns deadline. Millisecond Win32 timeouts use
 // the system timer tick (about 15.6 ms on some hosts), which starves the game's
 // 5 ms streaming-audio refill loop even when the output device stays fed.
-inline DWORD nativeTimedWait(HANDLE object, BOOL alertable, const int64_t* ticks) {
+inline DWORD nativeTimedWait(HANDLE object, BOOL alertable, const int64_t* ticks,
+                             TimerFallback fallback = TimerFallback::millisecondWait) {
     if (!ticks) return WaitForSingleObjectEx(object, INFINITE, alertable);
     const DWORD immediate = WaitForSingleObjectEx(object, 0, alertable);
     if (immediate != WAIT_TIMEOUT || !*ticks) return immediate;
@@ -43,7 +46,8 @@ inline DWORD nativeTimedWait(HANDLE object, BOOL alertable, const int64_t* ticks
         const DWORD result = WaitForMultipleObjectsEx(2, handles, FALSE, INFINITE, alertable);
         return result == WAIT_OBJECT_0 + 1 ? WAIT_TIMEOUT : result;
     }
-    // Older hosts may lack high-resolution timers; retain the ordinary wait.
+    if (fallback == TimerFallback::returnFailure) return WAIT_FAILED;
+    // Guest object waits still need an ordinary wait on older hosts.
     uint64_t remaining;
     if (*ticks < 0) remaining = uint64_t(-(*ticks + 1)) + 1;
     else {
