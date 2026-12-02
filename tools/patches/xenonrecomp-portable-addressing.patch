@@ -106,7 +106,7 @@
          if (insn.operands[1] != 0)
              print("{}.u32 + ", r(insn.operands[1]));
          println("{}.u32) & ~0xF)), simde_mm_shuffle_epi8(simde_mm_load_si128((simde__m128i*){}.u8), simde_mm_load_si128((simde__m128i*)VectorMaskL)));", r(insn.operands[2]), v(insn.operands[0]));
-@@ -1750,10 +1750,10 @@
+@@ -1750,9 +1750,9 @@
      case PPC_INST_STWCX:
          println("\t{}.lt = 0;", cr(0));
          println("\t{}.gt = 0;", cr(0));
@@ -120,4 +120,3 @@
 +        println("{}.u32)), {}.s32, __builtin_bswap32({}.s32));", r(insn.operands[2]), reserved(), r(insn.operands[0]));
          println("\t{}.so = {}.so;", cr(0), xer());
          break;
- 

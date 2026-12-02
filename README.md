@@ -20,7 +20,9 @@ renderer. The Windows build can also run through Proton on Linux.
 
 ## Download and play
 
-**Requirements:** 64-bit Windows 10/11 and a Direct3D 11-capable graphics device.
+**Requirements:** 64-bit Windows 10/11 and a graphics driver that supports
+Direct3D feature level **11_0** or higher. Integrated and dedicated GPUs use
+the same renderer.
 The Windows release includes runtime and audio dependencies; no compiler, Python,
 or separate audio setup is needed to play.
 
@@ -41,9 +43,20 @@ the expected folder layout and help with startup problems.
 
 - Full gameplay with keyboard, mouse, and controller input, XMA audio, saves,
   and persistent achievement tracking.
+- Native DualSense input over USB/Bluetooth, normal rumble and PlayStation
+  button prompts. See [CONTROLS.md](CONTROLS.md) for connection details.
 - Resolution, FOV, original Xbox gamma calibration and color profiles, bloom,
-  frame cap, VSync, FXAA/SMAA/MSAA antialiasing, and 16x texture filtering.
+  frame cap, VSync, FXAA/SMAA/MSAA antialiasing, 16x texture filtering, and a
+  draw distance for props in large open views (Near by default; Original restores
+  the unlimited original).
 - Remappable keys and mouse buttons, clickable menus, and adjustable subtitle size.
+- **Experimental Alternate Movement** with faster response and stronger air steering,
+  selected live in **Options > Controls > Movement Style**. Original is the default;
+  occasional contact/camera snags remain under investigation. F5 developer options
+  have a 0.25x-4x speed slider with its 1x default marked in the center.
+  Video Settings has an FOV slider from Original to 120 degrees.
+- Optional light flicker reduction, applied live from Video Settings or selected
+  in the settings launcher; original light animation remains the default.
 - Language selection and support for the original disc revision and the
   [Russian localization identified in issue #37](https://github.com/portingpete/The-Darkness-Recomp/issues/37).
 
@@ -221,6 +234,10 @@ commands install the missing generator patches and regenerate the output.
 For Windows, install Git, Visual Studio 2022 with the **C++ and ClangCL tools**,
 CMake 3.24+, Python 3.11+, MSYS2 MinGW64 GCC and `make` at `C:\msys64`, and
 standalone LLVM at `C:\Program Files\LLVM` (including `llvm-lib.exe` for audio).
+Alternate movement and the resource-worker notification helper require Rust with
+the `x86_64-pc-windows-msvc` target and `rustc` on PATH (tested with Rust 1.90).
+They have no Cargo dependencies. Configure `-DDARK_RUST_RESOURCE_WAIT=OFF` to
+use the original resource polling path; movement still requires Rust.
 Allow approximately 15 GB free. The first build requires an internet connection.
 
 1. Copy your complete original extracted dump into `Darkness/`. Keep the included
@@ -235,6 +252,9 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1
 
 The build downloads pinned XenonRecomp source and applies the bundled Darkness
 patches automatically. Checkouts from the older setup instructions are supported.
+
+See [CPU capture and resource-wait changes](docs/performance/cpu-resource-waits.md)
+for validation scope, diagnostic comparison modes, and runtime rollback.
 
 <details>
 <summary>Game-file layout and revision checks</summary>
@@ -263,9 +283,12 @@ are not read.
 
 The game checks the supported revision automatically at launch; no manual hash
 check is needed. If it reports `default.xex differs from the supported AOT revision`,
-your dump uses a different revision or a modified executable. Include your disc
-revision and the newest `build_native/run/desktop-*/runtime.log` when reporting
-the problem. Do not post game files.
+your dump uses a different revision or a modified executable. This does not by
+itself mean your extraction is corrupt. The diagnostic lists the received file's
+SHA-256 and byte size, then the supported revision names and hashes from the
+[revision catalog](config/game_revisions.toml). Include your disc/media ID and
+the newest `build_native/run/desktop-*/runtime.log` when reporting the problem.
+Do not post game files.
 
 </details>
 
@@ -273,16 +296,31 @@ the problem. Do not post game files.
 <summary>Launchers and diagnostic recording</summary>
 
 - `Launch.cmd` — Play with sound
+- `Launch.cmd low-upscaled` — Render at 432p with your saved visual settings and upscale to fullscreen. If 1080p60 is unavailable, use the current desktop resolution and refresh rate.
+- `Launch.cmd low-native` — Render at native 1080p with reduced detail, shorter draw distance, and bloom disabled
+- `Launch.cmd quality-native` — Render at native 1080p with your saved visual settings
 - `LaunchWithSettings.cmd` — Choose settings and language, then play with sound
 - `LaunchWithUpdates.cmd` — Check for updates, then play with sound
 - `LaunchStallProfiler.cmd` — Play with sound and record runtime stalls in the runtime log
 - `Launch.cmd mute` — Play muted
 - `Launch.cmd preview` — Engine preview build (muted by default)
 - `Launch.cmd stutter` — Play with sound while recording slow-frame timings
+- `LaunchFrameDrops.cmd` (`Launch.cmd frame-drops`) — Short run that records every frame for frame-drop analysis
 - `Launch.cmd performance` / `render-profile` / `steady-60` — Diagnostic recording runs
 - `Launch.cmd help` — Full usage
 
 Extra arguments reach the game untouched, e.g. `Launch.cmd play --fps 120`.
+
+The three 1080p presets request a fullscreen 1920×1080 display at 60 Hz,
+enable the FPS counter, and target 60 FPS. The launcher restores the previous
+desktop mode when the game exits. Actual frame rates depend on the scene and GPU.
+
+To report a combat slowdown, run `LaunchFrameDrops.cmd`. Press **F9** after a
+quiet stretch and again after a few seconds of close-range fighting. On exit,
+the run folder contains `frames.csv` and `game.log`. With Python installed,
+`report.txt` shows the median, 95th percentile, worst frame time, and number
+of slow frames for the three seconds leading up to each marker. Include the
+level and what was happening at each press when sharing the recording.
 
 Downloaded releases supply `LaunchStallProfiler.cmd` and `LaunchShadowCapture.cmd`
 in a separate optional **diagnostic-launchers ZIP**. Extract it into the installed
@@ -294,8 +332,15 @@ then close the game. The newest `build_native/run/desktop-*/runtime.log` include
 `[WAIT]` details, and the largest slow-frame contributors. The launcher uses
 your saved game settings. Profiling is disabled by default; set
 `DARKRECOMP_STALL_PROFILE=1` to enable it for another launch, or use
-`tools/run_native.py --stall-profile` for a bounded development run. Build with
+`tools/run_native.py --stall-profile` for a bounded development run. Calls made
+for every world draw are not timed at level 1, so busy scenes keep their normal
+speed while profiled; `DARKRECOMP_STALL_PROFILE=2` times them too (about 20%
+slower engine frames in busy views). Build with
 `-DDARK_STALL_PROFILER=OFF` to exclude the profiler completely.
+For engine freezes that last longer than a frame, `DARKRECOMP_STALL_WATCH=80`
+adds a `[StallWatch]` report per stall over 80 ms. Each report gives every
+thread's Windows scheduling state (running, ready or waiting, and why), its CPU
+time within the sampled window and the guest call stacks (see `RENDERING.md`).
 
 </details>
 
@@ -311,6 +356,9 @@ ctest --test-dir build_native -C Release --output-on-failure
 ```
 
 **Release packaging**
+
+Before publishing, complete the [release validation gates](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/RELEASING.md),
+including a cold-cache Proton/DXVK game run for Linux/Steam Deck artifacts.
 
 Maintainers can build, test, and package a Windows ZIP with:
 
@@ -347,6 +395,11 @@ AppImage tools.
 
 ## Troubleshooting
 
+- **Graphics startup failure.** Check the newest `build_native/run/desktop-*/runtime.log`.
+  If the default GPU cannot create the required D3D11 device, the renderer tries
+  the available hardware adapters. Include the GPU model, driver version, and
+  log when reporting a failure. On Windows, `dxdiag` lists the feature levels
+  for each GPU on its Display or Render tab.
 - **Missing files or DLLs:** extract the whole release and keep the launchers and
   `build_native/` together. Check the [folder layout](START_HERE.txt).
 - **Unsupported revision:** if startup reports `default.xex differs from the

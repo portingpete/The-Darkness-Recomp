@@ -31,3 +31,4 @@ struct XINPUT_CAPABILITIES {
 DWORD XInputGetState(DWORD, XINPUT_STATE *);
 DWORD XInputGetCapabilities(DWORD, DWORD, XINPUT_CAPABILITIES *);
 DWORD XInputSetState(DWORD, XINPUT_VIBRATION *);
+bool darkMacControllerIsPlayStation(uint32_t user) noexcept;

@@ -270,6 +270,82 @@ class RecompileTests(unittest.TestCase):
         self.assertEqual(chunk.stat().st_mtime_ns, saved_time)
         self.assertEqual(unrelated.read_text(), 'keep this file\n')
 
+    def test_register_options_and_tables_reach_the_generator(self):
+        (self.root / 'config/darkness.toml').write_text(
+            '[main]\nfile_path = "../Darkness/default.xex"\n'
+            'switch_table_file_path = "../Darkness/darkness_switch_tables.toml"\n'
+            'non_volatile_local_ranges = [[0x820C0000, 0x82890000]]\n'
+            'non_volatile_context_functions = [0x827CC6B8]\n'
+            'non_argument_local_ranges = [[0x820C0000, 0x82890000]]\n'
+            'non_argument_context_functions = [0x824CD220]\n'
+            'unchecked_stack_accesses = true\n'
+            '\n[[midasm_hook]]\nname = "Hook"\naddress = 0x82000010\nregisters = ["r31"]\n'
+            '\n[[register_sync]]\naddress = 0x82000020\nregisters = ["r30", "f29"]\n'
+            '\n[[register_sync]]\ntarget = 0x829B8B64\nregisters = ["r12"]\n'
+        )
+        self.assertEqual(self.regenerate(), 0)
+        generated = tomllib.loads((self.out / 'generation.toml').read_text())
+        self.assertEqual(generated['main']['non_volatile_local_ranges'], [[0x820C0000, 0x82890000]])
+        self.assertEqual(generated['main']['non_volatile_context_functions'], [0x827CC6B8])
+        self.assertEqual(generated['main']['non_argument_local_ranges'], [[0x820C0000, 0x82890000]])
+        self.assertEqual(generated['main']['non_argument_context_functions'], [0x824CD220])
+        self.assertIs(generated['main']['unchecked_stack_accesses'], True)
+        self.assertEqual(generated['midasm_hook'], [{'name': 'Hook', 'address': 0x82000010, 'registers': ['r31']}])
+        self.assertEqual(generated['register_sync'], [{'address': 0x82000020, 'registers': ['r30', 'f29']},
+                                                      {'target': 0x829B8B64, 'registers': ['r12']}])
+
+    def test_game_register_profiles_preserve_macos_observers_and_default_syncs(self):
+        config = (ROOT / 'config/darkness.toml').read_text()
+        (self.root / 'config/darkness.toml').write_text(config)
+        source = tomllib.loads(config)
+        register_options = (
+            'ctr_as_local', 'xer_as_local', 'reserved_as_local', 'cr_as_local',
+            'non_volatile_as_local', 'non_argument_as_local',
+            'non_volatile_local_ranges', 'non_argument_local_ranges',
+        )
+
+        with patch.object(recompile, 'HOST_PROFILE', 'macos'):
+            self.assertEqual(self.regenerate(), 0)
+            generated = tomllib.loads((self.out / 'generation.toml').read_text())
+            # VdSwap and the indirect thread dispatch read live registers in
+            # PPCContext. The Windows sync list covers only direct branches.
+            for option in register_options:
+                with self.subTest(option=option):
+                    self.assertFalse(generated['main'][option])
+            self.assertNotIn('register_sync', generated)
+            self.assertEqual(generated['midasm_hook'], source['midasm_hook'])
+
+        with patch.object(recompile, 'HOST_PROFILE', 'default'):
+            self.assertEqual(self.regenerate(), 0)
+            generated = tomllib.loads((self.out / 'generation.toml').read_text())
+            for option in register_options:
+                with self.subTest(option=option):
+                    self.assertEqual(generated['main'][option], source['main'][option])
+            self.assertEqual(generated['register_sync'], source['register_sync'])
+            self.assertEqual(generated['midasm_hook'], source['midasm_hook'])
+
+    def test_other_host_profile_is_rejected_with_valid_hashes(self):
+        for producer, consumer in (('default', 'macos'), ('macos', 'default')):
+            with self.subTest(producer=producer, consumer=consumer):
+                with patch.object(recompile, 'HOST_PROFILE', producer):
+                    self.assertEqual(self.regenerate(), 0)
+                    self.assertEqual(self.verify(), 0)
+                with patch.object(recompile, 'HOST_PROFILE', consumer):
+                    with self.assertRaisesRegex(RuntimeError, f'AOT host profile differs from {consumer}'):
+                        self.verify(allow_incomplete=True)
+
+    def test_manifest_without_a_host_profile_requires_regeneration(self):
+        self.assertEqual(self.regenerate(), 0)
+        path = self.out / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        del manifest['host_profile']
+        path.write_text(json.dumps(manifest))
+        for host_profile in ('macos', 'default'):
+            with self.subTest(host_profile=host_profile):
+                with patch.object(recompile, 'HOST_PROFILE', host_profile):
+                    with self.assertRaisesRegex(RuntimeError, r'AOT host profile.*Regenerate'):
+                        self.verify()
+
     def test_semantic_diagnostics_still_require_explicit_opt_in(self):
         self.diagnostics = 2
         with self.assertRaisesRegex(RuntimeError, '2 unresolved semantic diagnostics'):

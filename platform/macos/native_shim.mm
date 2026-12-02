@@ -22,6 +22,7 @@
 #include <fnmatch.h>
 #include <chrono>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
@@ -188,9 +189,9 @@ bool ready(Resource &r, bool consume) {
 }
 void setFileTime(FILETIME &out, uint64_t t) { out = {DWORD(t), DWORD(t >> 32)}; }
 DWORD attributes(const struct stat &s) {
-    return S_ISDIR(s.st_mode)   ? FILE_ATTRIBUTE_DIRECTORY
-           : S_ISLNK(s.st_mode) ? FILE_ATTRIBUTE_REPARSE_POINT
-                                : FILE_ATTRIBUTE_NORMAL;
+    if (S_ISDIR(s.st_mode)) return FILE_ATTRIBUTE_DIRECTORY;
+    if (S_ISLNK(s.st_mode)) return FILE_ATTRIBUTE_REPARSE_POINT;
+    return s.st_mode & (S_IWUSR | S_IWGRP | S_IWOTH) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
 }
 void basicInfo(uint8_t *b, const struct stat &s) {
     uint64_t t[4]{fileTicks(s.st_birthtimespec), fileTicks(s.st_atimespec), fileTicks(s.st_mtimespec),
@@ -285,6 +286,15 @@ DWORD GetCurrentThreadId() {
     uint64_t n = 0;
     pthread_threadid_np(nullptr, &n);
     return DWORD(n);
+}
+DWORD GetThreadId(HANDLE h) {
+    if (h == GetCurrentThread()) return GetCurrentThreadId();
+    auto r = get(h);
+    if (!r || r->kind != Resource::Kind::Thread) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return r->threadId;
 }
 DWORD GetCurrentProcessId() { return DWORD(getpid()); }
 HANDLE GetCurrentProcess() { return INVALID_HANDLE_VALUE; }
@@ -2049,12 +2059,23 @@ void CloseThreadpoolTimer(PTP_TIMER t) {
     delete t;
 }
 
+namespace {
+std::array<std::atomic<bool>, XUSER_MAX_COUNT> playStationControllers{};
+}
+
+bool darkMacControllerIsPlayStation(uint32_t user) noexcept {
+    return user < playStationControllers.size() &&
+        playStationControllers[user].load(std::memory_order_relaxed);
+}
+
 DWORD XInputGetState(DWORD user, XINPUT_STATE *state) {
     @autoreleasepool {
-        NSArray<GCController *> *controllers = GCController.controllers;
-        if (user >= controllers.count)
+        if (user >= playStationControllers.size())
             return ERROR_DEVICE_NOT_CONNECTED;
-        GCExtendedGamepad *g = controllers[user].extendedGamepad;
+        NSArray<GCController *> *controllers = GCController.controllers;
+        GCExtendedGamepad *g = user < controllers.count ? controllers[user].extendedGamepad : nil;
+        playStationControllers[user].store([g isKindOfClass:GCDualSenseGamepad.class] ||
+            [g isKindOfClass:GCDualShockGamepad.class], std::memory_order_relaxed);
         if (!g)
             return ERROR_DEVICE_NOT_CONNECTED;
         *state = {};

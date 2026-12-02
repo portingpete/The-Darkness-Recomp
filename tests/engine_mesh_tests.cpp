@@ -4,6 +4,7 @@
 #include "renderer/engine/render_trace.h"
 #include "renderer/engine/decoded_geometry.h"
 #include "renderer/engine/world_mesh.h"
+#include "renderer/engine/native_layer.h"
 #include "renderer/d3d11/engine_preview.h"
 #include "renderer/d3d11/display_context_d3d11.h"
 #include "runtime/native/runtime.h"
@@ -72,6 +73,63 @@ static void testSubtitleContextLifetime() {
     require(!queuedSubtitleContext(base, manager, 0x4000, next), "Overflow prevented unrelated VB metadata clearing");
     retireQueuedPromptContexts(base, manager);
     require(!queuedSubtitleContext(base, manager, 0x4004, next), "Retired manager retained subtitle ownership");
+}
+// Repeats (SimpleMesh::repeat): elements of one record differ in geometry
+// and image references only; the state comparison ignores exactly those.
+static void testRepeatComparison() {
+    {
+        std::array<uint32_t,65536> generations{};
+        std::array<uint16_t,16> ids{};ids[0]=7;ids[15]=65535;
+        generations[7]=12;
+        SampledTextureGenerations sampled;
+        sampled.sample(0,generations[7]);
+        sampled.sample(15,generations[65535]); // An unresolved last slot.
+        require(sampled.current(ids,generations),"Unchanged sampled textures invalidated a repeat");
+        ++generations[8];
+        require(sampled.current(ids,generations),"An unrelated texture upload invalidated a repeat");
+        ++generations[7];
+        require(!sampled.current(ids,generations),"A replacement sampled texture retained the old repeat");
+        sampled.sample(0,generations[7]);
+        require(sampled.current(ids,generations),"A recaptured texture generation did not recover repeats");
+        ++generations[65535];
+        require(!sampled.current(ids,generations),"A newly resolved last-slot texture retained the old repeat");
+        // Publication during a budget wait must compare against the generation
+        // retained before the wait, rather than the cache after it wakes.
+        sampled.sample(15,generations[65535]);
+        const auto beforeWait=sampled;
+        ++generations[7];
+        require(!beforeWait.current(ids,generations),"A budget wait concealed a sampled texture replacement");
+    }
+    auto stored=[](uint32_t id) {auto geometry=std::make_shared<StoredGeometry>();geometry->id=id;return geometry;};
+    WorldDraw a,b;
+    a.geometry={stored(1),stored(2),0,6,0};b.geometry={stored(3),stored(4),6,3,0};
+    a.textures[0]=std::make_shared<ColorImage>();
+    const char* field=nullptr;
+    require(sameCapturedWorldDraw(a,b,field,true) && !field,"Geometry or image references were compared as state");
+    require(!sameCapturedWorldDraw(a,b,field) && field && std::string_view(field)=="geometry","The full comparison ignored geometry");
+    b.constants.vectors[3]={0,1,0,0};
+    require(!sameCapturedWorldDraw(a,b,field,true) && field && std::string_view(field)=="constants.vectors",
+            "The state comparison missed a vertex constant");
+    WorldDraw c=a, d=a;
+    c.textureIds[0]=3170; d.textureIds[0]=3170;
+    c.textureObjects[0].object=0xBD04BDB0; d.textureObjects[0].object=0xBD04BDB0;
+    c.textureObjects[0].firstMip=3; d.textureObjects[0].firstMip=0;
+    require(!sameCapturedWorldDraw(c,d,field,true) && field && std::string_view(field)=="textureObjects",
+            "The full state comparison ignored streaming textureObjects changes");
+    require(sameCapturedWorldDraw(c,d,field,true,true) && !field,
+            "Ignoring streaming textureObjects did not succeed when other state matched");
+    d.samplers[0].minLinear=true;
+    require(!sameCapturedWorldDraw(c,d,field,true,true) && field && std::string_view(field)=="samplers",
+            "Ignoring streaming textureObjects concealed a sampler difference");
+    std::vector<SimpleMesh> repeatPart(2);
+    auto sharedWorld=std::make_shared<WorldDraw>(a);
+    repeatPart[0].world=sharedWorld;
+    repeatPart[1].world=unownedReference(sharedWorld.get());
+    const auto keptRepeat=keepWorldDraw(repeatPart,1);
+    repeatPart.clear();
+    sharedWorld.reset();
+    require(keptRepeat.get()!=nullptr && keptRepeat.use_count()>=1,
+            "keepWorldDraw failed to retain owner for an unowned repeat WorldDraw");
 }
 static void testDecodedDrawRequest() {
     DecodedDrawRequest request;
@@ -445,6 +503,7 @@ static void testPreviewRenderContinuation(EnginePreviewD3D11& renderer,CDisplayC
 // guest reuse and texture eviction, and unsupported state must not reuse a
 // previous texture. These fixtures are host tests, not captured game frames.
 static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EnginePreviewD3D11& renderer) {
+    setPreviewTextureBudget(256ull*1024*1024);
     auto* base=memory.base();
     constexpr uint32_t context=0x82A69B00, attributes=context+16896, model=0x01000000;
     constexpr uint32_t descriptor=0x10001, positions=0x11001, colors=0x13001, indices=0x14001, id=0x42;
@@ -637,9 +696,12 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
     std::vector<SimpleMesh> latest;
     require(takePreviewFrame(latest) && latest.empty(),"Empty latest frame replayed an older draw");
     // The live renderer retains ordered frames because a resolve from frame N
-    // may be sampled in N+1. Exercise a producer that outruns its consumer.
+    // may be sampled in N+1. Exercise a producer that outruns its consumer:
+    // the frame with a draw and empty frames fill every ready part, and the
+    // next publication waits for the consumer.
     setPreviewFrameBackpressure(true);
     draw();previewEndFrame();
+    for(size_t i=1;i<previewReadyPartDepth;++i)previewEndFrame();
     auto producer=std::async(std::launch::async,[]{previewEndFrame();});
     const bool waited=producer.wait_for(std::chrono::milliseconds(30))==std::future_status::timeout;
     const bool retained=takePreviewFrame(latest) && latest.size()==1;
@@ -647,12 +709,18 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
     // Always release the worker before reporting a failure.
     setPreviewFrameBackpressure(false);producer.get();
     require(waited && retained && delivered,"Live frame delivery discarded an unconsumed frame or stalled its producer");
-    require(takePreviewFrame(latest) && latest.empty(),"Live frame order changed");
-    setPreviewFrameBackpressure(true);previewEndFrame();
+    bool emptyFrames=true;
+    for(size_t i=0;i<previewReadyPartDepth;++i)emptyFrames=emptyFrames && takePreviewFrame(latest) && latest.empty();
+    require(emptyFrames && !takePreviewFrame(latest),"Live frame order changed");
+    setPreviewFrameBackpressure(true);
+    for(size_t i=0;i<previewReadyPartDepth;++i)previewEndFrame();
     auto stopping=std::async(std::launch::async,[]{previewEndFrame();});
+    const bool stoppingWaited=stopping.wait_for(std::chrono::milliseconds(30))==std::future_status::timeout;
     setPreviewFrameBackpressure(false);
     require(stopping.wait_for(std::chrono::seconds(2))==std::future_status::ready,"Stopping the consumer stranded its producer");
-    stopping.get();takePreviewFrame(latest);
+    stopping.get();
+    require(stoppingWaited,"Live frame delivery overwrote unconsumed parts with backpressure");
+    while(takePreviewFrame(latest)) {}
     auto waitingConsumer=std::async(std::launch::async,[]{
         std::vector<SimpleMesh> delivered;return takePreviewFrame(delivered,2000) && delivered.empty();
     });
@@ -956,7 +1024,7 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
                         "Cache recovery read unavailable leading mips instead of the resident tail");
                 require(sparse[0].world->textureObjects[0].mipLevels==4 && sparse[0].world->textureObjects[0].firstMip==2,
                         "Captured resource lost declared levels or original pending-prefix state");
-                tail=sparse[0].world->textures[0];
+                tail=ownerOf(sparse[0].world->textures[0]); // Kept beyond its frame.
                 require(tail->valid() && tail->width==8 && tail->height==8 && tail->firstMip==2 &&
                         tail->pixels.empty() && tail->mips[0].empty() && tail->mips[1].size()==16 && tail->mips[2].size()==4,
                         "Cache recovery used sampler restriction as residency or rebased mip indices");
@@ -1057,7 +1125,7 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
             require(commands.size()==1 && commands[0].world &&
                     commands[0].world->fragmentName==fragment && commands[0].world->fragmentFlags==flags &&
                     commands[0].world->textureMask==textureMask,"Darkness noise capture lost its original pass");
-            const auto& captured=commands[0].world;
+            const auto captured=keepWorldDraw(commands,0); // Returned beyond its frame.
             for(unsigned slot=0;slot<6;++slot) {
                 if(textureMask&(1u<<slot))
                     require(captured->textureObjects[slot].object==objects[slot] && captured->textureIds[slot]==ids[slot],
@@ -1289,6 +1357,31 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
         require(snapshotWorldDraw(base,world,validated) && validated.material==WorldMaterial::ndsp &&
                 validated.textureObjects[0].object==primary && validated.textureObjects[1].object==primary,
                 "Image-budget fixture did not capture its shader and shared texture bindings");
+        // A producer must retain the texture generation before observation
+        // returns, even if another thread replaces the same cache entry.
+        auto beforeReplacement=std::make_shared<ColorImage>();
+        beforeReplacement->width=beforeReplacement->height=2048;
+        beforeReplacement->pixels.resize(2048*2048*4,0x31);
+        auto afterReplacement=std::make_shared<ColorImage>(*beforeReplacement);
+        afterReplacement->pixels.front()=0x72;
+        withLivePreviewProducer([&] {
+            previewEndFrame(); // Establish this thread as the frame producer.
+            previewPublishTexture(1,primary,beforeReplacement);
+            previewQueueCapturedWorld(base,captureWorldDraw(base,world));
+            std::async(std::launch::async,[&] {
+                previewPublishTexture(1,primary,afterReplacement);
+            }).get();
+            previewQueueCapturedWorld(base,captureWorldDraw(base,world));
+            previewEndFrame();
+        },[&](auto&) {
+            std::vector<SimpleMesh> commands;
+            takeLivePreviewPart(commands,0,true,true);
+            takeLivePreviewPart(commands,2,true,true);
+            require(commands[0].world && commands[1].world &&
+                    commands[0].world->textures[0]==beforeReplacement &&
+                    commands[1].world->textures[0]==afterReplacement,
+                    "Concurrent texture replacement changed an already-observed draw");
+        });
         std::weak_ptr<const ColorImage> retiredImage;
         withLivePreviewProducer([&] {
             for(unsigned i=0;i<17;++i) {
@@ -1312,12 +1405,23 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
             }
             require(!retiredImage.expired(),"Upload replacement invalidated a consumed image generation");
             takeLivePreviewPart(commands,2,false,true);
-            require(retiredImage.expired() && commands[0].world && commands[1].world &&
+            // The parts of a frame share one set of image owners, so a
+            // replaced generation stays while any of them is in use.
+            require(!retiredImage.expired() && commands[0].world && commands[1].world &&
                     commands[0].world->textures[0]->pixels.front()==17 &&
                     commands[0].world->textures[0]==commands[1].world->textures[0],
-                    "Image-budget split lost the next draw or retained a retired generation");
+                    "Image-budget split lost the next draw or released a generation its frame still uses");
             requireNoPreviewPart(commands);
         });
+        // The producer lets go of the set once two further sets have been closed.
+        for(unsigned i=0;i<2*previewPinEpochFrames;++i) {
+            require(i+1<previewPinEpochFrames ? !retiredImage.expired() : true,
+                    "A set of owners was released before its pin epoch had ended");
+            previewEndFrame();
+            std::vector<SimpleMesh> following;
+            require(takePreviewFrame(following) && following.empty(),"Empty following frame was not delivered");
+        }
+        require(retiredImage.expired(),"A retired pin epoch kept a replaced image generation");
         previewPrepareTexture(1);put16(base,attributes+10,0);
         std::puts("PreviewStreamingImages: 17 unique generations, shared slots/passes, 256 MiB part bound and owned retirement passed.");
     }
@@ -1485,8 +1589,8 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
         takeLivePreviewPart(commands,1,false,true);
         require(commands[0].world->geometry.indices->id==103,"Raw geometry-byte split discarded the next draw");
     });
-    // Stop a producer that has filled the ready slot and is waiting to hand
-    // over a second part. Disabling backpressure must unblock clean teardown.
+    // Stop a producer that has filled every ready part and is waiting to hand
+    // over another. Disabling backpressure must unblock clean teardown.
     withLivePreviewProducer([&] {
         for(unsigned i=0;i<1537;++i)previewObserveWorld(base,world);
         previewEndFrame();
@@ -1510,6 +1614,7 @@ int main(int argc, char** argv) {
     HWND window=nullptr;
     try {
         testDecodedDrawRequest();
+        testRepeatComparison();
         testSubtitleContextLifetime();
         require(argc==2,"Game directory required for original AOT decoder comparison");
         // Match the executable's initialization, including linking the
@@ -1543,6 +1648,24 @@ int main(int argc, char** argv) {
         require(!equalRenderMemory(base,UINT64_MAX,memoryProbe.data(),2) &&
                 !equalRenderMemory(base,1,memoryProbe.data(),SIZE_MAX),"Wrapped render comparison was accepted");
         require(VirtualProtect(base+0x12000,4096,PAGE_NOACCESS,&probeProtection),"Cannot protect render-copy test page");
+        // Short state reads must neither overread a page nor overwrite the
+        // destination around an odd-sized/unaligned register group.
+        std::array<uint8_t,80> shortCopy;
+        for(size_t size=0;size<=64;++size) {
+            for(unsigned offset=0;offset<8;++offset) {
+                const uint32_t source=0x11F80+offset;
+                for(size_t i=0;i<size;++i)base[source+i]=uint8_t(i*17+size);
+                shortCopy.fill(0xA5);
+                require(copyRenderMemory(base,source,shortCopy.data()+3,size),"Short render copy rejected readable bytes");
+                require(std::memcmp(shortCopy.data()+3,base+source,size)==0 &&
+                        std::all_of(shortCopy.begin(),shortCopy.begin()+3,[](auto b){return b==0xA5;}) &&
+                        std::all_of(shortCopy.begin()+3+size,shortCopy.end(),[](auto b){return b==0xA5;}),
+                        "Short render copy changed bytes outside its range");
+            }
+            require(copyRenderMemory(base,0x12000-size,shortCopy.data(),size),"Short render copy overread readable page end");
+            if(size)require(!copyRenderMemory(base,0x12001-size,shortCopy.data(),size),
+                            "Short cross-page render copy accepted inaccessible data");
+        }
         require(!equalRenderMemory(base,0x11FF0,memoryProbe.data(),memoryProbe.size()),"Cross-page comparison accepted inaccessible data");
         require(!copyRenderMemory(base,0x11FF0,memoryProbe.data(),memoryProbe.size()),"Cross-page render copy accepted inaccessible data");
         VirtualProtect(base+0x12000,4096,probeProtection,&probeIgnored);

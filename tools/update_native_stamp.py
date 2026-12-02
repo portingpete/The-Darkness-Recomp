@@ -61,9 +61,10 @@ def verified_assets(root: Path, manifest_path: Path) -> dict:
 
 def snapshot(root: Path, assets_manifest: Path | None = None) -> dict:
     root = root.resolve()
+    tool = Path(__file__).resolve()
     sources = {'CMakeLists.txt': root / 'CMakeLists.txt',
-               '@stamp-tool': root / 'tools/update_native_stamp.py',
-               '@stamp-module': root / 'cmake/NativeCompilationStamp.cmake'}
+               '@stamp-tool': tool,
+               '@stamp-module': tool.parent.parent / 'cmake/NativeCompilationStamp.cmake'}
     pgo_tool = root / 'tools/profile_macos.py'
     if pgo_tool.is_file():
         sources['tools/profile_macos.py'] = pgo_tool
@@ -71,6 +72,13 @@ def snapshot(root: Path, assets_manifest: Path | None = None) -> dict:
         for path in (root / directory).rglob('*'):
             if path.is_file() and path.suffix.lower() in EXTENSIONS:
                 sources[path.relative_to(root).as_posix()] = path
+    for directory in ('runtime/movement', 'runtime/dualsense', 'renderer/rust_resource_wait'):
+        crate = root / directory
+        for path in (*crate.joinpath('src').rglob('*.rs'), crate / 'Cargo.toml', crate / 'Cargo.lock'):
+            if path.is_file():
+                sources[path.relative_to(root).as_posix()] = path
+    if (root / 'runtime/dualsense/Cargo.toml').is_file():
+        sources['@dualsense-build-tool'] = tool.parent / 'build_dualsense.py'
     sources.update(asset_inputs(root))
     hashes = {name: file_hash(path) for name, path in sorted(sources.items())}
     contents = {'inputs': hashes}

@@ -61,7 +61,8 @@ StoredDraw populated(unsigned mask,unsigned seed) {
     return value;
 }
 void moveContract() {
-    static_assert(std::is_aggregate_v<StoredDraw>,"legacy aggregate construction must remain available");
+    static_assert(std::is_constructible_v<StoredDraw, std::shared_ptr<const StoredGeometry>,
+        std::shared_ptr<const StoredGeometry>, uint32_t, uint32_t>);
     static_assert(std::is_nothrow_move_constructible_v<EngineTransformSnapshot>);
     static_assert(std::is_nothrow_move_constructible_v<EngineVertexBindingSnapshot>);
     // Standard member-wise move assignment is the independent contract for
@@ -70,30 +71,30 @@ void moveContract() {
         auto source=populated(sourceMask,47+sourceMask),target=populated(targetMask,91+targetMask);
         auto referenceSource=source,referenceTarget=target;
         referenceTarget=std::move(referenceSource);
-        target.replaceWith(std::move(source));
+        target = std::move(source);
         sameDraw(target,referenceTarget);sameDraw(source,referenceSource);
         auto unchanged=target;
-        target.replaceWith(std::move(target));sameDraw(target,unchanged);
+        target = std::move(target);sameDraw(target,unchanged);
     }
     auto value=populated(3,37);
-    value.replaceWith({});sameDraw(value,StoredDraw{});
+    value = {};sameDraw(value,StoredDraw{});
 }
 void lifetimeContract() {
     auto old=populated(3,1),source=populated(3,2);
     const std::weak_ptr<const StoredGeometry> oldV=old.vertices,oldI=old.indices;
     const std::weak_ptr<const StoredGeometry> newV=source.vertices,newI=source.indices;
     const auto bytes=source.vertexBindings->constantBytes;
-    old.replaceWith(std::move(source));
+    old = std::move(source);
     require(oldV.expired() && oldI.expired() && !newV.expired() && !newI.expired(),
         "replacing output must release previous owners and retain new owners");
     require(!source.vertices && !source.indices && source.vertexBindings.has_value(),"moved source optional semantics changed");
     source.vertexBindings->constantBytes.fill(0);
     require(old.vertexBindings->constantBytes==bytes,"handoff retained a pointer to source snapshot storage");
     auto submitted=old;
-    old.replaceWith({});
+    old = {};
     require(!newV.expired() && !newI.expired() && submitted.vertexBindings->constantBytes==bytes,
         "clearing capture must preserve independent submitted ownership");
-    submitted.replaceWith({});
+    submitted = {};
     require(newV.expired() && newI.expired(),"last submitted owner must release geometry");
 }
 constexpr uint32_t context=0x82A69B00,modeAddress=0x82A5CD88,modeCounts=0x82A5CDF4;

@@ -31,9 +31,13 @@ class EnginePreviewD3D11 {
     Ptr<ID3D11Texture2D> calibrated_,calibratedStaging_;
     Ptr<ID3D11RenderTargetView> calibratedTarget_;
     Ptr<ID3D11PixelShader> displayGammaPs_;
+    Ptr<ID3D11PixelShader> gammaTablePs_,applyGammaTablePs_;
+    Ptr<ID3D11RenderTargetView> gammaTableTarget_;
+    Ptr<ID3D11ShaderResourceView> gammaTableView_;
+    bool gammaTableDirty_=true;
     std::shared_ptr<const Native::DisplayGamma> displayGamma_;
     bool highPrecisionDisplay_=false,calibrationDirty_=true,stretchToFill_=false;
-    void updateCalibratedImage();
+    void updateCalibratedImage(ID3D11RenderTargetView* output = nullptr,bool useGammaTable = false);
     Ptr<ID3D11VertexShader> vs_;
     Ptr<ID3D11PixelShader> ps_, videoPs_, colorPs_;
     Ptr<ID3D11InputLayout> layout_;
@@ -47,6 +51,13 @@ class EnginePreviewD3D11 {
     Ptr<ID3D11RasterizerState> raster_;
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11SamplerState> subtitleSampler_;
+    Ptr<ID3D11SamplerState> fpsOverlaySampler_;
+    Ptr<ID3D11Texture2D> fpsOverlayTexture_;
+    Ptr<ID3D11ShaderResourceView> fpsOverlayView_;
+    uint32_t fpsOverlayWidth_ = 0, fpsOverlayHeight_ = 0;
+    std::string fpsOverlayText_;
+    bool fpsOverlayDirty_ = false;
+    void drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight);
     struct CachedImage { std::shared_ptr<const AlphaImage> image; Ptr<ID3D11ShaderResourceView> view; };
     std::unordered_map<const AlphaImage*, CachedImage> textures_;
     struct CachedColor { std::shared_ptr<const ColorImage> image; Ptr<ID3D11ShaderResourceView> view; uint64_t used = 0; size_t bytes = 0; Ptr<ID3D11SamplerState> sampler; };
@@ -63,7 +74,12 @@ class EnginePreviewD3D11 {
     uint32_t videoWidth_ = 0, videoHeight_ = 0;
     void uploadVideoFrame(const VideoFrame& video);
     uint32_t width_ = 0, height_ = 0;
-    bool worldPresented_=false,frameOpen_=false,inspectionPending_=false;
+    DXGI_FORMAT targetFormat_ = DXGI_FORMAT_UNKNOWN;
+    ID3D11ShaderResourceView* directWorldSource_ = nullptr;
+    Native::WorldTexture pendingWorldPresent_{};
+    bool targetMaterialized_ = false;
+    void materializeWorldTarget();
+    bool worldPresented_=false,frameOpen_=false,inspectionPending_=false,targetCleared_=false;
     Native::PromptRenderSource framePromptSource_=Native::PromptRenderSource::KeyboardMouse;
     std::unique_ptr<WorldRendererD3D11> world_;
 public:
@@ -80,12 +96,14 @@ public:
     uint32_t renderScale() const {return world_->renderScale();}
     void releaseDisplayTarget();
     void render(const std::vector<SimpleMesh>& meshes,Native::PreviewFramePart part={});
+    void setFpsOverlayText(std::string_view text);
     void copyToDisplay();
     bool frameInProgress() const {return frameOpen_;}
     bool worldPresented() const {return !frameOpen_ && worldPresented_;}
     void inspectNextWorldFrame() {inspectionPending_=true;}
     void setDiagnostics(bool enabled) {if(world_)world_->setDiagnostics(enabled);}
     void printPerformance() const {if(world_)world_->printPerformance();}
+    WorldRendererD3D11::WorkCounters workCounters() const {return world_?world_->workCounters():WorldRendererD3D11::WorkCounters{};}
     size_t textureBudget() const {return world_->textureBudget();}
     // Between complete frames only; optional preloading cannot change bindings.
     bool preloadImage(const std::shared_ptr<const ColorImage>& image);

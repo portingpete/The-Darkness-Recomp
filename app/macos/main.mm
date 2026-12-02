@@ -11,9 +11,11 @@
 #include "runtime/native/audio_driver.h"
 #include "runtime/native/developer_tools.h"
 #include "runtime/native/display_mode.h"
+#include "runtime/native/draw_distance.h"
 #include "runtime/native/fov_settings.h"
 #include "runtime/native/keyboard_menu.h"
 #include "runtime/native/menu_pointer.h"
+#include "runtime/native/movement_settings.h"
 #include "runtime/native/storage.h"
 #include "runtime/native/video_settings_menu.h"
 #include "renderer/engine/render_trace.h"
@@ -786,6 +788,8 @@ int main(int argc, char **argv) {
             std::printf("[Paths] game=%s data=%s\n", game.c_str(), paths.root.c_str());
             initializeGameLanguageSetting(loadGameLanguage(paths.settings));
             setFieldOfViewSetting(loadFieldOfView(paths.settings));
+            setDrawDistanceSetting(loadDrawDistance(paths.settings));
+            setMovementStyle(loadMovementStyle(paths.settings));
             auto graphics = loadGraphicsSettings(paths.settings);
             graphics.frameRateLimit = options.fps;
             graphics.renderHeight = options.renderHeight;
@@ -1112,6 +1116,8 @@ int main(int argc, char **argv) {
                     if (takeMouseSensitivitySaveRequest())
                         reportMouseSensitivitySave(
                             saveMouseSensitivity(paths.settings, nativeInput().mouseSensitivity()));
+                    if (takeMovementStyleSaveRequest())
+                        reportMovementStyleSave(saveMovementStyle(paths.settings, movementStyle()));
                     KeyboardMenuSaveRequest keyboard;
                     if (takeKeyboardMenuSaveRequest(keyboard)) {
                         const bool success = saveKeyboardBindings(paths.settings, keyboard.bindings);
@@ -1162,6 +1168,7 @@ int main(int argc, char **argv) {
             testMission.finish(deadlineReached ? "Diagnostic deadline reached" : "Host exit");
             setFrameIntegrityCollectionEnabled(false);
             releaseMouse();
+            nativeInput().shutdownControllers();
             setPreviewFrameBackpressure(false);
             std::puts("[Shutdown] waiting for submitted GPU work.");
             renderer.waitForGpu();

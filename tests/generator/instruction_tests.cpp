@@ -97,6 +97,22 @@ static void physicalAlias() {
             std::fprintf(stderr, "guest physical alias/endian regression\n");
             ++failures;
         }
+        checks += 5;
+        if (PPC_STACK_LOAD_U8(alias) != 0x12 || PPC_STACK_LOAD_U16(alias + 2) != 0x3456 ||
+            PPC_STACK_LOAD_U32(alias + 4) != 0x789abcde ||
+            PPC_STACK_LOAD_U64(alias + 8) != 0x1122334455667788ull) {
+            std::fprintf(stderr, "guest stack load alias/endian regression\n");
+            ++failures;
+        }
+        std::memset(base + physical, 0, sizeof(bytes));
+        PPC_STACK_STORE_U8(alias, 0x12);
+        PPC_STACK_STORE_U16(alias + 2, 0x3456);
+        PPC_STACK_STORE_U32(alias + 4, 0x789abcde);
+        PPC_STACK_STORE_U64(alias + 8, 0x1122334455667788ull);
+        if (std::memcmp(base + physical, bytes, sizeof(bytes))) {
+            std::fprintf(stderr, "guest stack store alias/endian regression\n");
+            ++failures;
+        }
     }
     munmap(base, PPC_MEMORY_SIZE);
 #endif

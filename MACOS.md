@@ -20,6 +20,7 @@ Requirements:
 - An Apple Silicon Mac running macOS 14 or newer.
 - Xcode Command Line Tools (`xcode-select --install`).
 - Git, Python 3.11 or newer, and CMake 3.24 or newer. Ninja is optional.
+- Rust with the native `aarch64-apple-darwin` target for movement support (tested with Rust 1.90).
 - The full extracted dump of a supported Xbox 360 copy of The Darkness,
   including its original `default.xex`, `Content/`, and `System/` directories.
 - Internet access for the initial pinned XenonRecomp and FFmpeg source downloads.

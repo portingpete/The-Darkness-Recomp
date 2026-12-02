@@ -1,4 +1,5 @@
 #include "engine_preview.h"
+#include "fps_overlay.h"
 #include "stall_profile_d3d11.h"
 #include "renderer/engine/engine_performance.h"
 #include "runtime/native/graphics_settings.h"
@@ -10,6 +11,7 @@
 #include "renderer/engine/video_layout.h"
 #include "runtime/native/input.h"
 #include <d3dcompiler.h>
+#include <xmmintrin.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -35,10 +37,7 @@ void updateConstants(ID3D11DeviceContext* context,ID3D11Buffer* buffer,const voi
     std::memcpy(mapped.pData,data,bytes);
     context->Unmap(buffer,0);
 }
-uint32_t rgba8From10(uint32_t value) {
-    auto channel=[&](unsigned shift){return (((value>>shift)&1023)*255+511)/1023;};
-    return channel(0)|(channel(10)<<8)|(channel(20)<<16)|((value>>30)*85<<24);
-}
+using Native::rgba8From10;
 constexpr char shader[] = R"(
 cbuffer Transform : register(b0) { row_major float4x4 projection; };
 struct Input { float3 position : POSITION; float2 uv : TEXCOORD0; float4 color : COLOR0; };
@@ -92,6 +91,17 @@ float4 displayGammaPixel(Presentation f) : SV_TARGET {
     color.rgb=float3(displayGammaChannel(color.r,0),displayGammaChannel(color.g,1),displayGammaChannel(color.b,2));
     color.a=1.0;
     return color;
+}
+float4 gammaTablePixel(Presentation f) : SV_TARGET {
+    float value=float(uint(f.position.x))/1023.0;
+    return float4(displayGammaChannel(value,0),displayGammaChannel(value,1),displayGammaChannel(value,2),1);
+}
+Texture2D<float4> calibratedTable : register(t5);
+float4 applyGammaTablePixel(Presentation f) : SV_TARGET {
+    float3 color=presentationImage.Load(int3(int2(f.position.xy),0)).rgb;
+    uint3 q=uint3(saturate(color)*1023.0+0.5);
+    return float4(calibratedTable.Load(int3(q.r,0,0)).r,calibratedTable.Load(int3(q.g,0,0)).g,
+                  calibratedTable.Load(int3(q.b,0,0)).b,1);
 }
 float4 applyDisplayTone(float4 color) {
     if (displayTone.y != 1.0) color.rgb = saturate(color.rgb * displayTone.y);
@@ -148,6 +158,7 @@ EnginePreviewD3D11::EnginePreviewD3D11(ID3D11Device* device, ID3D11DeviceContext
     if (renderWidth && renderHeight) { desc.Width = renderWidth; desc.Height = renderHeight; }
     width_ = desc.Width; height_ = desc.Height;
     if(highPrecisionDisplay_)desc.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+    targetFormat_ = desc.Format;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE; desc.MiscFlags = 0;
     check(device_->CreateTexture2D(&desc, nullptr, &target_), "create target");
     check(device_->CreateRenderTargetView(target_.Get(), nullptr, &rtv_), "create target view");
@@ -156,23 +167,24 @@ EnginePreviewD3D11::EnginePreviewD3D11(ID3D11Device* device, ID3D11DeviceContext
     check(device_->CreateTexture2D(&desc, nullptr, &staging_), "create readback");
     if (startup) startup();
     Ptr<ID3DBlob> vertex, pixel, errors;
+    constexpr UINT kCompileFlags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
     HRESULT hr = D3DCompile(shader, sizeof(shader)-1, "engine_text_preview", nullptr, nullptr,
-                           "vertexMain", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &vertex, &errors);
+                           "vertexMain", "vs_5_0", kCompileFlags, 0, &vertex, &errors);
     if (FAILED(hr) && errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
     check(hr, "compile vertex shader");
     check(D3DCompile(shader, sizeof(shader)-1, "engine_text_preview", nullptr, nullptr,
-                    "pixelMain", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &pixel, &errors), "compile pixel shader");
+                    "pixelMain", "ps_5_0", kCompileFlags, 0, &pixel, &errors), "compile pixel shader");
     check(device_->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &vs_), "create vertex shader");
     check(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &ps_), "create pixel shader");
     if (startup) startup();
     pixel.Reset(); errors.Reset();
     check(D3DCompile(shader, sizeof(shader)-1, "engine_video_preview", nullptr, nullptr,
-                    "videoMain", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &pixel, &errors), "compile video shader");
+                    "videoMain", "ps_5_0", kCompileFlags, 0, &pixel, &errors), "compile video shader");
     check(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &videoPs_), "create video shader");
     if (startup) startup();
     pixel.Reset(); errors.Reset();
     check(D3DCompile(shader, sizeof(shader)-1, "engine_color_preview", nullptr, nullptr,
-                    "colorMain", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &pixel, &errors), "compile color shader");
+                    "colorMain", "ps_5_0", kCompileFlags, 0, &pixel, &errors), "compile color shader");
     check(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &colorPs_), "create color shader");
     if (startup) startup();
     D3D11_INPUT_ELEMENT_DESC elements[] = {
@@ -225,20 +237,27 @@ EnginePreviewD3D11::EnginePreviewD3D11(ID3D11Device* device, ID3D11DeviceContext
         std::fputs("[SubtitleFont] GPU sampler unavailable; retaining original\n",stderr);
     vertex.Reset(); pixel.Reset();
     check(D3DCompile(shader, sizeof(shader)-1, "presentation", nullptr, nullptr,
-                    "presentationVertex", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &vertex, nullptr), "compile presentation vertex");
+                    "presentationVertex", "vs_5_0", kCompileFlags, 0, &vertex, nullptr), "compile presentation vertex");
     check(D3DCompile(shader, sizeof(shader)-1, "presentation", nullptr, nullptr,
-                    "presentationPixel", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &pixel, nullptr), "compile presentation pixel");
+                    "presentationPixel", "ps_5_0", kCompileFlags, 0, &pixel, nullptr), "compile presentation pixel");
     check(device_->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(), nullptr, &presentationVs_), "create presentation vertex");
     check(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &presentationPs_), "create presentation pixel");
     if (startup) startup();
     pixel.Reset();errors.Reset();
     check(D3DCompile(shader,sizeof(shader)-1,"display_gamma",nullptr,nullptr,
-                    "displayGammaPixel","ps_5_0",D3DCOMPILE_ENABLE_STRICTNESS,0,&pixel,&errors),"compile display gamma shader");
+                    "displayGammaPixel","ps_5_0",kCompileFlags,0,&pixel,&errors),"compile display gamma shader");
     check(device_->CreatePixelShader(pixel->GetBufferPointer(),pixel->GetBufferSize(),nullptr,&displayGammaPs_),"create display gamma shader");
+    auto compileGammaStage=[&](const char* entry,Ptr<ID3D11PixelShader>& stage) {
+        pixel.Reset();errors.Reset();
+        check(D3DCompile(shader,sizeof(shader)-1,"display_gamma",nullptr,nullptr,entry,"ps_5_0",kCompileFlags,0,&pixel,&errors),entry);
+        check(device_->CreatePixelShader(pixel->GetBufferPointer(),pixel->GetBufferSize(),nullptr,&stage),entry);
+    };
+    compileGammaStage("gammaTablePixel",gammaTablePs_);
+    compileGammaStage("applyGammaTablePixel",applyGammaTablePs_);
     if (startup) startup();
     pixel.Reset(); errors.Reset();
     hr = D3DCompile(shader, sizeof(shader)-1, "presentation", nullptr, nullptr,
-                    "antialiasingPixel", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &pixel, &errors);
+                    "antialiasingPixel", "ps_5_0", kCompileFlags, 0, &pixel, &errors);
     if (FAILED(hr) && errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
     check(hr, "compile FXAA pixel shader");
     check(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &antialiasingPs_), "create FXAA pixel shader");
@@ -270,6 +289,7 @@ bool EnginePreviewD3D11::resizeRenderTarget(uint32_t width,uint32_t height,uint3
         throw std::invalid_argument("Live resizing must preserve logical guest dimensions");
     world_->requireResizeBoundary();
     if(width==width_ && height==height_ && scale==previousScale)return false;
+    if(!targetMaterialized_ && directWorldSource_)materializeWorldTarget();
     context_->ClearState();world_->invalidateBindings();
     // Prepare the preview target and all of its views before changing world
     // scale. After world migration commits, only nonthrowing owner moves remain.
@@ -301,6 +321,7 @@ bool EnginePreviewD3D11::resizeRenderTarget(uint32_t width,uint32_t height,uint3
     staging_=std::move(staging);width_=width;height_=height;
     calibrated_=std::move(calibrated);calibratedStaging_=std::move(calibratedStaging);
     calibratedSource_=std::move(calibratedSource);calibratedTarget_=std::move(calibratedTarget);calibrationDirty_=true;
+    directWorldSource_=nullptr;targetMaterialized_=false;
     return true;
 }
 
@@ -384,13 +405,17 @@ void EnginePreviewD3D11::render(const std::vector<SimpleMesh>& meshes,Native::Pr
         Native::setPreviewTextureBudget(world_->textureBudget());
     if(inspectionPending_) {world_->inspectNextFrame();inspectionPending_=false;}
     worldPresented_=false;
+    directWorldSource_=nullptr;
+    targetMaterialized_=false;
+    targetCleared_=false;
     calibrationDirty_=true;
     // Prompt source is read once per frame: no per-mesh input locks, and all
     // prompt meshes in the frame agree. Each owned draw carries its original
     // HUD/menu context; the same input source feeds the world renderer.
-    framePromptSource_ = Native::nativeInput().promptSource() == Native::PromptInputSource::Controller ?
-        Native::PromptRenderSource::Controller : Native::PromptRenderSource::KeyboardMouse;
-    world_->setPromptSource(framePromptSource_ == Native::PromptRenderSource::KeyboardMouse);
+    const auto inputSource=Native::nativeInput().promptSource();
+    framePromptSource_ = inputSource==Native::PromptInputSource::KeyboardMouse ? Native::PromptRenderSource::KeyboardMouse :
+        inputSource==Native::PromptInputSource::PlayStation ? Native::PromptRenderSource::PlayStation : Native::PromptRenderSource::Controller;
+    world_->setPromptSource(framePromptSource_);
     if (framePromptSource_ == Native::PromptRenderSource::KeyboardMouse) {
         static std::atomic<unsigned> sourceLogs{0};
         if (sourceLogs.load() < 4) {
@@ -399,9 +424,14 @@ void EnginePreviewD3D11::render(const std::vector<SimpleMesh>& meshes,Native::Pr
         }
     }
     world_->pollHistograms();
-    const float black[] = {0,0,0,1};
-    context_->ClearRenderTargetView(rtv_.Get(), black);
     }
+    auto ensureTargetCleared = [&] {
+        if (!targetCleared_) {
+            const float black[] = {0,0,0,1};
+            context_->ClearRenderTargetView(rtv_.Get(), black);
+            targetCleared_ = true;
+        }
+    };
     frameOpen_=!part.last;
     const auto promptSource=framePromptSource_;
     auto restoreSimpleState=[&] {
@@ -417,13 +447,80 @@ void EnginePreviewD3D11::render(const std::vector<SimpleMesh>& meshes,Native::Pr
     ID3D11SamplerState* sampler = sampler_.Get(); context_->PSSetSamplers(0,1,&sampler);
     };
     bool simpleStateDirty = true;
-    for (const auto& mesh : meshes) {
-        const auto promptContext = mesh.promptContext;
-        auto projection = mesh.projection;
+    // Each captured draw is its own block last written by the engine thread.
+    // Ask for the lines draw() reads one command ahead, while the current
+    // draw is being submitted.
+    const auto prefetchWorld=[](const Native::WorldDraw& draw) noexcept {
+        const auto line=[](const void* address,size_t offset=0) noexcept {
+            _mm_prefetch(static_cast<const char*>(address)+offset,_MM_HINT_T0);
+        };
+        line(&draw);
+        line(draw.attributes.data()+92);
+        line(draw.constants.vectors.data());
+        line(draw.fragmentConstants.data());
+        line(draw.textureObjects.data());
+        line(draw.samplers.data());
+        line(draw.textures.data());
+        line(&draw.fogDepthSnapshot);
+    };
+    const size_t meshCount=meshes.size();
+    // The previous command, if it was a world draw that was drawn: a repeat
+    // of the same WorldDraw right after it continues its bindings.
+    const Native::WorldDraw* drawnWorld=nullptr;
+    for (size_t i=0;i<meshCount;++i) {
+        const auto& mesh=meshes[i];
+        const auto* const previousWorld=drawnWorld;drawnWorld=nullptr;
+        if (mesh.world) {
+            size_t runEnd=i+1;
+            while(runEnd<meshCount && meshes[runEnd].world.get()==mesh.world.get() && meshes[runEnd].repeat) {
+                if(runEnd+2<meshCount)
+                    _mm_prefetch(reinterpret_cast<const char*>(&meshes[runEnd+2]),_MM_HINT_T0);
+                ++runEnd;
+            }
+            if(runEnd>i+1) {
+                if(runEnd<meshCount) {
+                    const auto* next=&meshes[runEnd];
+                    _mm_prefetch(reinterpret_cast<const char*>(next),_MM_HINT_T0);
+                    if(next->world && next->world.get()!=mesh.world.get())prefetchWorld(*next->world);
+                }
+                const bool anchorContinues=mesh.repeat && previousWorld==mesh.world.get();
+                if(world_->drawWorldRun(*mesh.world,mesh.repeat?&mesh.repeat:nullptr,
+                                        meshes.data()+i+1,runEnd-(i+1),anchorContinues))
+                    drawnWorld=mesh.world.get();
+                simpleStateDirty=true;
+                i=runEnd-1;
+                continue;
+            }
+            if(const auto* next=(i+1<meshCount)?&meshes[i+1]:nullptr) {
+                _mm_prefetch(reinterpret_cast<const char*>(next),_MM_HINT_T0);
+                if(next->world && next->world.get()!=mesh.world.get())prefetchWorld(*next->world);
+                else if(next->repeat) {
+                    _mm_prefetch(reinterpret_cast<const char*>(next->repeat.vertices.get()),_MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(next->repeat.indices.get()),_MM_HINT_T0);
+                }
+                if(i+2<meshCount) {
+                    const auto* next2=&meshes[i+2];
+                    _mm_prefetch(reinterpret_cast<const char*>(next2),_MM_HINT_T0);
+                    if(next2->repeat.indices)
+                        _mm_prefetch(reinterpret_cast<const char*>(next2->repeat.indices.get()),_MM_HINT_T0);
+                }
+            }
+            if(world_->draw(*mesh.world,mesh.repeat?&mesh.repeat:nullptr,mesh.repeat && previousWorld==mesh.world.get()))
+                drawnWorld=mesh.world.get();
+            else {static unsigned failures=0;if(failures++<20)std::fprintf(stderr,"[EngineWorldDrawRejected] material=%u program=%s flags=%u\n",unsigned(mesh.world->material),mesh.world->fragmentName.c_str(),mesh.world->fragmentFlags);}
+            simpleStateDirty = true;continue;
+        }
+        if(i+1<meshCount) {
+            const auto* next=&meshes[i+1];
+            _mm_prefetch(reinterpret_cast<const char*>(next),_MM_HINT_T0);
+            if(next->world)prefetchWorld(*next->world);
+        }
         Native::setRenderSamplePhase(Native::RenderSamplePhase::other);
         if(mesh.displayGamma) {
-            if(!displayGamma_ || *displayGamma_!=*mesh.displayGamma)
+            if(!displayGamma_ || *displayGamma_!=*mesh.displayGamma) {
                 context_->UpdateSubresource(displayGammaBuffer_.Get(),0,nullptr,mesh.displayGamma->entries.data(),0,0);
+                gammaTableDirty_=true;
+            }
             displayGamma_=mesh.displayGamma;calibrationDirty_=true;
             continue;
         }
@@ -431,18 +528,35 @@ void EnginePreviewD3D11::render(const std::vector<SimpleMesh>& meshes,Native::Pr
         // Partial clears replace the pipeline; surface growth also unbinds targets.
         if (mesh.worldClear) {world_->clear(*mesh.worldClear);simpleStateDirty=true;continue;}
         if (mesh.worldResolve) {
+            if(!targetMaterialized_ && directWorldSource_ && mesh.worldResolve->destination.key()==pendingWorldPresent_.key())
+                materializeWorldTarget();
             if(!world_->resolve(*mesh.worldResolve)) {static unsigned failures=0;if(failures++<16)std::fprintf(stderr,"[EngineWorldResolveRejected] flags=%08X destination=%08X format=%u\n",mesh.worldResolve->flags,mesh.worldResolve->destination.object,mesh.worldResolve->destination.format);}
             simpleStateDirty = true;continue;
         }
-        if (mesh.worldPresent) {worldPresented_=world_->present(*mesh.worldPresent,target_.Get());simpleStateDirty = true;continue;}
-        if (mesh.world) {
-            if(!world_->draw(*mesh.world)) {static unsigned failures=0;if(failures++<20)std::fprintf(stderr,"[EngineWorldDrawRejected] material=%u program=%s flags=%u\n",unsigned(mesh.world->material),mesh.world->fragmentName.c_str(),mesh.world->fragmentFlags);}
+        if (mesh.worldPresent) {
+            ID3D11ShaderResourceView* directView=nullptr;
+            if(world_->tryDirectPresent(*mesh.worldPresent,width_,height_,targetFormat_,directView)) {
+                pendingWorldPresent_=*mesh.worldPresent;
+                directWorldSource_=directView;
+                worldPresented_=true;
+                targetMaterialized_=false;
+                targetCleared_=true;
+            } else {
+                directWorldSource_=nullptr;
+                worldPresented_=world_->present(*mesh.worldPresent,target_.Get());
+                targetMaterialized_=worldPresented_;
+                if(worldPresented_)targetCleared_=true;
+            }
             simpleStateDirty = true;continue;
         }
+        const auto promptContext = mesh.promptContext;
+        auto projection = mesh.projection;
         if (mesh.vertices.empty() || mesh.indices.empty() || int(bool(mesh.texture)) + int(bool(mesh.video)) + int(bool(mesh.colorTexture)) != 1 ||
             mesh.vertices.size() > 16384 || mesh.indices.size() > 49152)
             throw std::invalid_argument("Invalid preview mesh");
         for (auto index : mesh.indices) if (index >= mesh.vertices.size()) throw std::invalid_argument("Invalid preview index");
+        if (!targetMaterialized_ && directWorldSource_) materializeWorldTarget();
+        ensureTargetCleared();
         if (simpleStateDirty) { restoreSimpleState(); simpleStateDirty = false; }
         if (isFullscreenVideo(mesh)) {
             const auto fit = presentationRect(mesh.video->width, mesh.video->height, width_, height_, stretchToFill_);
@@ -490,7 +604,7 @@ void EnginePreviewD3D11::render(const std::vector<SimpleMesh>& meshes,Native::Pr
             // canvases and atlas tiles keep exact sample behavior instead of
             // stretching or cropping the replacement (look tutorial 64x32).
             std::shared_ptr<const ColorImage> promptIcon;
-            if (!subtitleImage && promptSource == Native::PromptRenderSource::KeyboardMouse && mesh.colorTexture &&
+            if (!subtitleImage && promptSource != Native::PromptRenderSource::Controller && mesh.colorTexture &&
                 DarkRecomp::Prompts::buttonFromOriginByte(mesh.colorTexture->promptOrigin) !=
                 DarkRecomp::Prompts::Button::Unknown && !mesh.vertices.empty()) {
                 float u0 = mesh.vertices[0].uv[0], v0 = mesh.vertices[0].uv[1];
@@ -506,7 +620,7 @@ void EnginePreviewD3D11::render(const std::vector<SimpleMesh>& meshes,Native::Pr
                 promptIcon = Native::promptReplacementFor(mesh.textureId, mesh.colorTexture, promptSource, promptContext);
             }
             const auto& effective = subtitleImage?subtitleImage:(promptIcon ? promptIcon : mesh.colorTexture);
-            if (promptIcon && mesh.vertices.size() == 4 && mesh.indices.size() == 6) {
+            if (promptIcon && promptSource==Native::PromptRenderSource::KeyboardMouse && mesh.vertices.size() == 4 && mesh.indices.size() == 6) {
                 std::array<std::array<float,4>,4> clip{};
                 for (unsigned vertex = 0; vertex < 4; ++vertex)
                     for (unsigned column = 0; column < 4; ++column) {
@@ -557,18 +671,30 @@ void EnginePreviewD3D11::render(const std::vector<SimpleMesh>& meshes,Native::Pr
         ID3D11Buffer* vertexBuffer = dynamicVB_.Get(); UINT stride = sizeof(SimpleVertex), offset = 0;
         context_->IASetVertexBuffers(0,1,&vertexBuffer,&stride,&offset); context_->IASetIndexBuffer(dynamicIB_.Get(),DXGI_FORMAT_R16_UINT,0);
         updateConstants(context_.Get(),constants_.Get(),projection.data(),sizeof(projection));
-        context_->DrawIndexed(UINT(mesh.indices.size()),0,0);
+        {
+            GpuPassProfiler::ScopedSpan gpuSpan(world_->gpuPassProfiler(),GpuPassBucket::SimpleGui);
+            context_->DrawIndexed(UINT(mesh.indices.size()),0,0);
+        }
     }
-    if(part.last)world_->endFrame();
+    if(part.last) {
+        if(!worldPresented_ && !targetCleared_) ensureTargetCleared();
+        world_->endFrame();
+    }
+}
+void EnginePreviewD3D11::materializeWorldTarget() {
+    if(targetMaterialized_ || !directWorldSource_)return;
+    targetMaterialized_=world_->present(pendingWorldPresent_,target_.Get(),false);
+    if(targetMaterialized_)targetCleared_=true;
+    directWorldSource_=nullptr;
 }
 void EnginePreviewD3D11::releaseDisplayTarget() {
     context_->OMSetRenderTargets(0, nullptr, nullptr);
     presentationTarget_.Reset();
     world_->invalidateBindings();
 }
-void EnginePreviewD3D11::updateCalibratedImage() {
-    if(!displayGamma_ || !calibrationDirty_)return;
-    if(!calibrated_) {
+void EnginePreviewD3D11::updateCalibratedImage(ID3D11RenderTargetView* output,bool useGammaTable) {
+    if(!displayGamma_ || (!output && !calibrationDirty_))return;
+    if(!output && !calibrated_) {
         D3D11_TEXTURE2D_DESC desc{};target_->GetDesc(&desc);
         desc.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
         Ptr<ID3D11Texture2D> texture,staging;
@@ -582,38 +708,190 @@ void EnginePreviewD3D11::updateCalibratedImage() {
         calibrated_=std::move(texture);calibratedTarget_=std::move(target);
         calibratedSource_=std::move(source);calibratedStaging_=std::move(staging);
     }
-    context_->ClearState();world_->invalidateBindings();
-    ID3D11RenderTargetView* target=calibratedTarget_.Get();context_->OMSetRenderTargets(1,&target,nullptr);
+    world_->invalidateBindings();
+    std::array<ID3D11ShaderResourceView*,16> emptySrv{};
+    context_->PSSetShaderResources(0,16,emptySrv.data());
+    ID3D11RenderTargetView* target=output?output:calibratedTarget_.Get();context_->OMSetRenderTargets(1,&target,nullptr);
+    context_->OMSetBlendState(nullptr,nullptr,~0u);
     context_->OMSetDepthStencilState(depth_.Get(),0);context_->RSSetState(raster_.Get());
     const D3D11_VIEWPORT viewport{0,0,float(width_),float(height_),0,1};context_->RSSetViewports(1,&viewport);
+    context_->IASetInputLayout(nullptr);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->GSSetShader(nullptr,nullptr,0);context_->HSSetShader(nullptr,nullptr,0);context_->DSSetShader(nullptr,nullptr,0);
     context_->VSSetShader(presentationVs_.Get(),nullptr,0);context_->PSSetShader(displayGammaPs_.Get(),nullptr,0);
     const float tone[]{0,1,displayGamma_->piecewise?1.0f:0.0f,0};
     updateConstants(context_.Get(),presentationConstants_.Get(),tone,sizeof(tone));
     ID3D11Buffer* constants=presentationConstants_.Get();context_->PSSetConstantBuffers(1,1,&constants);
-    ID3D11ShaderResourceView* sources[]{presentationSource_.Get(),displayGammaView_.Get()};context_->PSSetShaderResources(3,2,sources);
-    context_->Draw(3,0);
-    ID3D11ShaderResourceView* empty[2]{};context_->PSSetShaderResources(3,2,empty);
+    ID3D11ShaderResourceView* sourceView=(!targetMaterialized_ && directWorldSource_)?directWorldSource_:presentationSource_.Get();
+    ID3D11ShaderResourceView* sources[]{sourceView,displayGammaView_.Get()};context_->PSSetShaderResources(3,2,sources);
+    if(useGammaTable) {
+        if(gammaTableDirty_) {
+            if(!gammaTableTarget_) {
+                D3D11_TEXTURE2D_DESC desc{};
+                desc.Width=1024;desc.Height=desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
+                desc.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+                desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+                Ptr<ID3D11Texture2D> texture;
+                check(device_->CreateTexture2D(&desc,nullptr,&texture),"create calibrated table");
+                check(device_->CreateShaderResourceView(texture.Get(),nullptr,&gammaTableView_),"create calibrated table view");
+                check(device_->CreateRenderTargetView(texture.Get(),nullptr,&gammaTableTarget_),"create calibrated table target");
+            }
+            // Apply the output merger's actual R10 conversion to all possible
+            // source codes whenever the guest changes its calibration ramp.
+            auto* tableTarget=gammaTableTarget_.Get();
+            const D3D11_VIEWPORT strip{0,0,1024,1,0,1};
+            context_->OMSetRenderTargets(1,&tableTarget,nullptr);context_->RSSetViewports(1,&strip);
+            context_->PSSetShader(gammaTablePs_.Get(),nullptr,0);context_->Draw(3,0);
+            context_->OMSetRenderTargets(1,&target,nullptr);context_->RSSetViewports(1,&viewport);
+            gammaTableDirty_=false;
+        }
+        auto* tableView=gammaTableView_.Get();
+        context_->PSSetShaderResources(5,1,&tableView);context_->PSSetShader(applyGammaTablePs_.Get(),nullptr,0);
+    }
+    {
+        GpuPassProfiler::ScopedSpan gpuSpan(world_->gpuPassProfiler(),GpuPassBucket::DisplayGamma);
+        context_->Draw(3,0);
+    }
+    ID3D11ShaderResourceView* empty[3]{};context_->PSSetShaderResources(3,3,empty);
     context_->OMSetRenderTargets(0,nullptr,nullptr);
-    calibrationDirty_=false;
+    if(!output)calibrationDirty_=false;
+}
+void EnginePreviewD3D11::setFpsOverlayText(std::string_view text) {
+    if (fpsOverlayText_ == text) return;
+    fpsOverlayText_.assign(text.data(), text.size());
+    fpsOverlayDirty_ = true;
+}
+void EnginePreviewD3D11::drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight) {
+    if (fpsOverlayText_.empty() || !backWidth || !backHeight) return;
+    if (fpsOverlayDirty_ || !fpsOverlayView_) {
+        const auto raster = FpsOverlay::rasterize(fpsOverlayText_);
+        if (!raster.width || !raster.height) return;
+        if (!fpsOverlayTexture_ || fpsOverlayWidth_ != raster.width || fpsOverlayHeight_ != raster.height) {
+            fpsOverlayTexture_.Reset();
+            fpsOverlayView_.Reset();
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = raster.width;
+            td.Height = raster.height;
+            td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{raster.rgba.data(), raster.width * 4, 0};
+            check(device_->CreateTexture2D(&td, &init, &fpsOverlayTexture_), "create fps overlay texture");
+            check(device_->CreateShaderResourceView(fpsOverlayTexture_.Get(), nullptr, &fpsOverlayView_), "create fps overlay view");
+            fpsOverlayWidth_ = raster.width;
+            fpsOverlayHeight_ = raster.height;
+        } else {
+            context_->UpdateSubresource(fpsOverlayTexture_.Get(), 0, nullptr, raster.rgba.data(), raster.width * 4, 0);
+        }
+        fpsOverlayDirty_ = false;
+    }
+    if (!fpsOverlaySampler_) {
+        D3D11_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampler.MaxLOD = D3D11_FLOAT32_MAX;
+        sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        check(device_->CreateSamplerState(&sampler, &fpsOverlaySampler_), "create fps overlay sampler");
+    }
+    if (!presentationTarget_)
+        check(device_->CreateRenderTargetView(back, nullptr, &presentationTarget_), "create presentation target");
+    const auto rect = FpsOverlay::topRightPlacement(fpsOverlayWidth_, fpsOverlayHeight_, backWidth, backHeight);
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const SimpleVertex quad[4]{
+        {{rect.x,              rect.y,               0.f}, {0.f, 0.f}, {1.f, 1.f, 1.f, 1.f}},
+        {{rect.x + rect.width, rect.y,               0.f}, {1.f, 0.f}, {1.f, 1.f, 1.f, 1.f}},
+        {{rect.x + rect.width, rect.y + rect.height, 0.f}, {1.f, 1.f}, {1.f, 1.f, 1.f, 1.f}},
+        {{rect.x,              rect.y + rect.height, 0.f}, {0.f, 1.f}, {1.f, 1.f, 1.f, 1.f}},
+    };
+    const uint16_t indices[6]{0, 1, 2, 0, 2, 3};
+    const float projection[16]{
+        2.f / float(backWidth), 0.f, 0.f, 0.f,
+        0.f, -2.f / float(backHeight), 0.f, 0.f,
+        0.f, 0.f, 1.f, 0.f,
+        -1.f, 1.f, 0.f, 1.f,
+    };
+
+    context_->ClearState();
+    world_->invalidateBindings();
+    ID3D11RenderTargetView* target = presentationTarget_.Get();
+    context_->OMSetRenderTargets(1, &target, nullptr);
+    context_->OMSetBlendState(blend_.Get(), nullptr, ~0u);
+    context_->OMSetDepthStencilState(depth_.Get(), 0);
+    context_->RSSetState(raster_.Get());
+    const D3D11_VIEWPORT viewport{0.f, 0.f, float(backWidth), float(backHeight), 0.f, 1.f};
+    context_->RSSetViewports(1, &viewport);
+    context_->IASetInputLayout(layout_.Get());
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(vs_.Get(), nullptr, 0);
+    context_->PSSetShader(colorPs_.Get(), nullptr, 0);
+    ID3D11Buffer* cbuf = constants_.Get();
+    updateConstants(context_.Get(), constants_.Get(), projection, sizeof(projection));
+    context_->VSSetConstantBuffers(0, 1, &cbuf);
+    ID3D11SamplerState* sampler = fpsOverlaySampler_.Get();
+    context_->PSSetSamplers(0, 1, &sampler);
+    ID3D11ShaderResourceView* views[]{nullptr, nullptr, fpsOverlayView_.Get()};
+    context_->PSSetShaderResources(0, 3, views);
+
+    D3D11_MAPPED_SUBRESOURCE mappedVB{}, mappedIB{};
+    check(stallProfileMap(context_.Get(), dynamicVB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedVB,
+                          "fps overlay dynamic VB Map"), "map fps overlay VB");
+    std::memcpy(mappedVB.pData, quad, sizeof(quad));
+    context_->Unmap(dynamicVB_.Get(), 0);
+    check(stallProfileMap(context_.Get(), dynamicIB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedIB,
+                          "fps overlay dynamic IB Map"), "map fps overlay IB");
+    std::memcpy(mappedIB.pData, indices, sizeof(indices));
+    context_->Unmap(dynamicIB_.Get(), 0);
+    ID3D11Buffer* vb = dynamicVB_.Get();
+    UINT stride = sizeof(SimpleVertex), offset = 0;
+    context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    context_->IASetIndexBuffer(dynamicIB_.Get(), DXGI_FORMAT_R16_UINT, 0);
+    context_->DrawIndexed(6, 0, 0);
+
+    ID3D11ShaderResourceView* empty[3]{};
+    context_->PSSetShaderResources(0, 3, empty);
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
 }
 void EnginePreviewD3D11::copyToDisplay() {
     Native::StallProfiler::Scope stallRender(Native::StallProfiler::Section::Rendering, "EnginePreviewD3D11::copyToDisplay");
     if(frameOpen_)throw std::logic_error("Cannot display an unfinished preview frame");
+    struct EndGpuFrame {
+        WorldRendererD3D11& world;
+        ~EndGpuFrame() { world.gpuPassProfiler().endFrame(); }
+    } endGpuFrame{*world_};
     Ptr<ID3D11Texture2D> back; check(swapChain_->GetBuffer(0, IID_PPV_ARGS(&back)), "get display target");
     D3D11_TEXTURE2D_DESC desc{}; back->GetDesc(&desc);
     const auto settings = Native::graphicsSettings();
     const bool fxaa = settings.antialiasing == Native::AntialiasingMode::FXAA;
     const bool smaa = settings.antialiasing == Native::AntialiasingMode::SMAA;
+    const bool showFps = settings.showFps && !fpsOverlayText_.empty();
+    ID3D11ShaderResourceView* activeWorldSource = (!targetMaterialized_ && directWorldSource_) ? directWorldSource_ : nullptr;
     if (!fxaa && !smaa && !displayGamma_ && !highPrecisionDisplay_ && settings.brightnessPercent == 100 &&
-        desc.Width == width_ && desc.Height == height_) {
+        desc.Format == targetFormat_ && desc.Width == width_ && desc.Height == height_) {
+        if (!targetMaterialized_ && directWorldSource_) materializeWorldTarget();
+        GpuPassProfiler::ScopedSpan gpuSpan(world_->gpuPassProfiler(), GpuPassBucket::CopyToDisplay);
         context_->CopyResource(back.Get(), target_.Get());
+        if (showFps) drawFpsOverlay(back.Get(), desc.Width, desc.Height);
         return;
     }
     if (!presentationTarget_)
         check(device_->CreateRenderTargetView(back.Get(), nullptr, &presentationTarget_), "create presentation target");
+    // At 1:1 each display pixel reads exactly one calibrated texel.
+    // For an R8 output, preserve the R10 conversion in a 1024-entry table.
+    const bool eightBit=desc.Format==DXGI_FORMAT_R8G8B8A8_UNORM && targetFormat_==DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (displayGamma_ && !fxaa && !smaa && settings.brightnessPercent == 100 &&
+        (eightBit || desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) && desc.Width == width_ && desc.Height == height_) {
+        updateCalibratedImage(presentationTarget_.Get(),eightBit);
+        if (showFps) drawFpsOverlay(back.Get(), desc.Width, desc.Height);
+        return;
+    }
+    const auto fit = presentationRect(width_, height_, desc.Width, desc.Height, stretchToFill_);
     updateCalibratedImage();
-    ID3D11ShaderResourceView* source = displayGamma_?calibratedSource_.Get():presentationSource_.Get();
+    GpuPassProfiler::ScopedSpan gpuSpan(world_->gpuPassProfiler(), GpuPassBucket::CopyToDisplay);
+    ID3D11ShaderResourceView* source = displayGamma_
+        ? calibratedSource_.Get()
+        : (activeWorldSource ? activeWorldSource : presentationSource_.Get());
     if(smaa) {
         if(!smaa_)smaa_=std::make_unique<SmaaD3D11>(device_.Get(),context_.Get());
         // Rebuild at the calibrated source's resolution after F6 changes. Each
@@ -621,29 +899,32 @@ void EnginePreviewD3D11::copyToDisplay() {
         source=smaa_->filter(source);
     }
     context_->ClearState(); world_->invalidateBindings();
-    const float black[]{0, 0, 0, 1};
-    context_->ClearRenderTargetView(presentationTarget_.Get(), black);
+    const D3D11_VIEWPORT viewport{fit.x, fit.y, fit.width, fit.height, 0, 1};
+    if (fit.x > 0.0f || fit.y > 0.0f || fit.x + fit.width < float(desc.Width) || fit.y + fit.height < float(desc.Height)) {
+        const float black[]{0, 0, 0, 1};
+        context_->ClearRenderTargetView(presentationTarget_.Get(), black);
+    }
     ID3D11RenderTargetView* target = presentationTarget_.Get();
     context_->OMSetRenderTargets(1, &target, nullptr);
     context_->OMSetDepthStencilState(depth_.Get(), 0);
     context_->RSSetState(raster_.Get());
-    const auto fit = presentationRect(width_, height_, desc.Width, desc.Height, stretchToFill_);
-    const D3D11_VIEWPORT viewport{fit.x, fit.y, fit.width, fit.height, 0, 1};
     context_->RSSetViewports(1, &viewport);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context_->VSSetShader(presentationVs_.Get(), nullptr, 0);
     context_->PSSetShader(fxaa ? antialiasingPs_.Get() : presentationPs_.Get(), nullptr, 0);
-    const float tone[]{0,settings.brightnessPercent/100.0f,0,0};
+    const float tone[]{0, settings.brightnessPercent / 100.0f, 0, 0};
     updateConstants(context_.Get(),presentationConstants_.Get(),tone,sizeof(tone));
     ID3D11Buffer* constants = presentationConstants_.Get(); context_->PSSetConstantBuffers(1, 1, &constants);
     ID3D11SamplerState* sampler = sampler_.Get(); context_->PSSetSamplers(0, 1, &sampler);
     context_->PSSetShaderResources(3, 1, &source);
     context_->Draw(3, 0);
     source = nullptr; context_->PSSetShaderResources(3, 1, &source);
+    if (showFps) drawFpsOverlay(back.Get(), desc.Width, desc.Height);
 }
 uint32_t EnginePreviewD3D11::readPixel(uint32_t x, uint32_t y) {
     if(frameOpen_)throw std::logic_error("Cannot read an unfinished preview frame");
     if (x >= width_ || y >= height_) throw std::invalid_argument("Invalid preview pixel coordinate");
+    if (!targetMaterialized_ && directWorldSource_) materializeWorldTarget();
     context_->CopyResource(staging_.Get(), target_.Get());
     D3D11_MAPPED_SUBRESOURCE mapped{}; check(stallProfileMap(context_.Get(),staging_.Get(),0,D3D11_MAP_READ,0,&mapped,
                                                           "preview pixel readback Map"), "read pixel");
@@ -665,6 +946,7 @@ bool EnginePreviewD3D11::trySaveShadowCapture(const std::filesystem::path& path)
 void EnginePreviewD3D11::saveBmp(const std::filesystem::path& path) {
     Native::StallProfiler::Scope stallCapture(Native::StallProfiler::Section::FileIO, "EnginePreviewD3D11::saveBmp");
     if(frameOpen_)throw std::logic_error("Cannot capture an unfinished preview frame");
+    if(!targetMaterialized_ && directWorldSource_)materializeWorldTarget();
     std::vector<uint8_t> pixels(size_t(width_)*height_*4);
     updateCalibratedImage();
     auto* staging=displayGamma_?calibratedStaging_.Get():staging_.Get();

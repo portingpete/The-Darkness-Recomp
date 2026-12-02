@@ -4,7 +4,9 @@
 #include "audio_driver.h"
 #include "audio_resampler_trace.h"
 #include "audio_refill_trace.h"
+#if defined(__APPLE__)
 #include "render_frame_witness.h"
+#endif
 #include "input.h"
 #include "language_settings.h"
 #include "display_mode.h"
@@ -2600,8 +2602,10 @@ PPC_FUNC(sub_8234C7E0) {
     if (subtitle) ensureSubtitleFontRegistered(base, subtitleFont);
     const auto mode = nativeVideoMode();
     const uint32_t caller = uint32_t(ctx.lr), drawContext = ctx.r3.u32;
-    // The #x,y gameplay-message branch bypasses the credits scroller.
-    TitleTextScope scope(caller == 0x822A196C ? drawContext : titleTextContext);
+    // Coordinate-tagged headings and the right-aligned character/location
+    // names bypass the credits scroller. Both use its 853x480 title canvas.
+    TitleTextScope scope((caller == 0x822A196C || caller == 0x8216C954 || caller == 0x8216CB44)
+                            ? drawContext : titleTextContext);
     // 8236D930 draws a binding icon with the supplied 640x480 scale, then
     // restores the font's independent scale at 8236DDE4. Fit the label's
     // anchor to the same canvas, retaining glyph size and right alignment.
@@ -2667,7 +2671,34 @@ PPC_FUNC(__imp__RtlFillMemoryUlong) {
 }
 PPC_FUNC(__imp__VdPersistDisplay) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); if (ctx.r4.u32) memory->write32(ctx.r4.u32, 0); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__VdSetDisplayMode) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
-PPC_FUNC(__imp__VdGetCurrentDisplayInformation) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
+// X_DISPLAY_INFO (0x58 bytes), filled for the mode VdQueryVideoMode reports.
+// D3D's swap copies display_width/height (+0x48/+0x4A) and actual_display_width
+// (+0x56) into the device and divides by them when it rebuilds the scaler, so
+// the structure must never be left as uninitialized guest stack.
+PPC_FUNC(__imp__VdGetCurrentDisplayInformation) {
+    StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr));
+    const uint32_t info = ctx.r3.u32;
+    if (info && guestBufferWritable(info, 0x58)) {
+        const auto mode = DarkRecomp::Native::nativeVideoMode();
+        memset(PPCGuestPointer(base, info), 0, 0x58);
+        auto put16 = [&](uint32_t offset, uint32_t value) { PPC_STORE_U16(info + offset, uint16_t(value)); };
+        put16(0x00, mode.width);                      // front_buffer_width
+        put16(0x02, mode.height);                     // front_buffer_height
+        memory->write32(info + 0x08 + 0x08, mode.width);  // scaler source rect x2
+        memory->write32(info + 0x08 + 0x0C, mode.height); // scaler source rect y2
+        memory->write32(info + 0x08 + 0x10, mode.width);  // scaled output width
+        memory->write32(info + 0x08 + 0x14, mode.height); // scaled output height
+        memory->write32(info + 0x08 + 0x18, 1);           // vertical filter type
+        memory->write32(info + 0x08 + 0x28, 1);           // horizontal filter type
+        put16(0x40, 320); put16(0x42, 180);               // display window overscan
+        put16(0x44, 320); put16(0x46, 180);
+        put16(0x48, mode.width);                      // display_width
+        put16(0x4A, mode.height);                     // display_height
+        memory->write32(info + 0x4C, 0x42700000);     // display_refresh_rate 60.0f
+        put16(0x56, mode.width);                      // actual_display_width
+    }
+    ctx.r3.u64 = 0;
+}
 PPC_FUNC(__imp__VdInitializeEngines) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__ExRegisterTitleTerminateNotification) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__VdSetGraphicsInterruptCallback) {
@@ -2806,7 +2837,12 @@ PPC_FUNC(__imp__FscSetCacheElementCount) {
 }
 PPC_FUNC(__imp__KeGetCurrentProcessType) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 1; }
 PPC_FUNC(__imp__KeQueryPerformanceCounter) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = PPCQueryTimebase(); }
-PPC_FUNC(__imp__VdSwap) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); DarkRecomp::Native::RenderFrameWitness::vdSwap(ctx,base); }
+PPC_FUNC(__imp__VdSwap) {
+    StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr));
+#if defined(__APPLE__)
+    DarkRecomp::Native::RenderFrameWitness::vdSwap(ctx, base);
+#endif
+}
 PPC_FUNC(__imp__VdGetSystemCommandBuffer) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__KeRaiseIrqlToDpcLevel) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 static void acquireGuestSpinLock(uint8_t* base, uint32_t address, uint32_t owner) {
@@ -2865,7 +2901,7 @@ PPC_FUNC(__imp__KeTlsFree) {
     ctx.r3.u64 = 1;
 }
 PPC_FUNC(__imp__KeTlsGetValue) {
-    StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
+    StallProfiler::Scope stallProfile(StallProfiler::hot, StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     uint32_t index = ctx.r3.u32;
     ctx.r3.u64 = index < 64 ? memory->read32(memory->dynamicTls(ctx) + index * 4) : 0;
 }
@@ -3626,8 +3662,22 @@ PPC_FUNC(__imp__KeSetBasePriorityThread) {
             ctx.lr, previous, priority);
     }
 #endif
-    if (!preservedNormalPriority && !SetThreadPriority(thread->handle, std::clamp(priority, -2, 2)))
+    static const bool keepGuestPriority = [] {
+        const char* value = std::getenv("DARK_POOL_PRIORITY");
+        const bool keep = value && std::strcmp(value, "guest") == 0;
+        std::fprintf(stderr, "[Scheduling] resource-pool priority=%s (DARK_POOL_PRIORITY=guest keeps the title's +1)\n",
+            keep ? "guest" : "engine");
+        return keep;
+    }();
+    const int host = preservedNormalPriority ? 0 :
+        hostThreadPriority(priority, thread->resourcePoolWorker, keepGuestPriority);
+    if (!preservedNormalPriority && !SetThreadPriority(thread->handle, host))
         PPC_RECOMP_FAILURE(ctx, ctx.r3.u32, "Windows thread priority change failed");
+    static std::atomic<unsigned> reports{};
+    if (reports.fetch_add(1, std::memory_order_relaxed) < 32)
+        std::fprintf(stderr, "[Scheduling] tid=%u guestPriority=%d hostPriority=%d resourcePool=%u applicationSystem=%u\n",
+            unsigned(GetThreadId(thread->handle)), priority, host, unsigned(thread->resourcePoolWorker),
+            unsigned(thread->applicationSystemWorker));
     thread->priority = priority;
     ctx.r3.s64 = previous;
 }
@@ -3653,8 +3703,8 @@ PPC_FUNC(__imp__KeSetAffinityThread) {
     InterlockedExchange8(reinterpret_cast<volatile CHAR*>(PPCGuestPointer(base, uint32_t(thread->guestAddress)) - Memory::threadObjectOffset + 0x10c), CHAR(processor));
     static std::atomic<unsigned> reports{};
     if(reports.fetch_add(1,std::memory_order_relaxed)<32)
-        std::fprintf(stderr,"[Scheduling] guestMask=%02X nativeMask=%llX group=%u guestProcessor=%u resourcePool=%u applicationSystem=%u\n",
-            ctx.r4.u32,static_cast<unsigned long long>(selected),unsigned(group.Group),unsigned(processor),
+        std::fprintf(stderr,"[Scheduling] tid=%u guestMask=%02X nativeMask=%llX group=%u guestProcessor=%u resourcePool=%u applicationSystem=%u\n",
+            unsigned(GetThreadId(thread->handle)),ctx.r4.u32,static_cast<unsigned long long>(selected),unsigned(group.Group),unsigned(processor),
             unsigned(thread->resourcePoolWorker),unsigned(thread->applicationSystemWorker));
     ctx.r3.u64 = 0;
 }

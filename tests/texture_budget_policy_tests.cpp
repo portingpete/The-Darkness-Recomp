@@ -12,6 +12,14 @@ int main() {
         require(hardwareCap(256ull*MiB)==minimum,"Small dedicated memory must preserve256MiB floor");
         require(hardwareCap(4ull*1024*MiB)==1024*MiB,"Dedicated memory quarter differs below ceiling");
         require(hardwareCap(std::numeric_limits<uint64_t>::max())==maximum,"Dedicated cap overflow");
+        require(hardwareCap(128ull*MiB,16ull*1024*MiB,false)==minimum,"Discrete GPU must ignore shared system memory");
+        require(hardwareCap(4ull*1024*MiB,16ull*1024*MiB,false)==1024*MiB,"Discrete GPU cap must preserve dedicated quarter");
+        const auto umaHardware=hardwareCap(128ull*MiB,16ull*1024*MiB,true);
+        require(umaHardware==maximum,"Integrated UMA GPU must use combined dedicated and shared memory");
+        require(hardwareCap(128ull*MiB,3968ull*MiB,true)==1024*MiB,"UMA combined memory quarter differs below ceiling");
+        require(hardwareCap(0,0,true)==defaultHardware,"Unknown UMA memory must preserve512MiB fallback");
+        require(hardwareCap(std::numeric_limits<uint64_t>::max(),std::numeric_limits<uint64_t>::max(),true)==maximum,"UMA combined cap overflow");
+        require(initialBudget(umaHardware,true,2ull*1024*MiB)==512*MiB,"Host free memory must still cap integrated UMA budget");
         const auto startup=initialBudget(hardware,true,512ull*MiB);
         require(startup==minimum,"Low startup memory must select256MiB");
         require(refreshBudget(startup,hardware,true,10ull*1024*MiB)==maximum,"Recovered host memory must release startup cap");

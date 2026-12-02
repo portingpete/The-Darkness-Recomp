@@ -65,7 +65,9 @@ static void worldPrewarmContract(ID3D11Device* device,ID3D11DeviceContext* conte
     }
     context->ClearState();WorldRendererD3D11 renderer(device,context);
     const auto shaders=renderer.vertexShaderCount(),compiles=renderer.vertexShaderCompileCount();
-    require(shaders==191*3,"Authored raster permutation count changed");
+    const char* materialVertices=std::getenv("DARK_MATERIAL_VERTEX");
+    const unsigned variants=materialVertices && std::string_view(materialVertices)=="1"?6u:4u;
+    require(shaders==191*variants,"Authored raster permutation count changed");
     WorldClear clear;clear.targets={1,0,0,0,2};clear.viewport={0,0,32,32};clear.flags=49;
     WorldDraw draw;draw.geometry.vertices=draw.geometry.indices=geometry;draw.geometry.indexCount=3;
     draw.viewport=clear.viewport;draw.targets=clear.targets;draw.attributes[97]=8;

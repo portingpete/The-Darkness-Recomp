@@ -56,6 +56,8 @@ add_library(DarkRuntime STATIC
     runtime/native/language_settings.cpp runtime/native/xma_source_probe.cpp runtime/native/video_mods.cpp
     runtime/native/native_menu_text.cpp runtime/native/achievements.cpp runtime/native/achievements_catalog.cpp
     runtime/native/fov_settings.cpp runtime/native/fov_camera.cpp
+    runtime/native/draw_distance.cpp runtime/native/movement.cpp runtime/native/movement_settings.cpp
+    runtime/native/developer_combat.cpp runtime/native/dualsense_controller.cpp
     runtime/native/graphics_settings.cpp runtime/native/video_settings_menu.cpp
     runtime/native/mouse_look.cpp runtime/native/menu_pointer.cpp runtime/native/keyboard_bindings.cpp
     runtime/native/keyboard_menu.cpp runtime/native/keyboard_menu_guest.cpp
@@ -70,16 +72,18 @@ add_library(DarkRuntime STATIC
     runtime/native/application_thread_qos.cpp
     runtime/native/render_frame_witness.cpp
     renderer/engine/render_trace.cpp renderer/engine/stored_geometry.cpp renderer/engine/scene_work.cpp
-    renderer/engine/world_mesh.cpp renderer/engine/engine_transforms.cpp
+    renderer/metal/capture/world_mesh.cpp renderer/engine/engine_transforms.cpp
     renderer/engine/engine_texture_constants.cpp renderer/engine/engine_vertex_descriptor.cpp
     renderer/engine/engine_palette.cpp renderer/engine/engine_vertex_program.cpp
-    renderer/engine/simple_mesh.cpp renderer/engine/subtitle_font.cpp)
+    renderer/metal/capture/simple_mesh.cpp renderer/engine/subtitle_font.cpp)
 target_include_directories(DarkRuntime PUBLIC "${CMAKE_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/native_assets")
 target_compile_options(DarkRuntime PRIVATE -ffp-model=strict -ffp-contract=off
     "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_compile_definitions(DarkRuntime PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN
     _CRT_SECURE_NO_WARNINGS DARK_STALL_PROFILER=$<BOOL:${DARK_STALL_PROFILER}>)
 target_link_libraries(DarkRuntime PUBLIC DarkRecompPPC DarkMacPlatform DarkXmaRaw)
+
+include("${CMAKE_SOURCE_DIR}/cmake/RustMovement.cmake")
 
 set(DARK_MENU_TEXT_HEADER "${CMAKE_BINARY_DIR}/native_assets/native_menu_text.generated.h")
 set(DARK_MAC_ICON "${CMAKE_BINARY_DIR}/native_assets/darkrecomp.icns")
@@ -119,7 +123,8 @@ target_include_directories(DarkMetal PRIVATE "${DARK_SHADER_DIR}")
 target_link_libraries(DarkMetal PUBLIC DarkRuntime)
 
 add_executable(DarkRecomp MACOSX_BUNDLE app/macos/main.mm
-    app/windows/display_settings.cpp app/windows/keyboard_settings.cpp app/windows/mouse_settings.cpp)
+    app/windows/display_settings.cpp app/windows/keyboard_settings.cpp app/windows/mouse_settings.cpp
+    runtime/native/application_poll.cpp runtime/native/light_flicker.cpp)
 target_link_libraries(DarkRecomp PRIVATE DarkMetal)
 target_compile_options(DarkRecomp PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
 target_link_options(DarkRecomp PRIVATE -Wl,-stack_size,0x4000000)
@@ -158,7 +163,7 @@ if(BUILD_TESTING)
     set_tests_properties(RenderFrameWitnessSystemFenvTests PROPERTIES TIMEOUT 45
         ENVIRONMENT "DARK_MAC_OBSERVER_SYSTEM_FENV=1")
     dark_mac_test(FrameIntegrityTests tests/frame_integrity_tests.cpp)
-    dark_mac_test(DrawPoolTests tests/draw_pool_tests.cpp)
+    dark_mac_test(DrawPoolTests tests/metal_draw_pool_tests.cpp)
     set_tests_properties(DrawPoolTests PROPERTIES TIMEOUT 90
         ENVIRONMENT "DARK_MAC_SPARSE_WORLD_BANK_RESET=0")
     add_test(NAME DrawPoolSparseBankReset COMMAND DrawPoolTests)

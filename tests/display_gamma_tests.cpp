@@ -20,10 +20,11 @@ struct Display {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGISwapChain> chain;
-    explicit Display(bool warp) {
+    Display(bool warp, bool tenBit) {
         require(window!=nullptr,"Cannot create gamma test window");
         DXGI_SWAP_CHAIN_DESC desc{};desc.BufferCount=2;desc.BufferDesc.Width=1024;desc.BufferDesc.Height=4;
-        desc.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferDesc.Format=tenBit?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.OutputWindow=window;desc.SampleDesc.Count=1;desc.Windowed=TRUE;desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
         D3D_FEATURE_LEVEL level;
         check(D3D11CreateDeviceAndSwapChain(nullptr,warp?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,
@@ -41,7 +42,10 @@ struct Display {
         std::vector<uint32_t> result(size_t(desc.Width)*desc.Height);
         for(unsigned y=0;y<desc.Height;++y)std::memcpy(result.data()+size_t(y)*desc.Width,
             static_cast<const uint8_t*>(mapped.pData)+y*mapped.RowPitch,desc.Width*4);
-        context->Unmap(staging.Get(),0);return result;
+        context->Unmap(staging.Get(),0);
+        if (desc.Format==DXGI_FORMAT_R10G10B10A2_UNORM)
+            for (auto& pixel : result) pixel=rgba8From10(pixel);
+        return result;
     }
     void resize(EnginePreviewD3D11& preview,unsigned width,unsigned height) {
         preview.releaseDisplayTarget();context->ClearState();
@@ -72,9 +76,9 @@ static unsigned calibratedCode(const DisplayGamma& gamma,unsigned q,unsigned c) 
     // Independent integer reference: keep delta fractions until UNORM10 storage.
     return std::min(1023u,(pair[0]*8+(q%8)*pair[1]+256)/512);
 }
-static void gpu(bool warp) {
+static void gpu(bool warp, bool tenBit) {
     require(setGraphicsSettings({}),"Cannot reset display settings");
-    Display display(warp);
+    Display display(warp,tenBit);
     EnginePreviewD3D11 preview(display.device.Get(),display.context.Get(),display.chain.Get(),1024,4,1,true);
     auto mesh=stripes();
     unsigned comparisons=0;
@@ -125,8 +129,15 @@ static void gpu(bool warp) {
         }
         // Black borders are added after calibration, including ramps with a lift.
         display.resize(preview,1024,8);preview.copyToDisplay();const auto bordered=display.pixels();
-        for(unsigned y=0;y<8;++y)for(unsigned x=0;x<1024;++x)
-            require(bordered[y*1024+x]==(y<2 || y>=6?0xff000000:first[(y-2)*1024+x]),"Gamma affected letterbox borders or scaled source texels");
+        for(unsigned y=0;y<8;++y)for(unsigned x=0;x<1024;++x) {
+            const auto expected=y<2 || y>=6?0xff000000:first[(y-2)*1024+x];
+            const auto actual=bordered[y*1024+x];
+            if(actual!=expected) {
+                std::fprintf(stderr,"Gamma border comparison mode=%u tenBit=%u x=%u y=%u direct=%08X bordered=%08X\n",
+                             mode,unsigned(tenBit),x,y,expected,actual);
+                require(false,"Gamma affected letterbox borders or scaled source texels");
+            }
+        }
         display.resize(preview,1024,4);
         require(preview.resizeRenderTarget(2048,8,2),"High precision gamma target could not resize");
         preview.render({mesh});preview.copyToDisplay();require(display.pixels()==first,"Gamma changed after a live render-scale increase");
@@ -139,6 +150,8 @@ int main(int argc,char** argv) {
         bool warp=false;
         for(int i=1;i<argc;++i)if(std::strcmp(argv[i],"--warp")==0)warp=true;
             else testGuestDisplayGamma(std::filesystem::path(argv[i]));
-        gpu(warp);return 0;
+        gpu(warp,false);
+        gpu(warp,true);
+        return 0;
     }catch(const std::exception& error) {std::fprintf(stderr,"OriginalDisplayGamma failed: %s\n",error.what());return 1;}
 }

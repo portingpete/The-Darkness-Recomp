@@ -29,6 +29,12 @@ an ext4-formatted SD card.
    GE-Proton downloads, copies the release and your dump, then shows the launcher
    and setup log paths. It does not start the game or install system packages.
 
+If setup says the destination is a **Windows-backed mount**, choose a different
+installation parent on Linux storage, such as `/home/deck/Games` or an
+ext4-formatted SD card. NTFS destinations are rejected even when mounted outside
+`/mnt`. Your source game dump may stay on that drive; select it again and choose
+the Linux destination when rerunning the installer.
+
 The installation remains in the selected folder after the AppImage closes.
 Open `Play-The-Darkness.desktop` there to play in Desktop Mode. Program files,
 your copied dump, saves and settings live in its `game` subfolder; the Proton
@@ -270,6 +276,11 @@ assembly optimizations. Graphics and audio still require Proton's Windows API
 implementations; those paths need actual Linux hardware validation.
 
 ## Build the installer AppImage (maintainers)
+
+Complete the [release validation gates](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/RELEASING.md) before publication.
+Installer `--help` and Windows tests do not validate Proton shader compilation
+or game startup. Retain cold-cache and warm-cache gameplay evidence for the
+supported Proton/UMU + DXVK stack; see issue #156 for the regression case.
 
 Run the packager on Linux with a complete Windows release ZIP built by
 `tools/package_release.py`. It validates the release manifest, file hashes and

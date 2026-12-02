@@ -1,9 +1,5 @@
 #include "simple_mesh.h"
-#if defined(__APPLE__)
-#include "platform/macos/thread_diagnostics.h"
-#endif
-#include "video_provenance.h"
-#include "guest_read_macos.h"
+#include "native_layer.h"
 #include "display_gamma.h"
 #include "prompt_icons.h"
 #include "texture_mip_layout.h"
@@ -15,30 +11,30 @@
 #include "engine_palette.h"
 #include "engine_vertex_program.h"
 #include "world_mesh.h"
-#include "world_draw_capture.h"
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-#include "runtime/native/observer_cpu_diagnostic.h"
-#endif
+#include "screen_fog.h"
 #include "frame_resource_set.h"
+#include "thread_counters.h"
 #include "scene_work.h"
 #include "render_trace.h"
 #include "runtime/native/display_mode.h"
 #include "runtime/native/runtime.h"
-#include "runtime/native/render_witness_api_state.h"
+#include "runtime/native/graphics_settings.h"
 #include "runtime/native/stall_profiler.h"
 #include <windows.h>
+#include <intrin.h>
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <exception>
 #include <mutex>
-#include <optional>
+#include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -58,10 +54,26 @@ constexpr size_t promptManagerLimit = 16, promptDrawLimit = 4096;
 std::array<PromptContextFrame, promptManagerLimit> promptContextFrames;
 std::mutex promptContextMutex;
 uint64_t promptContextGeneration = 0;
+// Lock-free guards for the per-draw paths (enqueue, execute, release). Both
+// are written only under promptContextMutex. promptContextTracked counts the
+// entries of every frame's two sets: while it is zero an erase or a lookup
+// cannot find anything, so those calls return before the lock, as if they had
+// run before any concurrent insert. promptContextEpoch changes whenever a
+// frame's identity or generation changes; a thread may reuse the generation
+// it last read for the same manager while the epoch stands.
+std::atomic<uint32_t> promptContextTracked{0};
+std::atomic<uint64_t> promptContextEpoch{1};
 PromptContextFrame* findPromptContextFrame(uint8_t* base, uint32_t manager) noexcept {
     for (auto& frame : promptContextFrames)
         if (frame.base == base && frame.manager == manager) return &frame;
     return nullptr;
+}
+// Under promptContextMutex.
+void clearPromptContextSets(PromptContextFrame& frame) noexcept {
+    const auto entries = uint32_t(frame.gameplayDraws.size() + frame.subtitleDraws.size());
+    frame.gameplayDraws.clear();
+    frame.subtitleDraws.clear();
+    if (entries) promptContextTracked.fetch_sub(entries);
 }
 bool TextureUploadTraceEnabled() {
     // Per-new-texture success logs cost unbuffered writes during area loads.
@@ -92,74 +104,32 @@ std::mutex queueMutex;
 std::condition_variable frameConsumed,frameAvailable;
 bool frameBackpressure=false;
 bool streamLargeFrames=false,pendingFirst=true;
-PreviewFramePart readyPart;
-FrameLifecycleAccumulator pendingLifecycle;
-FrameLifecycleAccumulator pendingRenderSemanticLifecycle;
-RenderFrameWitness::Accumulator pendingRenderWitness;
-uint64_t previousRenderSemanticCompleted=0;
-uint64_t renderSemanticIdentityFirst=0,renderSemanticIdentityLast=0;
-bool renderSemanticIdentityExhausted=false;
-FrameIntegrityAccumulator pendingIntegrity;
-uint32_t pendingIntegrityPart = 0;
-FrameLifecycleDetail::NonwrappingGeneration pendingContentGeneration;
-size_t waitingPublishers = 0;
-// Admission and the final publication fence share the existing queue lock.
-// A requested close never stops a guest body or releases queue backpressure.
-PreviewCaptureCloseSnapshot captureClose;
-std::atomic<bool> captureAdmissionClosed{false};
-void admitCapture(uint64_t& count) noexcept {
-    if(count==UINT64_MAX)captureClose.failureReasons|=1;else ++count;
-}
-// All calls hold queueMutex. Never let reset/recycle produce an ABA match.
-void notePendingContentMutation() noexcept {
-    pendingContentGeneration.mutate();
-}
-void ensureFrameIntegrity() {
-    const auto epoch = integrityCollectionEpoch();
-    const auto frameId = frames.load(std::memory_order_relaxed) + 1;
-    const auto previous = pendingIntegrity.snapshot();
-    // Closing collection precedes releasing queue backpressure at shutdown.
-    // Preserve cancellation/outstanding evidence for that still-open frame.
-    if (!epoch && previous.epoch && !previous.sealed && previous.frameId == frameId) return;
-    if (previous.epoch != epoch || previous.frameId != frameId) {
-        notePendingContentMutation();
-        pendingIntegrity.begin(epoch, frameId);
-        pendingIntegrityPart = 0;
-    }
-    if(RenderFrameWitness::enabled()) {
-        const auto proof=pendingIntegrity.snapshot();
-        pendingRenderWitness.begin(proof.epoch,proof.frameId);
-    }
-}
-uint64_t previousFrameCompletedLifecycleSequence = 0;
-VideoProvenanceRegistry videoProvenance;
-void ensureFrameLifecycle() {
-    if (frameLifecycleSource().enabled() && !pendingLifecycle.started()) {
-        notePendingContentMutation();
-        pendingLifecycle.begin(frames.load(std::memory_order_relaxed) + 1, frameLifecycleSource().read(),
-                               previousFrameCompletedLifecycleSequence);
-    }
-}
-void ensureRenderSemanticLifecycle() {
-    if(RenderFrameWitness::enabled()&&frameLifecycleSource().enabled()&&!pendingRenderSemanticLifecycle.started()) {
-        const auto observation=frameLifecycleSource().read();
-        pendingRenderSemanticLifecycle.begin(frames.load(std::memory_order_relaxed)+1,
-            observation,previousRenderSemanticCompleted);
-        renderSemanticIdentityFirst=renderSemanticIdentityLast=observation.identityChangeGeneration;
-        renderSemanticIdentityExhausted=observation.identityChangeExhausted;
-        if(renderSemanticIdentityExhausted)pendingRenderSemanticLifecycle.noteIdentityChange();
-    }
-}
+std::atomic<int> frameMotionBlur{-1};
 // A live frame may contain many lighting passes. Bound the in-flight batch,
-// not the logical frame: producer, ready slot and consumer own at most one
-// batch each. Constants/commands are bounded by 512 entries; immutable world
-// buffers and images have independent byte limits and are charged once.
+// not the logical frame: the producer and consumer own one batch each and up
+// to readyPartDepth published batches wait between them, so momentary
+// differences in part cost do not stall either thread. Constants/commands are
+// bounded by 512 entries; immutable world buffers and images have independent
+// byte limits and are charged once.
 constexpr size_t livePartCommands=512,worldGeometryByteLimit=64*1024*1024;
+constexpr size_t readyPartDepth=previewReadyPartDepth;
 constexpr size_t worldImageByteLimit=256*1024*1024;
 std::unordered_map<uint32_t, std::shared_ptr<const AlphaImage>> textures;
 std::unordered_map<uint32_t, std::shared_ptr<const ColorImage>> alphaColors;
-struct CachedColor { std::shared_ptr<const ColorImage> image; uint64_t used = 0; uint32_t resource = 0; };
+struct CachedColor { std::shared_ptr<const ColorImage> image; uint64_t used = 0; uint32_t resource = 0; uint32_t pinEpoch = 0; };
 std::unordered_map<uint32_t, CachedColor> colorTextures;
+// NATIVE_LAYER: per-ID generation of colorTextures entries (guarded by queueMutex). An insert,
+// replacement or erase of an ID advances only that ID's generation; other entries' node pointers
+// stay valid across unordered_map inserts and rehashes. Published images are immutable.
+std::array<uint32_t, 65536> colorIdGenerations{};
+inline void bumpColorId(uint32_t id) noexcept { ++colorIdGenerations[id & 0xFFFF]; }
+struct ColorLookupMemo {
+    uint32_t generation = 0, id = 0; // ID 0 never matches: the draw path skips it.
+    CachedColor* entry = nullptr;
+    uint32_t resource = 0, width = 0, height = 0, faces = 0;
+    unsigned firstMip = 0;
+};
+std::array<ColorLookupMemo, 8192> colorLookupMemo;
 // Completed authored images can reach the GPU while loading is still showing
 // a prior frame. Never extend their CPU lifetime solely for this optional work.
 constexpr size_t texturePreloadLimit=4096;
@@ -187,7 +157,7 @@ bool makeColorCacheRoom(size_t bytes) {
         // Keep the cache bounded even if retained prompts fill its budget.
         if (oldest == colorTextures.end()) return false;
         colorBytes -= oldest->second.image->bytes();
-        colorTextures.erase(oldest);
+        bumpColorId(oldest->first);colorTextures.erase(oldest);
     }
     return true;
 }
@@ -197,22 +167,22 @@ struct CachedVideo {
     std::shared_ptr<const VideoFrame> image;
 };
 std::unordered_map<uint32_t, CachedVideo> videos;
-std::vector<SimpleMesh> pending, ready, recycledFrame;
-void appendPreviewCommand(SimpleMesh&& command,PreviewCaptureScope& capture) {
-    notePendingContentMutation();
-    pending.push_back(std::move(command));
-    pending.back().renderWitness=capture.commandWitness();
-    if(RenderFrameWitness::enabled()) {
-        auto& queued=pending.back();using Kind=RenderFrameWitness::Kind;
-        const auto kind=queued.world?Kind::draw:queued.worldClear?Kind::clear:queued.worldResolve?Kind::resolve:
-            queued.worldPresent?Kind::present:queued.displayGamma?Kind::gamma:queued.worldQuery?Kind::query:Kind::legacyGui;
-        uint64_t issues=0;
-        if(queued.renderWitness.kind!=kind)issues|=RenderFrameWitness::invalidOrder;
-        if(queued.worldPresent&&queued.worldPresent->object!=RenderFrameWitness::terminal().frontbuffer)
-            issues|=RenderFrameWitness::badFrontbuffer;
-        queued.renderWitness.issues|=issues;pendingRenderWitness.invalidate(issues);
+std::vector<SimpleMesh> pending;
+std::vector<std::vector<SimpleMesh>> recycledFrames;
+void returnRecycledFrameLocked(std::vector<SimpleMesh>&& frame) {
+    if (!frame.capacity()) return;
+    constexpr size_t kMaxRecycledFrames = 3;
+    if (recycledFrames.size() < kMaxRecycledFrames) {
+        recycledFrames.push_back(std::move(frame));
+        return;
     }
+    auto smallest = std::min_element(recycledFrames.begin(), recycledFrames.end(),
+        [](const auto& a, const auto& b) { return a.capacity() < b.capacity(); });
+    if (smallest != recycledFrames.end() && frame.capacity() > smallest->capacity())
+        frame.swap(*smallest);
 }
+struct ReadyPreviewPart { std::vector<SimpleMesh> commands; PreviewFramePart part; };
+std::deque<ReadyPreviewPart> readyParts; // published, not yet taken; frameReady == !empty()
 std::atomic<uint64_t> frameBufferReuses{};
 bool frameReady = false;
 size_t pendingVertices = 0, pendingWorldVertices=0;
@@ -220,7 +190,103 @@ FrameResourceSet<StoredGeometry> pendingGeometry;
 size_t pendingGeometryBytes=0;
 FrameResourceSet<ColorImage> pendingWorldImages;
 size_t pendingWorldImageBytes=0,pendingGuiDraws=0;
-std::atomic<uint64_t> worldQueued{},worldVertexBudgetDrops{},worldCommandBudgetDrops{};
+// World draws refer to stored geometry and decoded images without owning them
+// (unowned_reference.h). Their owners are kept once per pin epoch instead (an
+// epoch is previewPinEpochFrames frames): the geometry cache collects one per
+// entry while it hands out references (StoredGeometryCache::drawFast), and
+// one per image is added here when a draw that samples it is queued. Every
+// part published during the epoch shares the set through its first command
+// (SimpleMesh::retained), so a part's draws remain valid for as long as the
+// part exists, wherever it is. The set of the epoch before is kept as well: a
+// draw captured before an epoch boundary and queued after it takes its owners
+// from there. Everything below is guarded by queueMutex.
+struct FramePins {
+    std::vector<std::shared_ptr<const StoredGeometry>> geometry; // Filled when the epoch ends.
+    std::vector<std::shared_ptr<const ColorImage>> images;
+};
+std::shared_ptr<FramePins> framePins=std::make_shared<FramePins>(),previousFramePins;
+// The geometry cache's pin epoch, advanced together with it at the end of
+// every previewPinEpochFrames-th frame. CachedColor::pinEpoch equal to it:
+// the image's owner is in framePins.
+uint32_t framePinEpoch=1;
+unsigned framePinAge=0; // Frames ended in this epoch.
+std::atomic<uint64_t> stalePinRepins{},stalePinDrops{};
+size_t lastFrameGeometryPins=0,lastFrameImagePins=0;
+// The draw's geometry is alive (see the callers): own it in this epoch's set.
+void repinGeometry(WorldDraw& draw) {
+    auto& geometry=draw.geometry;
+    framePins->geometry.push_back(ownerOf(geometry.vertices));
+    if(geometry.indices!=geometry.vertices)framePins->geometry.push_back(ownerOf(geometry.indices));
+    geometry.pinEpoch=framePinEpoch;
+}
+// A draw arrives with a geometry epoch other than the current one. Zero: it
+// owns its geometry. The epoch before: it was captured before an epoch
+// boundary and is queued after it, and the previous epoch's set, held above,
+// owns the geometry. Anything older cannot be shown to be alive and is not
+// drawn.
+bool admitUnownedGeometry(WorldDraw& draw) {
+    const auto epoch=draw.geometry.pinEpoch;
+    if(!epoch)return true;
+    if(uint32_t(epoch+1)!=framePinEpoch || !previousFramePins) {
+        if(++stalePinDrops<=8)std::fprintf(stderr,"[EngineFramePins] dropped a draw captured in epoch %u at epoch %u\n",epoch,framePinEpoch);
+        return false;
+    }
+    repinGeometry(draw);++stalePinRepins;
+    return true;
+}
+// Repeats (SimpleMesh::repeat). The game queues its draws as records of many
+// elements under one set of attributes and one transform. When the game
+// applied nothing between two elements of a record (fogEmitter.elementClean,
+// no vertex program preparation since), the second draw's captured state
+// would be byte for byte the first one's. It is then queued as a command that
+// shares the first one's WorldDraw and carries its own geometry, without
+// reading the device again. DARK_RECORD_REPEAT=0 captures every element in
+// full; 2 does that and compares the prediction with each capture
+// (printRecordProbe).
+const int recordRepeatMode = [] {
+    const char* value = std::getenv("DARK_RECORD_REPEAT");
+    return value && *value == '0' ? 0 : value && *value == '2' ? 2 : 1;
+}();
+uint64_t pendingPartSerial=1; // queueMutex: the part `pending` is building.
+// The world draw queueCapturedWorldLocked just queued, if later draws may
+// repeat it: where it sits in `pending`, valid while that part is pending.
+struct QueuedWorld {
+    uint64_t part=0;size_t index=0;const WorldDraw* draw=nullptr;uint32_t epoch=0;
+    SampledTextureGenerations textures;
+};
+thread_local QueuedWorld lastQueuedWorld;
+// ...and the record and vertex program preparation it was captured under.
+struct RepeatAnchor:QueuedWorld {bool valid=false;uint64_t record=0,prepares=0;};
+thread_local RepeatAnchor repeatAnchor;
+// Record thread only. One predicted repeat in 64 is captured in full and
+// compared with its anchor; a difference turns repeats off for the session.
+struct RecordRepeatCounts {uint64_t repeats=0,anchors=0,declined=0,audits=0,agreed=0,streamInvalidated=0,mismatches=0;unsigned audit=0;bool failed=false;};
+RecordRepeatCounts recordRepeatCounts;
+void printRecordRepeat() {
+    const auto& c=recordRepeatCounts;
+    if(recordRepeatMode!=1)return;
+    std::fprintf(stderr,"[RecordRepeat] active=%d repeats=%llu anchors=%llu declined=%llu audits=%llu agreed=%llu streamInvalidated=%llu mismatches=%llu\n",
+        int(!c.failed),static_cast<unsigned long long>(c.repeats),static_cast<unsigned long long>(c.anchors),
+        static_cast<unsigned long long>(c.declined),static_cast<unsigned long long>(c.audits),
+        static_cast<unsigned long long>(c.agreed),static_cast<unsigned long long>(c.streamInvalidated),
+        static_cast<unsigned long long>(c.mismatches));
+}
+// DARK_DRAW_PIN_CHECK=1: before a part is published, confirm that everything
+// its world draws refer to without owning has its owner in this epoch's set
+// or among the geometry cache's pins of this epoch.
+const bool drawPinCheck=[] {const char* value=std::getenv("DARK_DRAW_PIN_CHECK");return value && *value=='1';}();
+struct DrawPinCheckCounts {uint64_t parts=0,draws=0,references=0,owning=0,unpinned=0;};
+DrawPinCheckCounts drawPinCheckCounts;
+void printFramePins();
+void printDrawPinCheck() {
+    const auto& c=drawPinCheckCounts;
+    std::fprintf(stderr,"[DrawPinCheck] parts=%llu draws=%llu references=%llu owning=%llu unpinned=%llu\n",
+        static_cast<unsigned long long>(c.parts),static_cast<unsigned long long>(c.draws),
+        static_cast<unsigned long long>(c.references),static_cast<unsigned long long>(c.owning),
+        static_cast<unsigned long long>(c.unpinned));
+}
+uint64_t worldQueued=0; // Protected by queueMutex, alongside pending commands.
+std::atomic<uint64_t> worldVertexBudgetDrops{},worldCommandBudgetDrops{};
 std::atomic<uint64_t> worldImageBudgetDrops{},streamedParts{};
 struct QueueFrameCounts {
     size_t worldDraws=0, commandDrops=0, vertexDrops=0, clearDrops=0, resolveDrops=0, guiDrops=0;
@@ -228,12 +294,47 @@ struct QueueFrameCounts {
     std::array<size_t,5> passes{};
 };
 QueueFrameCounts pendingCounts;
+// Startup-only opt-in; reads/writes below hold queueMutex. Disabled runs branch
+// only at publication, never in a per-draw timer/counter path.
+bool frameTimelineEnabled=false;
+PreviewFrameDiagnostics pendingTimeline;
+Detail::PreviewProducerClock producerTimelineClock;
+uint32_t timelinePartThread=0;
+int64_t previewTimelineNowNs() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+uint64_t previewTimelineFileTime(FILETIME time) noexcept {return uint64_t(time.dwHighDateTime)<<32|time.dwLowDateTime;}
+// GetThreadTimes advances in scheduler ticks (15.6 ms), too coarse for one
+// frame. The thread's cycle count is exact; convert it with the time-stamp
+// counter rate measured against the steady clock over the first second.
+double previewTimelineCyclesPer100ns(int64_t wallNs) noexcept {
+    static std::atomic<double> rate{0};
+    static const uint64_t startCycles=__rdtsc();
+    static const int64_t startNs=wallNs;
+    if(const double known=rate.load(std::memory_order_relaxed);known>0)return known;
+    const uint64_t cycles=__rdtsc();
+    if(wallNs-startNs<1'000'000'000 || cycles<=startCycles)return 0;
+    const double measured=double(cycles-startCycles)/(double(wallNs-startNs)/100.0);
+    rate.store(measured,std::memory_order_relaxed);
+    return measured;
+}
+Detail::PreviewProducerBoundary previewTimelineBoundary() noexcept {
+    FILETIME creation{},exit{},kernel{},user{};
+    const bool times=GetThreadTimes(GetCurrentThread(),&creation,&exit,&kernel,&user)!=FALSE;
+    ULONG64 cycles=0;
+    const bool counted=QueryThreadCycleTime(GetCurrentThread(),&cycles)!=FALSE;
+    const int64_t wallNs=previewTimelineNowNs();
+    const double rate=previewTimelineCyclesPer100ns(wallNs);
+    const bool valid=times && counted && rate>0;
+    return {GetCurrentThreadId(),previewTimelineFileTime(creation),
+        valid?uint64_t(double(cycles)/rate):0,wallNs,valid};
+}
 std::atomic<size_t> queueHighWater{0}, oversizedFrames{0};
 unsigned queueFrameReports=0;
-void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last,PreviewCaptureBoundary* boundary=nullptr);
+void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last);
 bool liveStreaming() {return frameBackpressure && streamLargeFrames;}
 bool reservePreviewCommand(std::unique_lock<std::mutex>& lock) {
-    ensureFrameLifecycle();
     if(liveStreaming() && pending.size()>=livePartCommands)publishPreviewPart(lock,false);
     return pending.size()<4096;
 }
@@ -294,14 +395,36 @@ size_t textureBytes = 0;
 size_t pendingVideoBytes = 0;
 // Keep the faulting instructions inside a call covered by the SEH scope.
 // Clang may lower an intrinsic memcpy in __try to unprotected inline loads.
-#if !defined(__APPLE__)
 __declspec(noinline) void copyEngineBytes(void* output,const void* input,size_t size) {
+    // Draw validation mostly reads scalar words and short register groups.
+    // Keep their loads in this SEH-covered call, but avoid the CRT memcpy
+    // dispatcher for every word. The two end copies stay inside the requested
+    // range, including unaligned reads next to an inaccessible page.
+    auto* destination=static_cast<uint8_t*>(output);
+    const auto* source=static_cast<const uint8_t*>(input);
+    if(size<=32) {
+        if(size>=16) {
+            std::memcpy(destination,source,16);
+            std::memcpy(destination+size-16,source+size-16,16);
+        } else if(size>=8) {
+            std::memcpy(destination,source,8);
+            std::memcpy(destination+size-8,source+size-8,8);
+        } else if(size>=4) {
+            std::memcpy(destination,source,4);
+            std::memcpy(destination+size-4,source+size-4,4);
+        } else if(size>=2) {
+            std::memcpy(destination,source,2);
+            std::memcpy(destination+size-2,source+size-2,2);
+        } else if(size) {
+            *destination=*source;
+        }
+        return;
+    }
     std::memcpy(output,input,size);
 }
 __declspec(noinline) bool equalEngineBytes(const void* expected,const void* input,size_t size) {
     return std::memcmp(expected,input,size)==0;
 }
-#endif
 }
 
 PromptRenderContext currentPromptRenderContext() noexcept { return promptRenderContext; }
@@ -320,23 +443,23 @@ void resetQueuedPromptContexts(uint8_t* base, uint32_t manager) noexcept {
                 if (!candidate.base) { frame = &candidate; break; }
         }
         if (!frame) return;
-        frame->gameplayDraws.clear();
-        frame->subtitleDraws.clear();
+        clearPromptContextSets(*frame);
         frame->base = base;
         frame->manager = manager;
         frame->generation = promptContextGeneration < UINT64_MAX ? ++promptContextGeneration : 0;
+        promptContextEpoch.fetch_add(1);
     } catch (...) {}
 }
 void retireQueuedPromptContexts() noexcept {
     try {
         std::lock_guard lock(promptContextMutex);
         for (auto& frame : promptContextFrames) {
-            frame.gameplayDraws.clear();
-            frame.subtitleDraws.clear();
+            clearPromptContextSets(frame);
             frame.base = nullptr;
             frame.manager = 0;
             frame.generation = 0;
         }
+        promptContextEpoch.fetch_add(1);
     } catch (...) {}
 }
 void retireQueuedPromptContexts(uint8_t* base, uint32_t manager) noexcept {
@@ -344,19 +467,25 @@ void retireQueuedPromptContexts(uint8_t* base, uint32_t manager) noexcept {
     try {
         std::lock_guard lock(promptContextMutex);
         if (auto* frame = findPromptContextFrame(base, manager)) {
-            frame->gameplayDraws.clear();
-            frame->subtitleDraws.clear();
+            clearPromptContextSets(*frame);
             frame->base = nullptr;
             frame->manager = 0;
             frame->generation = 0;
+            promptContextEpoch.fetch_add(1);
         }
     } catch (...) {}
 }
 uint64_t queuedPromptGeneration(uint8_t* base, uint32_t manager) noexcept {
     if (!base || !manager) return 0;
+    struct Cached { uint64_t epoch = 0; uint8_t* base = nullptr; uint32_t manager = 0; uint64_t generation = 0; };
+    thread_local Cached cached;
+    if (cached.base == base && cached.manager == manager && cached.epoch == promptContextEpoch.load())
+        return cached.generation;
     try {
         std::lock_guard lock(promptContextMutex);
-        if (const auto* frame = findPromptContextFrame(base, manager)) return frame->generation;
+        const auto* frame = findPromptContextFrame(base, manager);
+        cached = {promptContextEpoch.load(), base, manager, frame ? frame->generation : 0};
+        return cached.generation;
     } catch (...) {}
     return 0;
 }
@@ -365,11 +494,12 @@ void forgetQueuedPromptContext(uint8_t* base, uint32_t manager, uint32_t draw) n
 }
 void forgetQueuedPromptContext(uint8_t* base, uint32_t manager, uint32_t draw, uint64_t generation) noexcept {
     if (!base || !manager || !draw || !generation) return;
+    if (!promptContextTracked.load()) return;
     try {
         std::lock_guard lock(promptContextMutex);
         if (auto* frame = findPromptContextFrame(base, manager); frame && frame->generation == generation) {
-            frame->gameplayDraws.erase(draw);
-            frame->subtitleDraws.erase(draw);
+            const auto removed = uint32_t(frame->gameplayDraws.erase(draw) + frame->subtitleDraws.erase(draw));
+            if (removed) promptContextTracked.fetch_sub(removed);
         }
     } catch (...) {}
 }
@@ -378,13 +508,14 @@ void recordQueuedPromptContext(uint8_t* base, uint32_t manager, uint32_t draw, P
 }
 void recordQueuedPromptContext(uint8_t* base, uint32_t manager, uint32_t draw, PromptRenderContext context, uint64_t generation) noexcept {
     if (!base || !manager || !draw || (draw & 3) || !generation) return;
+    if (context != PromptRenderContext::Gameplay && !promptContextTracked.load()) return;
     try {
         std::lock_guard lock(promptContextMutex);
         if (auto* frame = findPromptContextFrame(base, manager); frame && frame->generation == generation) {
             // Clear first, including Menu and failed/overflowed replacements.
-            frame->gameplayDraws.erase(draw);
-            if (frame->generation && context == PromptRenderContext::Gameplay && frame->gameplayDraws.size() < promptDrawLimit)
-                frame->gameplayDraws.insert(draw);
+            if (frame->gameplayDraws.erase(draw)) promptContextTracked.fetch_sub(1);
+            if (frame->generation && context == PromptRenderContext::Gameplay && frame->gameplayDraws.size() < promptDrawLimit &&
+                frame->gameplayDraws.insert(draw).second) promptContextTracked.fetch_add(1);
         }
     } catch (...) {}
 }
@@ -393,6 +524,7 @@ PromptRenderContext queuedPromptContext(uint8_t* base, uint32_t manager, uint32_
 }
 PromptRenderContext queuedPromptContext(uint8_t* base, uint32_t manager, uint32_t draw, uint64_t generation) noexcept {
     if (!base || !manager || !draw || (draw & 3) || !generation) return PromptRenderContext::Menu;
+    if (!promptContextTracked.load()) return PromptRenderContext::Menu;
     try {
         std::lock_guard lock(promptContextMutex);
         if (const auto* frame = findPromptContextFrame(base, manager); frame && frame->generation == generation && frame->gameplayDraws.contains(draw))
@@ -408,17 +540,19 @@ bool setSubtitleRenderContext(bool subtitle) noexcept {
 void recordQueuedSubtitleContext(uint8_t* base, uint32_t manager, uint32_t draw,
                                  bool subtitle, uint64_t generation) noexcept {
     if (!base || !manager || !draw || (draw & 3) || !generation) return;
+    if (!subtitle && !promptContextTracked.load()) return;
     try {
         std::lock_guard lock(promptContextMutex);
         if (auto* frame = findPromptContextFrame(base, manager); frame && frame->generation == generation) {
-            frame->subtitleDraws.erase(draw);
-            if (subtitle && frame->subtitleDraws.size() < promptDrawLimit)
-                frame->subtitleDraws.insert(draw);
+            if (frame->subtitleDraws.erase(draw)) promptContextTracked.fetch_sub(1);
+            if (subtitle && frame->subtitleDraws.size() < promptDrawLimit && frame->subtitleDraws.insert(draw).second)
+                promptContextTracked.fetch_add(1);
         }
     } catch (...) {}
 }
 bool queuedSubtitleContext(uint8_t* base, uint32_t manager, uint32_t draw, uint64_t generation) noexcept {
     if (!base || !manager || !draw || (draw & 3) || !generation) return false;
+    if (!promptContextTracked.load()) return false;
     try {
         std::lock_guard lock(promptContextMutex);
         if (const auto* frame = findPromptContextFrame(base, manager);
@@ -427,177 +561,15 @@ bool queuedSubtitleContext(uint8_t* base, uint32_t manager, uint32_t draw, uint6
     return false;
 }
 
-PreviewCaptureScope::PreviewCaptureScope(bool enabled, FrameIntegrityReason unresolved,RenderFrameWitness::SourceSpec spec) : reason_(unresolved) {
-    if(captureAdmissionClosed.load(std::memory_order_acquire)){captureAllowed_=false;return;}
-    if(!enabled||!active)return;
-    const bool witness=RenderFrameWitness::enabled();
-    if(!witness) {
-#if defined(__APPLE__)
-        DarkRecomp::MacThreadDiagnostics::observeWorldCaptureProducer();
-#endif
-        if(!integrityCollectionEpoch())return;
-    }
-    std::optional<RenderFrameWitness::Detail::ApiState> preserve;
-    if(witness)preserve.emplace(); // Includes admission mutex and first observer TLS.
-    std::lock_guard lock(queueMutex);
-    // Recheck even when collection was disabled after a concurrent cut.
-    if(captureClose.closed){captureAllowed_=false;return;}
-#if defined(__APPLE__)
-    if(witness)DarkRecomp::MacThreadDiagnostics::observeWorldCaptureProducer();
-#endif
-    if(!integrityCollectionEpoch())return;
-    if(witness){admitCapture(captureClose.sourceScopes);admission_=true;}
-    const auto renderSource=witness?RenderFrameWitness::source(
-        spec.context?spec.context:currentContext,spec.base,spec.device,spec.kind):RenderFrameWitness::Source{};
-    ensureFrameIntegrity();
-    notePendingContentMutation();
-    if(witness) {
-        ensureRenderSemanticLifecycle();const auto proof=pendingIntegrity.snapshot();
-        pendingRenderWitness.start(renderIntent_,renderSource,proof.epoch,proof.frameId);
-    }
-    ticket_ = pendingIntegrity.start();
-}
-PreviewCaptureScope::~PreviewCaptureScope() noexcept { finish(); }
-void PreviewCaptureScope::accepted(bool equivalentFallback) noexcept {
-    if (terminalUnsafe_) return;
-    if (acceptedOutputs_++) { unknown(FrameIntegrityReason::invalidState); return; }
-    outcome_ = equivalentFallback ? FrameIntegrityOutcome::fallback : FrameIntegrityOutcome::accepted;
-    reason_ = FrameIntegrityReason::none;
-}
-void PreviewCaptureScope::empty() noexcept {
-    if (terminalUnsafe_) return;
-    if (acceptedOutputs_) { unknown(FrameIntegrityReason::invalidState); return; }
-    outcome_ = FrameIntegrityOutcome::safeEmpty; reason_ = FrameIntegrityReason::none;
-}
-void PreviewCaptureScope::rejected(FrameIntegrityReason reason) noexcept {
-    if (terminalUnsafe_) return;
-    terminalUnsafe_ = true;
-    outcome_ = FrameIntegrityOutcome::rejected; reason_ = reason;
-}
-void PreviewCaptureScope::unknown(FrameIntegrityReason reason) noexcept {
-    if (terminalUnsafe_) return;
-    terminalUnsafe_ = true;
-    outcome_ = FrameIntegrityOutcome::unknown; reason_ = reason;
-}
-void PreviewCaptureScope::finish() noexcept {
-    if (!ticket_&&!renderIntent_.active&&!admission_) return;
-    try {
-        std::optional<RenderFrameWitness::Detail::ApiState> preserve;
-        if(admission_)preserve.emplace();
-        std::lock_guard lock(queueMutex);
-        ensureFrameIntegrity();
-        notePendingContentMutation();
-        if(ticket_)pendingIntegrity.finish(ticket_, outcome_, reason_);
-        if(renderIntent_.active)pendingRenderWitness.finish(renderIntent_,outcome_);
-        if(admission_){--captureClose.sourceScopes;admission_=false;}
-    } catch (...) { std::terminate(); }
-}
-RenderFrameWitness::Command PreviewCaptureScope::commandWitness() noexcept {
-    if(!RenderFrameWitness::enabled())return {};
-    const auto& s=renderIntent_.source;
-    return pendingRenderWitness.command(renderIntent_,RenderFrameWitness::source(currentContext,
-        reinterpret_cast<const uint8_t*>(s.owner.base),s.owner.device,s.kind));
-}
-
-PreviewVideoCaptureScope::PreviewVideoCaptureScope(uint8_t* base) {
-    if(!RenderFrameWitness::enabled())return;
-    RenderFrameWitness::Detail::ApiState preserve;
-    std::lock_guard lock(queueMutex);
-    if(captureClose.closed){allowed_=false;return;}
-    admitCapture(captureClose.videoScopes);admitted_=true;
-    if(!frameLifecycleSource().enabled())return;
-    const auto source=RenderFrameWitness::source(currentContext,base,0,RenderFrameWitness::Kind::video);
-    ensureFrameIntegrity();notePendingContentMutation();
-    ensureRenderSemanticLifecycle();const auto proof=pendingIntegrity.snapshot();
-    pendingRenderWitness.start(intent_,source,proof.epoch,proof.frameId,true);
-}
-PreviewVideoCaptureScope::~PreviewVideoCaptureScope() noexcept {
-    if(!allowed_||(!frameLifecycleSource().enabled()&&!intent_.active&&!admitted_))return;
-    std::optional<RenderFrameWitness::Detail::ApiState> preserve;
-    if(admitted_)preserve.emplace();
-    std::lock_guard lock(queueMutex);
-    notePendingContentMutation();
-    if(frameLifecycleSource().enabled()){ensureFrameLifecycle();pendingLifecycle.noteVideo(known_);}
-    if(intent_.active) {
-        pendingRenderWitness.finish(intent_,FrameIntegrityOutcome::safeEmpty);
-        ensureRenderSemanticLifecycle();pendingRenderSemanticLifecycle.noteVideo(known_);
-    }
-    if(admitted_)--captureClose.videoScopes;
-}
-
-bool requestPreviewCaptureClose() noexcept {
-    if(!RenderFrameWitness::enabled()||!integrityCollectionEpoch()||!active)return false;
-    RenderFrameWitness::Detail::ApiState preserve;
-    std::lock_guard lock(queueMutex);
-    if(!captureClose.requested)notePendingContentMutation();
-    captureClose.supported=true;captureClose.requested=true;
-    return true;
-}
-PreviewCaptureCloseSnapshot previewCaptureCloseStatus() noexcept {
-    if(!RenderFrameWitness::enabled())return {};
-    RenderFrameWitness::Detail::ApiState preserve;
-    std::lock_guard lock(queueMutex);return captureClose;
-}
-PreviewCaptureBoundary::PreviewCaptureBoundary(PreviewCaptureBoundaryKind kind,bool collect) noexcept : kind_(kind) {
-    if(captureAdmissionClosed.load(std::memory_order_acquire)){captureAllowed_=false;return;}
-    if(!RenderFrameWitness::enabled()||!active||!collect)return;
-    RenderFrameWitness::Detail::ApiState preserve;
-    std::lock_guard lock(queueMutex);
-    if(captureClose.closed){captureAllowed_=false;return;}
-    if(!integrityCollectionEpoch())return;
-    admitCapture(captureClose.boundaryScopes);admitted_=true;
-}
-PreviewCaptureBoundary::~PreviewCaptureBoundary() noexcept {
-    if(admitted_)finish(nullptr,false,false);
-}
-void PreviewCaptureBoundary::returned(const RenderFrameWitness::BodyReceipt& body,bool published) noexcept {
-    finish(&body,published,true);
-}
-void PreviewCaptureBoundary::returned() noexcept {finish(nullptr,false,true);}
-void PreviewCaptureBoundary::finish(const RenderFrameWitness::BodyReceipt* body,bool published,bool normal) noexcept {
-    if(!admitted_)return;
-    RenderFrameWitness::Detail::ApiState preserve;
-    std::lock_guard lock(queueMutex);
-    admitted_=false;--captureClose.boundaryScopes;
-    // A published body is immutable BEFORE this lock can close admission.
-    // Deferral is not failure: a newer intent/body needs its own real boundary.
-    const bool sdk=kind_==PreviewCaptureBoundaryKind::originalSdk;
-    const bool bodyMatches=!sdk||(body&&published&&body->tailPublished&&body->normalReturn&&body->returnKnown&&
-        body->terminal.sourceEpoch==epoch_&&body->terminal.sourceFrameId==frame_&&
-        body->terminal.intervalOccurrence==part_.intervalOccurrence&&
-        body->terminal.swapOccurrence==part_.terminalSwapOccurrence&&
-        RenderFrameWitness::sameOwner(body->terminal.owner,part_.owner));
-    if(sdk&&normal&&tail_&&!published)captureClose.failureReasons|=2;
-    if(!captureClose.requested||captureClose.closed||!normal||!tail_||!bodyMatches||
-       captureClose.failureReasons||captureClose.sourceScopes||captureClose.videoScopes||captureClose.boundaryScopes||
-       !epoch_||epoch_!=integrityCollectionEpoch()||frame_!=frames.load(std::memory_order_relaxed)||
-       pendingContentGeneration.exhausted||generation_!=pendingContentGeneration.value||
-       !pending.empty()||!pendingFirst||pendingIntegrity.snapshot().counts.outstanding)return;
-    captureClose.closed=true;captureClose.boundaryKind=kind_;
-    captureClose.finalEpoch=epoch_;captureClose.finalFrameId=frame_;
-    captureClose.finalSwapOccurrence=part_.terminalSwapOccurrence;captureClose.finalBodyPublished=sdk&&published;
-    captureAdmissionClosed.store(true,std::memory_order_release);
-}
-struct PreviewCaptureBoundaryAccess {
-    static void bind(PreviewCaptureBoundary* boundary) noexcept {
-        if(!boundary||!boundary->admitted_)return;
-        boundary->tail_=true;boundary->epoch_=readyPart.integrity.proof.epoch;
-        boundary->frame_=readyPart.integrity.proof.frameId;
-        boundary->generation_=pendingContentGeneration.value;boundary->part_=readyPart.renderWitness;
-    }
-};
-
 bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size) {
     if (!base || !output || !address || address >= 0x100000000ull || size > 0x100000000ull-address) return false;
+#ifndef _WIN32
+    return posixSafeCopy(output,base+address,size);
+#else
     // The AOT engine shares this process. Avoid a kernel transition for each
     // small draw-state read while still rejecting inaccessible/decommitted
     // ranges, including a decommit that races the copy. Callers publish only
     // complete snapshots and keep their existing source-stability checks.
-#if defined(__APPLE__)
-    const bool success=readGuestMac(base,address,output,size);
-    if(!success)renderMemoryFaults.fetch_add(1,std::memory_order_relaxed);
-    return success;
-#else
     __try {
         copyEngineBytes(output,base+address,size);
         return true;
@@ -609,10 +581,40 @@ bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size
     }
 #endif
 }
+bool copyRenderMemoryBatch(uint8_t* base,std::span<const RenderMemoryRead> reads) {
+    if(reads.size()>maxRenderMemoryBatchReads)return false;
+#ifndef _WIN32
+    for(const auto& read:reads)
+        if(!copyRenderMemory(base,read.address,read.output,read.size))return false;
+    return true;
+#else
+    // A fault must retain the failing request's diagnostic attribution. Keep
+    // that request visible to the handler while the copy remains noinline,
+    // so Clang cannot move faulting loads outside the protected call.
+    const RenderMemoryRead* volatile activeRead=nullptr;
+    __try {
+        for(size_t index=0;index<reads.size();++index) {
+            const auto& read=reads[index];
+            if(!base || !read.output || !read.address || read.address>=0x100000000ull ||
+               read.size>0x100000000ull-read.address)return false;
+            activeRead=&read;
+            copyEngineBytes(read.output,base+read.address,read.size);
+        }
+        return true;
+    } __except(GetExceptionCode()==EXCEPTION_ACCESS_VIOLATION || GetExceptionCode()==EXCEPTION_IN_PAGE_ERROR
+               ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        if(renderMemoryFaults.fetch_add(1,std::memory_order_relaxed)<4) {
+            const auto* read=activeRead;
+            std::fprintf(stderr,"[RenderMemoryFault] source=%08llX bytes=%zu\n",read->address,read->size);
+        }
+        return false;
+    }
+#endif
+}
 bool equalRenderMemory(uint8_t* base,uint64_t address,const void* expected,size_t size) {
     if(!base || !expected || !address || address>=0x100000000ull || size>0x100000000ull-address)return false;
-#if defined(__APPLE__)
-    return equalGuestMac(base,address,expected,size);
+#ifndef _WIN32
+    return posixSafeEqual(expected,base+address,size);
 #else
     __try {
         return equalEngineBytes(expected,base+address,size);
@@ -731,7 +733,7 @@ const char* decodeAlphaImage(uint8_t* base, uint32_t image, AlphaImage& result) 
     return decodePlane(base, image, 0x40000, 1, result);
 }
 
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool retainOriginal=true);
+static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result);
 const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) {
     uint8_t header[48], stream[16];
     if (!copyRenderMemory(base, image, header, sizeof(header))) return "unreadable color CImage";
@@ -759,7 +761,7 @@ const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) 
     if (!copyRenderMemory(base, allocation + offset, blocks.data(), blocks.size())) return "unreadable compressed pixels";
     return decodeColorBlocks(blocks,width,height,codec,result);
 }
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool retainOriginal) {
+static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result) {
     const uint32_t blockSize=codec==0?8:16,blocksX=(width+3)/4,blocksY=(height+3)/4;
     if((codec!=0 && codec!=4) || blocks.size()!=uint64_t(blocksX)*blocksY*blockSize)return "invalid block image size";
     auto le32=[](const uint8_t* p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;};
@@ -820,16 +822,6 @@ static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t
     }
     return true;
     }))return "block image decode failed";
-#if defined(__APPLE__)
-    if(retainOriginal)try {
-        OriginalBCTextureBuilder original;
-        original.texture.format=codec==0?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
-        original.texture.width=width;original.texture.height=height;original.texture.levels.resize(1);
-        if(original.append(0,blocks))decoded.originalBC.value=original.finish();
-    } catch(...) { /* Optional original blocks never change RGBA acceptance. */ }
-#else
-    (void)retainOriginal;
-#endif
     result = std::move(decoded);
     return nullptr;
 }
@@ -846,15 +838,6 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
     if(firstMip>lastMip)return "resident mip range exceeds resource";
     ColorImage image;image.width=baseWidth;image.height=baseHeight;image.authoredMips=true;
     image.firstMip=firstMip;image.mips.resize(lastMip);
-    std::optional<OriginalBCTextureBuilder> original;
-#if defined(__APPLE__)
-    if((format==18||format==20)&&originalBCIdentitySelectors(swizzle))try {
-        original.emplace();original->texture.format=format==18?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
-        original->texture.width=baseWidth;original->texture.height=baseHeight;
-        original->texture.faces=((fetch[5]>>9)&3)==3?6:1;
-        original->texture.firstMip=firstMip;original->texture.levels.resize(lastMip+1);
-    } catch(...) {original.reset();}
-#endif
     for(unsigned mip=firstMip;mip<=lastMip;++mip) {
         TextureMipLayout layout;
         if(const auto error=getTextureMipLayout(fetch,0,mip,layout))return error;
@@ -909,7 +892,6 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
                     linear[(size_t(y)*bw+x)*bytes+lane]=input[swapped-alignedOffset];
                 }
             }
-            if(original&&!original->append(mip,linear))original.reset();
             ColorImage decoded;
             if(format==2) {
                 decoded.width=width;decoded.height=height;decoded.sourceCodec=2;decoded.pixels.resize(size_t(width)*height*4);
@@ -944,7 +926,7 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
                     }
                 }
             } else if(compressed) {
-                if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded,false))return error;
+                if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded))return error;
             } else {decoded.width=width;decoded.height=height;decoded.sourceCodec=format;decoded.pixels=linear;}
             // The original resource's component selectors include constants0/1.
             for(size_t i=0;i<decoded.pixels.size();i+=4) {
@@ -961,7 +943,6 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
         image.faces=faces;
         if(!mip)image.pixels=std::move(combined);else image.mips[mip-1]=std::move(combined);
     }
-    if(original)image.originalBC.value=original->finish();
     result=std::move(image);return nullptr;
 }
 
@@ -983,10 +964,6 @@ const char* decodeVideoFrame(uint8_t* base, uint32_t frame, VideoFrame& result) 
 
 void previewObserveVideo(uint8_t* base, uint32_t container, uint32_t localId) {
     if (!active || localId % 3 != 2) return;
-    // Every attempted original video selection contributes evidence, including
-    // decode failures/cache hits. Invalid owner state is explicitly unknown.
-    PreviewVideoCaptureScope evidence{base};
-    if(!evidence.captureAllowed())return;
     uint8_t header[64], array[28], video[136];
     if (!copyRenderMemory(base, container, header, sizeof(header))) return;
     // Retail WMV and Theora containers select the same owned Y/VU frame
@@ -1004,11 +981,8 @@ void previewObserveVideo(uint8_t* base, uint32_t container, uint32_t localId) {
     std::array<uint8_t, 8> timestamp;
     if (!frame || !u16(video + 126) || !u16(video + 128) ||
         !copyRenderMemory(base, frame, timestamp.data(), timestamp.size())) return;
-    evidence.known();
     {
         std::lock_guard lock(queueMutex);
-        if (frameLifecycleSource().enabled() && !videoProvenance.observe({owner, ownerType, key}))
-            evidence.known(false);
         if (auto it = videos.find(key); it != videos.end() && it->second.owner == owner &&
             it->second.frame == frame && it->second.ownerType == ownerType && it->second.timestamp == timestamp) return;
     }
@@ -1024,16 +998,24 @@ void previewObserveVideo(uint8_t* base, uint32_t container, uint32_t localId) {
 }
 
 void enableEnginePreview() { active = true; }
-bool enginePreviewEnabled() { return active.load(std::memory_order_relaxed)&&!captureAdmissionClosed.load(std::memory_order_acquire); }
+bool enginePreviewEnabled() { return active.load(std::memory_order_relaxed); }
+bool previewMotionBlurEnabled() {
+    auto value=frameMotionBlur.load(std::memory_order_acquire);
+    if(value<0) {
+        const int requested=graphicsSettings().motionBlur?1:0;
+        if(frameMotionBlur.compare_exchange_strong(value,requested,std::memory_order_acq_rel))value=requested;
+    }
+    return value!=0;
+}
 void previewPrepareTexture(uint32_t id) {
     if (!active || !id) return;
     std::lock_guard lock(queueMutex);
     alphaColors.erase(id);
     if (auto it = textures.find(id); it != textures.end()) {
-        textureBytes -= it->second->pixels.size(); textures.erase(it);
+        textureBytes -= it->second->pixels.size(); textures.erase(it);bumpColorId(id);
     }
     if (auto it = colorTextures.find(id); it != colorTextures.end()) {
-        colorBytes -= it->second.image->bytes(); colorTextures.erase(it);
+        colorBytes -= it->second.image->bytes(); bumpColorId(it->first);colorTextures.erase(it);
     }
 }
 std::shared_ptr<const ColorImage> previewCapturedTexture(uint32_t id,uint32_t resource) {
@@ -1041,13 +1023,18 @@ std::shared_ptr<const ColorImage> previewCapturedTexture(uint32_t id,uint32_t re
     const auto it=colorTextures.find(id);
     return it!=colorTextures.end() && it->second.resource==resource?it->second.image:nullptr;
 }
+void previewTouchTextureGeneration(uint32_t id) {
+    if (!active || !id) return;
+    std::lock_guard lock(queueMutex);
+    bumpColorId(id);
+}
 void previewPublishTexture(uint32_t id,uint32_t resource,std::shared_ptr<const ColorImage> image) {
     if(!active || !id || !resource || !image || !image->valid())return;
     std::lock_guard lock(queueMutex);
     if(image->bytes()>colorBudget)return;
-    if(auto it=colorTextures.find(id);it!=colorTextures.end()) {colorBytes-=it->second.image->bytes();colorTextures.erase(it);}
+    if(auto it=colorTextures.find(id);it!=colorTextures.end()) {colorBytes-=it->second.image->bytes();bumpColorId(it->first);colorTextures.erase(it);}
     if (!makeColorCacheRoom(image->bytes())) return;
-    colorBytes+=image->bytes();colorTextures[id]={image,++colorUse,resource};++colorImages;
+    colorBytes+=image->bytes();colorTextures[id]={image,++colorUse,resource};bumpColorId(id);++colorImages;
     if(image->authoredMips && !image->firstMip) {
         if(texturePreloads.size()==texturePreloadLimit) {
             texturePreloads.pop_front();++texturePreloadCounts.overflow;
@@ -1074,8 +1061,8 @@ PreviewTexturePreloadCounters previewTexturePreloadCounters() {
 }
 std::shared_ptr<const ColorImage> promptReplacementFor(uint32_t textureId,
     const std::shared_ptr<const ColorImage>& image, PromptRenderSource source, PromptRenderContext context) {
-    const auto nativeSource = source == PromptRenderSource::Controller ?
-        Prompts::Source::Controller : Prompts::Source::KeyboardMouse;
+    const auto nativeSource = source == PromptRenderSource::KeyboardMouse ? Prompts::Source::KeyboardMouse :
+        source == PromptRenderSource::PlayStation ? Prompts::Source::PlayStation : Prompts::Source::Controller;
     const auto nativeContext = context == PromptRenderContext::Gameplay ?
         Prompts::Context::Gameplay : Prompts::Context::Menu;
     return Prompts::replacementFor(textureId, image, nativeSource, nativeContext);
@@ -1083,8 +1070,8 @@ std::shared_ptr<const ColorImage> promptReplacementFor(uint32_t textureId,
 std::shared_ptr<const ColorImage> promptReplacementForUv(uint32_t textureId,
     const std::shared_ptr<const ColorImage>& image, PromptRenderSource source, PromptRenderContext context,
     float u0, float v0, float u1, float v1) {
-    const auto nativeSource = source == PromptRenderSource::Controller ?
-        Prompts::Source::Controller : Prompts::Source::KeyboardMouse;
+    const auto nativeSource = source == PromptRenderSource::KeyboardMouse ? Prompts::Source::KeyboardMouse :
+        source == PromptRenderSource::PlayStation ? Prompts::Source::PlayStation : Prompts::Source::Controller;
     const auto nativeContext = context == PromptRenderContext::Gameplay ?
         Prompts::Context::Gameplay : Prompts::Context::Menu;
     return Prompts::replacementForUv(textureId, image, nativeSource, nativeContext, u0, v0, u1, v1);
@@ -1159,10 +1146,10 @@ void previewObserveImage(uint8_t* base, uint32_t address, uint32_t id, uint32_t 
         color->promptOrigin = scopedOrigin;
         std::lock_guard lock(queueMutex);
         if (auto it = colorTextures.find(id); it != colorTextures.end()) {
-            colorBytes -= it->second.image->bytes(); colorTextures.erase(it);
+            colorBytes -= it->second.image->bytes(); bumpColorId(it->first);colorTextures.erase(it);
         }
         if (!makeColorCacheRoom(color->bytes())) { ++rejectedImages; return; }
-        colorBytes += color->bytes(); colorTextures[id] = {color, ++colorUse}; ++colorImages;
+        colorBytes += color->bytes(); colorTextures[id] = {color, ++colorUse};bumpColorId(id); ++colorImages;
         if (TextureUploadTraceEnabled())
             std::printf("[EnginePreview] Copied original color texture id=%u size=%ux%u codec=%u\n",
                         id, color->width, color->height, color->sourceCodec);
@@ -1171,7 +1158,7 @@ void previewObserveImage(uint8_t* base, uint32_t address, uint32_t id, uint32_t 
     std::lock_guard lock(queueMutex);
     if (textureBytes + image->pixels.size() > 32 * 1024 * 1024) { ++rejectedImages; return; }
     if (auto it = textures.find(id); it != textures.end()) textureBytes -= it->second->pixels.size();
-    textureBytes += image->pixels.size(); textures[id] = image; alphaColors.erase(id); ++images;
+    textureBytes += image->pixels.size(); textures[id] = image; alphaColors.erase(id);bumpColorId(id); ++images;
     if (TextureUploadTraceEnabled())
         std::printf("[EnginePreview] Copied original alpha texture id=%u size=%ux%u\n", id, image->width, image->height);
 }
@@ -1263,20 +1250,15 @@ const char* decodeUploadImage(uint8_t* base,uint32_t address,uint32_t pixels,Col
     }
     result=std::move(image);return nullptr;
 }
-static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles, PreviewCaptureScope* source = nullptr) {
+static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles) {
     if (!active || worldActive) return false;
-    PreviewCaptureScope ownSource(source == nullptr,FrameIntegrityReason::capture,{currentContext,base,0,RenderFrameWitness::Kind::legacyGui});
-    auto& capture = source ? *source : ownSource;
-    if(!capture.captureAllowed())return false;
     ++observed;
     // 65535 describes a list of child requests. Original recursion reaches
     // these wrappers again; the parent must not duplicate its child meshes.
-    if (triangles == 65535 || !triangles) { capture.empty(); return false; }
-    if (!indices) { capture.rejected(FrameIntegrityReason::missingInput); return false; }
+    if (triangles == 65535 || !triangles || !indices) return false;
     uint8_t attributes[160], projection[64], model[64], viewport[16];
     uint32_t matrixBase = 0, matrixIndex = 0, descriptor = 0, vbId = 0;
-    auto reject = [&](unsigned reason) { ++unsupported; ++rejectionReasons[reason];
-        capture.rejected(reason == 9 ? FrameIntegrityReason::budget : FrameIntegrityReason::capture); return false; };
+    auto reject = [&](unsigned reason) { ++unsupported; ++rejectionReasons[reason]; return false; };
     if (!copyRenderMemory(base, context + 16896, attributes, sizeof(attributes)) ||
         !copyRenderMemory(base, context + 17088, projection, sizeof(projection)) ||
         !copyRenderMemory(base, context + 17152, viewport, sizeof(viewport)) ||
@@ -1359,11 +1341,6 @@ static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles,
     mesh.opaque = opaqueMaterial;
     mesh.subtitle = currentSubtitleRenderContext();
     std::unique_lock lock(queueMutex);
-    ensureFrameLifecycle();
-    if (video && frameLifecycleSource().enabled()) {
-        notePendingContentMutation();pendingLifecycle.noteVideo();
-        if(RenderFrameWitness::enabled())pendingRenderSemanticLifecycle.noteVideo();
-    }
     const size_t videoBytes = video ? video->luma.size() + video->chroma.size() : 0;
     auto newColorBytes = colorTexture && std::none_of(pending.begin(), pending.end(),
         [&](const auto& queued) { return queued.colorTexture == colorTexture; }) ? colorTexture->bytes() : 0;
@@ -1375,51 +1352,525 @@ static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles,
     }
     if ((!liveStreaming() && pendingGuiDraws >= 512) || !reservePreviewCommand(lock) || pendingVertices + mesh.vertices.size() > 262144 ||
         pendingVideoBytes + videoBytes > 32 * 1024 * 1024 || pendingColorBytes + newColorBytes > 64 * 1024 * 1024) {
-        notePendingContentMutation();++pendingCounts.guiDrops;return reject(9);
+        ++pendingCounts.guiDrops;return reject(9);
     }
-    notePendingContentMutation();
     pendingVideoBytes += videoBytes;
     pendingColorBytes += newColorBytes;
     if (video) ++videoMeshes;
     if (colorTexture) ++colorMeshes;
-    ++pendingGuiDraws;pendingVertices += mesh.vertices.size();appendPreviewCommand(std::move(mesh),capture); ++accepted;
-    capture.accepted();
+    ++pendingGuiDraws;pendingVertices += mesh.vertices.size();pending.push_back(std::move(mesh)); ++accepted;
     return true;
 }
 void previewObserveTriangles(uint8_t* base, uint32_t indices, uint32_t triangles) {
     submitTriangles(base, indices, triangles);
 }
-template<class Geometry>
-static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry,PreviewCaptureScope* source) {
-    PreviewCaptureScope ownSource(source == nullptr,FrameIntegrityReason::capture,{currentContext,base,0,RenderFrameWitness::Kind::draw});
-    auto& capture = source ? *source : ownSource;
-    if(!capture.captureAllowed())return;
-#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-    ObserverCpu::Scope observerCpuScope;
-#endif
-    EngineCpuScope profile(EnginePhase::snapshot);
-    if (!active) return;
-    worldActive=true;
+// NATIVE_LAYER: screen-space depth fog (screen_fog.h). A run's first fog draw
+// is captured normally and held instead of queued. Later fog draws of the run
+// are absorbed before capture when the device state and vertex constants
+// match the held reference. The held draw is queued when the run ends, after
+// any fog draw that had to stay per object: the original stencil increment
+// then keeps the pass off the pixels those draws covered.
+// The pass covers the pixels that still hold their prepass depth. Geometry
+// that wrote depth later keeps its own fog draw, which finds that depth.
+// DARK_SCREEN_FOG=0 keeps the original per-object pass.
+namespace {
+struct ScreenFogPass {
+    uint32_t target = 0;
+    bool tracked = false, lateWriter = false, prepassAfterLate = false, snapshot = false;
+    // User clip planes of the pass's prepass draws. The fog pass has no
+    // geometry to clip; it is exact only when the fog draws would be clipped
+    // exactly as the prepass was, so that every surviving fog fragment still
+    // finds its own prepass depth.
+    bool clipKnown = false, clipMixed = false;
+    float clearDepth = 0;
+    WorldClipPlanes clip;
+    // Geometry keys (screenFogGeometryKey) of the pass's depth writes outside
+    // the prepass: open addressing, zero is empty. A full set leaves the
+    // pass to the per-object draws.
+    bool lateFull = false;
+    unsigned lateKeys = 0;
+    std::array<uint64_t,1024> late{};
+    void insertLate(uint64_t key) noexcept {
+        if (lateFull) return;
+        size_t slot = size_t(key >> 20) & (late.size() - 1);
+        for (; late[slot]; slot = (slot + 1) & (late.size() - 1)) if (late[slot] == key) return;
+        if (lateKeys >= late.size() / 2) { lateFull = true; return; }
+        late[slot] = key;
+        ++lateKeys;
+    }
+    bool wroteLate(uint64_t key) const noexcept {
+        if (!lateKeys) return false;
+        for (size_t slot = size_t(key >> 20) & (late.size() - 1); late[slot]; slot = (slot + 1) & (late.size() - 1))
+            if (late[slot] == key) return true;
+        return false;
+    }
+};
+inline uint64_t screenFogDrawKey(const WorldDraw& draw) noexcept {
+    return screenFogGeometryKey(draw.geometry.vertices ? draw.geometry.vertices->id : 0,
+                                draw.geometry.indices ? draw.geometry.indices->id : 0,
+                                draw.geometry.firstIndex, draw.geometry.indexCount);
+}
+struct ScreenFogState {
+    const bool enabled = [] { const char* value = std::getenv("DARK_SCREEN_FOG"); return !(value && *value == '0'); }();
+    // Diagnostic: DARK_SCREEN_FOG_VERIFY=1 absorbs nothing. Every fog draw
+    // stays per object; the held draw, queued last, asks the renderer to
+    // compare that result with the pass it would have drawn instead.
+    const bool verify = [] { const char* value = std::getenv("DARK_SCREEN_FOG_VERIFY"); return value && *value == '1'; }();
+    unsigned verifyStay = 0;
+    std::atomic<bool> holding{false};
+    std::shared_ptr<WorldDraw> held;
+    ScreenFogPass* heldPass = nullptr;
+    uint8_t* base = nullptr;
+    DWORD owner = 0;
+    ScreenFogReference reference;
+    std::array<ScreenFogPass,8> passes{};
+    // Passes are tracked only while fog draws keep arriving (the New York
+    // levels have none): the first fog draw starts the watch, 8192 depth
+    // clears without one end it and forget every pass. Until a pass's next
+    // clear is observed its fog draws stay per object, as when untracked.
+    bool watching = false;
+    unsigned quietClears = 0;
+    unsigned nextPass = 0, snapshotWanted = 0, unsupportedLogged = 0;
+    uint64_t clears = 0, runs = 0, absorbed = 0, rebased = 0, perObject = 0, unsupported = 0, untracked = 0,
+             lateOrder = 0, awaitingSnapshot = 0, snapshots = 0, constantDepth = 0, lateTwins = 0, lateFull = 0;
+};
+ScreenFogState screenFog;
+void printFogEmitter();
+ScreenFogPass* screenFogPass(uint32_t target, bool create) noexcept {
+    auto& fog = screenFog;
+    for (auto& pass : fog.passes) if (pass.target == target) return &pass;
+    if (!create) return nullptr;
+    auto& pass = fog.passes[fog.nextPass++ % fog.passes.size()];
+    pass = {};
+    pass.target = target;
+    return &pass;
+}
+// Only a depth clear of the whole viewport starts a pass. A smaller one
+// leaves cleared depth behind, which the fog pass skips like the original.
+void screenFogObserveClear(const WorldClear& clear) noexcept {
+    auto& fog = screenFog;
+    if (!fog.enabled || !fog.watching) return;
+    if (++fog.quietClears > 8192 && !fog.holding.load(std::memory_order_relaxed)) {
+        fog.watching = false;
+        for (auto& pass : fog.passes) pass = {};
+        return;
+    }
+    if (!(clear.flags & 16) || !clear.targets[4]) return;
+    if (clear.rectangle) {
+        const auto& r = *clear.rectangle;
+        const auto& v = clear.viewport;
+        if (r[0] > int64_t(v[0]) || r[1] > int64_t(v[1]) || r[2] < int64_t(v[0]) + v[2] || r[3] < int64_t(v[1]) + v[3]) return;
+    }
+    auto* pass = screenFogPass(clear.targets[4], true);
+    *pass = {};
+    pass->target = clear.targets[4];
+    pass->tracked = true;
+    pass->clearDepth = std::clamp(clear.depth, 0.0f, 1.0f);
+    if (fog.snapshotWanted) --fog.snapshotWanted;
+    if ((++fog.clears & 2047) == 256)
+        std::fprintf(stderr, "[ScreenFog] passes=%llu runs=%llu absorbed=%llu rebased=%llu perObject=%llu unsupported=%llu "
+            "untracked=%llu lateOrder=%llu awaitingSnapshot=%llu snapshots=%llu constantDepth=%llu lateTwins=%llu lateFull=%llu\n",
+            static_cast<unsigned long long>(fog.clears), static_cast<unsigned long long>(fog.runs),
+            static_cast<unsigned long long>(fog.absorbed), static_cast<unsigned long long>(fog.rebased),
+            static_cast<unsigned long long>(fog.perObject), static_cast<unsigned long long>(fog.unsupported),
+            static_cast<unsigned long long>(fog.untracked), static_cast<unsigned long long>(fog.lateOrder),
+            static_cast<unsigned long long>(fog.awaitingSnapshot), static_cast<unsigned long long>(fog.snapshots),
+            static_cast<unsigned long long>(fog.constantDepth), static_cast<unsigned long long>(fog.lateTwins),
+            static_cast<unsigned long long>(fog.lateFull));
+    if ((fog.clears & 2047) == 256) printFogEmitter();
+}
+// The fog draws test depth EQUAL, so a pixel receives fog only while it still
+// holds a prepass depth. The prepass writes depth with stencil ALWAYS/REPLACE;
+// an EQUAL draw rewrites the stored value. Any other depth write changes the
+// eligible pixels: the first one is marked to snapshot the depth target, and
+// the fog pass then requires the stored depth to equal that snapshot. A
+// prepass draw after it would be missing from the snapshot. Geometry written
+// from then on is remembered: where it is the visible surface, only its own
+// fog draw matches the stored depth.
+inline void screenFogObserveDraw(WorldDraw& draw) noexcept {
+    const auto* a = draw.attributes.data();
+    if (!screenFog.watching || !(a[95] & 4) || ((a[95] & 2) && a[96] == 3) || !draw.targets[4] || !screenFog.enabled) return;
+    auto* pass = screenFogPass(draw.targets[4], false);
+    if (!pass || !pass->tracked) return;
+    if ((a[94] & 0x40) && (a[120] >> 4) == 8 && (a[121] & 7) == 2) {
+        if (pass->lateWriter) pass->prepassAfterLate = true;
+        if (!pass->clipKnown) { pass->clip = draw.clipPlanes; pass->clipKnown = true; }
+        else if (!pass->clipMixed && !screenFogSameClip(pass->clip, draw.clipPlanes)) pass->clipMixed = true;
+        return;
+    }
+    pass->insertLate(screenFogDrawKey(draw));
+    if (pass->lateWriter) return;
+    pass->lateWriter = true;
+    if (screenFog.snapshotWanted) {
+        draw.fogDepthSnapshot = true;
+        pass->snapshot = true;
+        ++screenFog.snapshots;
+    }
+}
+// The same observation for a repeat of `state` with other geometry. False:
+// this draw would be its pass's first late depth writer, which may have to
+// carry the depth snapshot request itself; it is captured in full instead.
+inline bool screenFogObserveRepeat(const WorldDraw& state, uint64_t geometryKey) noexcept {
+    const auto* a = state.attributes.data();
+    if (!screenFog.watching || !(a[95] & 4) || ((a[95] & 2) && a[96] == 3) || !state.targets[4] || !screenFog.enabled) return true;
+    auto* pass = screenFogPass(state.targets[4], false);
+    if (!pass || !pass->tracked) return true;
+    if ((a[94] & 0x40) && (a[120] >> 4) == 8 && (a[121] & 7) == 2) {
+        if (pass->lateWriter) pass->prepassAfterLate = true;
+        if (!pass->clipKnown) { pass->clip = state.clipPlanes; pass->clipKnown = true; }
+        else if (!pass->clipMixed && !screenFogSameClip(pass->clip, state.clipPlanes)) pass->clipMixed = true;
+        return true;
+    }
+    if (!pass->lateWriter) return false;
+    pass->insertLate(geometryKey);
+    return true;
+}
+inline DWORD currentThreadIdFast() noexcept {
+    thread_local const DWORD tid = GetCurrentThreadId();
+    return tid;
+}
+void screenFogFlush() {
+    auto& fog = screenFog;
+    auto draw = std::move(fog.held);
+    fog.held.reset();
+    fog.holding.store(false, std::memory_order_relaxed);
+    if (draw && fog.verify) draw->fogVerifyStay = uint16_t((std::min)(fog.verifyStay, 65535u));
+    if (draw) previewQueueCapturedWorld(fog.base, std::move(draw));
+}
+// Before another command is queued. A fog draw of the held run's own pass
+// goes ahead of the pass; anything else ends the run.
+inline void screenFogBeforeQueue(const WorldDraw* next) {
+    auto& fog = screenFog;
+    if (!fog.holding.load(std::memory_order_relaxed)) [[likely]] return;
+    if (fog.owner != currentThreadIdFast()) return;
+    if (next && next->material == WorldMaterial::post && next->targets == fog.held->targets &&
+        next->viewport == fog.held->viewport && next->fragmentName == "XREngine_DepthFog") return;
+    screenFogFlush();
+}
+// Offered every captured fog draw on the fast path. true: the caller must not
+// queue it (it became the held reference, or the held run covers it).
+bool screenFogTake(uint8_t* base, const EngineVertexBindingState& binding, std::shared_ptr<WorldDraw>& draw) {
+    auto& fog = screenFog;
+    if (!fog.enabled || draw->material != WorldMaterial::post || draw->fragmentName != "XREngine_DepthFog") return false;
+    fog.watching = true;
+    fog.quietClears = 0;
+    if (fog.holding.load(std::memory_order_relaxed) && fog.owner == currentThreadIdFast()) {
+        if (fog.held->targets == draw->targets && fog.held->viewport == draw->viewport) {
+            // Reached capture although a run is held: its geometry wrote
+            // depth after the prepass, or its device bytes differ from the
+            // reference's. Equivalent decoded state joins the run; anything
+            // else is drawn per object ahead of the pass.
+            const bool late = fog.heldPass->wroteLate(screenFogDrawKey(*draw));
+            if (late) ++fog.lateTwins;
+            if (!late && fog.base == base && screenFogRebase(base, binding, *fog.held, *draw, fog.reference)) {
+                if (!fog.verify) {
+                    ++fog.absorbed; ++fog.rebased;
+                    return true;
+                }
+            } else if (fog.verify) {
+                ++fog.verifyStay;
+                draw->fogVerifyStay = 1;
+            }
+            ++fog.perObject;
+            if (screenFogConstantDepth(draw->constants)) ++fog.constantDepth;
+            return false;
+        }
+        screenFogFlush();
+    }
+    auto* pass = draw->targets[4] ? screenFogPass(draw->targets[4], false) : nullptr;
+    if (!pass || !pass->tracked) { ++fog.untracked; return false; }
+    if (pass->prepassAfterLate) { ++fog.lateOrder; return false; }
+    if (pass->lateFull) { ++fog.lateFull; return false; }
+    // Late-written geometry cannot stand for the run: its own draw is needed.
+    if (pass->wroteLate(screenFogDrawKey(*draw))) {
+        ++fog.lateTwins; ++fog.perObject;
+        if (fog.verify) draw->fogVerifyStay = 1;
+        return false;
+    }
+    if (pass->lateWriter && !pass->snapshot) {
+        // No snapshot was requested for this pass; request them from now on.
+        fog.snapshotWanted = 4096;
+        ++fog.awaitingSnapshot;
+        return false;
+    }
+    int reason = pass->clipKnown && !pass->clipMixed && screenFogSameClip(pass->clip, draw->clipPlanes) ? 0 : 5;
+    if (!reason) reason = screenFogReferenceFrom(base, binding, *draw, fog.reference);
+    if (reason) {
+        ++fog.unsupported;
+        if (fog.unsupportedLogged < 8) {
+            ++fog.unsupportedLogged;
+            const auto* a = draw->attributes.data();
+            std::fprintf(stderr, "[ScreenFogUnsupported] reason=%d flags=%02X%02X%02X%02X depth=%u stencil=%02X%02X clip=%08X "
+                "modes=%u,%u matrices=%u,%u fragmentFlags=%u viewport=%ux%u\n", reason, a[92], a[93], a[94], a[95], unsigned(a[96]),
+                a[120], a[121], draw->clipPlanes.control, unsigned(draw->options.modes[0]), unsigned(draw->options.modes[1]),
+                unsigned(draw->options.matrices[0]), unsigned(draw->options.matrices[1]), draw->fragmentFlags,
+                draw->viewport[2], draw->viewport[3]);
+        }
+        return false;
+    }
+    if (pass->lateWriter) fog.snapshotWanted = 4096;
+    draw->screenFog = uint8_t((pass->lateWriter ? 2 : 1) | (fog.verify ? 4 : 0));
+    fog.verifyStay = 0;
+    draw->fogClearDepth = pass->clearDepth;
+    fog.base = base;
+    fog.owner = currentThreadIdFast();
+    fog.heldPass = pass;
+    fog.held = std::move(draw);
+    fog.holding.store(true, std::memory_order_relaxed);
+    ++fog.runs;
+    return true;
+}
+}
+// DARK_RECORD_PROBE=1 (diagnostic): how the game's queued records are shaped
+// and how often two consecutive captured elements of one record differ in
+// nothing but their geometry. With it every multi-element record runs through
+// the native element loop, also in levels without fog.
+namespace {
+const bool recordProbe = recordRepeatMode == 2 || [] { const char* value = std::getenv("DARK_RECORD_PROBE"); return value && *value == '1'; }();
+struct RecordProbe {
+    uint64_t serial = 0, previousSerial = 0;
+    uint64_t single = 0, otherShape = 0, multi = 0, multiElements = 0;
+    std::array<uint64_t,8> lengths{}; // 2, 3-4, 5-8, 9-16, 17-32, 33-64, 65-256, more
+    uint64_t captures = 0, pairs = 0, identical = 0, sameFormats = 0;
+    // The prediction "nothing but the geometry changed" (recordElementUnchanged) against the comparison.
+    uint64_t predictedIdentical = 0, predictedDifferent = 0, missed = 0, previousPrepares = 0;
+    std::array<std::pair<const char*,uint64_t>,24> differences{};
+    std::unique_ptr<WorldDraw> previous;
+    std::array<uint8_t,16> previousFormats{};
+};
+RecordProbe recordProbeState;
+void printRecordProbe() {
+    const auto& p = recordProbeState;
+    std::fprintf(stderr, "[RecordProbe] records: single=%llu otherShape=%llu multi=%llu multiElements=%llu lengths 2=%llu 3-4=%llu 5-8=%llu "
+        "9-16=%llu 17-32=%llu 33-64=%llu 65-256=%llu more=%llu | captures=%llu pairs=%llu identical=%llu sameFormats=%llu "
+        "predictedIdentical=%llu predictedDifferent=%llu missed=%llu differences:",
+        static_cast<unsigned long long>(p.single), static_cast<unsigned long long>(p.otherShape),
+        static_cast<unsigned long long>(p.multi), static_cast<unsigned long long>(p.multiElements),
+        static_cast<unsigned long long>(p.lengths[0]), static_cast<unsigned long long>(p.lengths[1]),
+        static_cast<unsigned long long>(p.lengths[2]), static_cast<unsigned long long>(p.lengths[3]),
+        static_cast<unsigned long long>(p.lengths[4]), static_cast<unsigned long long>(p.lengths[5]),
+        static_cast<unsigned long long>(p.lengths[6]), static_cast<unsigned long long>(p.lengths[7]),
+        static_cast<unsigned long long>(p.captures), static_cast<unsigned long long>(p.pairs),
+        static_cast<unsigned long long>(p.identical), static_cast<unsigned long long>(p.sameFormats),
+        static_cast<unsigned long long>(p.predictedIdentical), static_cast<unsigned long long>(p.predictedDifferent),
+        static_cast<unsigned long long>(p.missed));
+    for (const auto& [name, count] : p.differences) if (count) std::fprintf(stderr, " %s=%llu", name, static_cast<unsigned long long>(count));
+    std::fputc('\n', stderr);
+}
+bool recordElementUnchanged() noexcept;
+// A draw captured on the fast path, before it is queued (its images are not attached yet).
+void probeCapturedDraw(const WorldDraw& draw) {
+    auto& p = recordProbeState;
+    ++p.captures;
     try {
-        auto draw=captureWorldDrawForQueue(base,std::forward<Geometry>(geometry));
-        if(!draw) {capture.rejected(FrameIntegrityReason::capture);return;}
-        std::unique_lock lock(queueMutex);
-        ensureFrameLifecycle();
-        if (frameLifecycleSource().enabled()) {
-            const auto evidence = videoProvenance.classify(draw->textureMask, draw->textureIds,
-                [&](const VideoOwnerProvenance& owner) {
-                    uint8_t current[136];
-                    return copyRenderMemory(base, owner.owner, current, sizeof(current)) &&
-                        u32(current) == owner.ownerType && u32(current + 126) == owner.texturePair &&
-                        u32(current + 80) != 0;
-                });
-            if (evidence != VideoDrawEvidence::none) {
-                notePendingContentMutation();
-                pendingLifecycle.noteVideo(evidence == VideoDrawEvidence::video);
-                if(RenderFrameWitness::enabled())pendingRenderSemanticLifecycle.noteVideo(evidence == VideoDrawEvidence::video);
+        const auto prepares = engineVertexProgramPrepares();
+        if (!p.previous) p.previous = std::make_unique<WorldDraw>();
+        else if (p.previousSerial == p.serial && draw.geometry.vertices) {
+            ++p.pairs;
+            if (p.previousFormats == draw.geometry.vertices->formats) ++p.sameFormats;
+            p.previous->geometry = draw.geometry;
+            const char* field = nullptr;
+            const bool identical = sameCapturedWorldDraw(*p.previous, draw, field);
+            const bool predicted = recordElementUnchanged() && prepares == p.previousPrepares;
+            if (identical) ++p.identical;
+            else for (auto& [name, count] : p.differences) if (!count || name == field) { name = field ? field : "?"; ++count; break; }
+            if (predicted) ++(identical ? p.predictedIdentical : p.predictedDifferent);
+            else if (identical) ++p.missed;
+        }
+        *p.previous = draw;
+        p.previousSerial = p.serial;
+        p.previousPrepares = prepares;
+        if (draw.geometry.vertices) p.previousFormats = draw.geometry.vertices->formats;
+    } catch (...) {}
+}
+}
+// NATIVE_LAYER: fog records decided at the game's own emitter (native_layer.h).
+// DARK_FOG_EMITTER=0 executes every element as before; 2 executes them all
+// and compares each prediction with the decision made at the draw. Otherwise
+// a predicted element is not executed, except one in 64, which is executed
+// and compared: a single disagreement ends the skipping for the session.
+namespace {
+struct FogEmitter {
+    const int mode = [] {
+        const char* value = std::getenv("DARK_FOG_EMITTER");
+        return value && *value == '0' ? 0 : value && *value == '2' ? 2 : 1;
+    }();
+    bool failed = false;
+    unsigned audit = 0;
+    // The record being executed (fog owner thread only).
+    bool executing = false, covered = false, late = false, predicted = false, armed = false, observed = false, absorbed = false;
+    // The element being executed by the native loop: nothing was waiting to
+    // be applied when the game began to prepare it (82249488: attribute dirty
+    // word beyond 0x1800, constants, clip planes).
+    bool elementActive = false, elementClean = false;
+    // This record may skip fog elements (the fog conditions held when it began).
+    bool fogActive = false;
+    uint64_t recordSerial = 0; // Records the native loop has begun.
+    uint64_t coveredRun = 0;
+    DWORD thread = 0;
+    uint8_t* base = nullptr;
+    uint64_t records = 0, elements = 0, skipped = 0, executed = 0, lateTwins = 0, compared = 0, agreed = 0, noDraw = 0,
+             mismatches = 0, otherRecords = 0;
+    std::array<ScreenFogQueuedElement,4096> chain{};
+};
+FogEmitter fogEmitter;
+void printFogEmitter() {
+    const auto& e = fogEmitter;
+    if (!e.records && !e.otherRecords) return;
+    std::fprintf(stderr, "[ScreenFogEmitter] mode=%d active=%d records=%llu otherRecords=%llu elements=%llu skipped=%llu executed=%llu "
+        "lateTwins=%llu compared=%llu agreed=%llu noDraw=%llu mismatches=%llu\n",
+        e.mode, int(!e.failed), static_cast<unsigned long long>(e.records), static_cast<unsigned long long>(e.otherRecords),
+        static_cast<unsigned long long>(e.elements), static_cast<unsigned long long>(e.skipped),
+        static_cast<unsigned long long>(e.executed), static_cast<unsigned long long>(e.lateTwins),
+        static_cast<unsigned long long>(e.compared), static_cast<unsigned long long>(e.agreed),
+        static_cast<unsigned long long>(e.noDraw), static_cast<unsigned long long>(e.mismatches));
+}
+}
+bool screenFogEmitterBegin(uint8_t* base, uint32_t record, const ScreenFogQueuedElement*& elements, size_t& count) noexcept {
+    auto& fog = screenFog;
+    auto& emitter = fogEmitter;
+    // Fog elements are decided here only while fog draws keep arriving (the
+    // New York levels have none). A run usually begins inside a record: its
+    // first element is captured and held, the next one is absorbed, the rest
+    // are predicted. Repeats use the same loop in every level.
+    const bool fogWanted = emitter.mode && !emitter.failed && !fog.verify && fog.watching;
+    if (recordProbe) [[unlikely]] ++recordProbeState.serial;
+    else if (!fogWanted && recordRepeatMode != 1) return false;
+    if (nativeLayerMode() != NativeLayerMode::on) return false;
+    const DWORD thread = currentThreadIdFast();
+    if (emitter.thread != thread) {
+        // One thread executes the game's render queue. Another one would share the scratch chain below.
+        if (emitter.thread) return false;
+        emitter.thread = thread;
+    }
+    // A record executed from inside another one would overwrite the scratch chain.
+    if (emitter.executing) return false;
+    if (!screenFogQueuedElements(base, record, emitter.chain.data(), emitter.chain.size(), count) || count < 2) {
+        ++emitter.otherRecords;
+        if (recordProbe) ++(count == 1 ? recordProbeState.single : recordProbeState.otherShape);
+        return false;
+    }
+    if (recordProbe) {
+        auto& p = recordProbeState;
+        ++p.multi; p.multiElements += count;
+        ++p.lengths[count <= 2 ? 0 : count <= 4 ? 1 : count <= 8 ? 2 : count <= 16 ? 3 : count <= 32 ? 4 : count <= 64 ? 5 : count <= 256 ? 6 : 7];
+    }
+    emitter.executing = true;
+    emitter.fogActive = fogWanted;
+    ++emitter.recordSerial;
+    ++emitter.records;
+    emitter.elements += count;
+    emitter.covered = false;
+    emitter.base = base;
+    elements = emitter.chain.data();
+    return true;
+}
+void screenFogEmitterEnd() noexcept { fogEmitter.executing = false; }
+bool screenFogEmitterSkip(const ScreenFogQueuedElement& element) noexcept {
+    auto& fog = screenFog;
+    auto& emitter = fogEmitter;
+    const bool held = fog.holding.load(std::memory_order_relaxed) && fog.owner == emitter.thread && fog.base == emitter.base;
+    // Geometry that wrote depth after the prepass keeps its own fog draw; its
+    // decision says nothing about the record's state.
+    emitter.late = held && fog.heldPass->wroteLate(screenFogGeometryKey(element.vertices, element.indices, element.first,
+                                                                          uint32_t(element.triangles) * 3));
+    emitter.predicted = emitter.fogActive && emitter.covered && held && fog.runs == emitter.coveredRun && !emitter.late && !emitter.failed;
+    if (emitter.late) ++emitter.lateTwins;
+    if (emitter.predicted && emitter.mode == 1 && (++emitter.audit & 63)) {
+        ++emitter.skipped; ++fog.absorbed;
+        return true;
+    }
+    emitter.armed = true; emitter.observed = false; emitter.absorbed = false;
+    const uint8_t* guest = emitter.base;
+    emitter.elementClean = !(nativeGuest32(guest, context + 340) & ~0x1800u) && !nativeGuest32(guest, context + 8228) &&
+                           !nativeGuest32(guest, context + 8344);
+    // What the game applies for this element is not in an earlier element's capture.
+    if (!emitter.elementClean) repeatAnchor.valid = false;
+    emitter.elementActive = true;
+    return false;
+}
+namespace {
+// Fog owner thread, inside the indexed draw of an element the native loop is
+// executing: the game applied nothing for this element before the draw.
+bool recordElementUnchanged() noexcept {
+    const auto& emitter = fogEmitter;
+    return emitter.elementActive && emitter.elementClean && emitter.thread == currentThreadIdFast();
+}
+}
+void screenFogEmitterObserved(bool absorbed) noexcept {
+    auto& emitter = fogEmitter;
+    if (!emitter.armed) [[likely]] return;
+    if (emitter.thread != currentThreadIdFast()) return;
+    emitter.observed = true; emitter.absorbed = absorbed;
+}
+void screenFogEmitterExecuted() noexcept {
+    auto& fog = screenFog;
+    auto& emitter = fogEmitter;
+    emitter.armed = false;
+    emitter.elementActive = false;
+    ++emitter.executed;
+    if (emitter.predicted) {
+        ++emitter.compared;
+        if (!emitter.observed) ++emitter.noDraw; // The game issued no draw: nothing to absorb or to show.
+        else if (emitter.absorbed) ++emitter.agreed;
+        else {
+            if (++emitter.mismatches <= 16)
+                std::fprintf(stderr, "[ScreenFogEmitter] MISMATCH: an element predicted to join the held run was not absorbed at its draw\n");
+            if (emitter.mode == 1 && !emitter.failed) {
+                emitter.failed = true;
+                std::fprintf(stderr, "[ScreenFogEmitter] prediction disagreed with the draw; every fog element is executed again\n");
             }
         }
-        notePendingContentMutation();
+    }
+    if (emitter.late || !emitter.observed) return;
+    emitter.covered = emitter.absorbed && fog.holding.load(std::memory_order_relaxed) && fog.owner == emitter.thread;
+    emitter.coveredRun = fog.runs;
+}
+bool screenFogAbsorb(uint8_t* base, uint32_t vertices, uint32_t indices, uint32_t first, uint32_t count) noexcept {
+    auto& fog = screenFog;
+    if (!fog.holding.load(std::memory_order_relaxed)) [[likely]] return false;
+    if (fog.verify) return false;
+    if (fog.base != base || fog.owner != currentThreadIdFast() || !screenFogRawMatches(base, fog.reference)) return false;
+    if (fog.heldPass->wroteLate(screenFogGeometryKey(vertices, indices, first, count))) return false;
+    EngineVertexBindingState binding;
+    if (currentEngineVertexBindingFast(base, binding) != NativeLayerResult::ok ||
+        !screenFogMatches(base, binding, fog.reference)) return false;
+    ++fog.absorbed;
+    return true;
+}
+static void queueCapturedWorldInto(uint8_t* base,std::shared_ptr<WorldDraw> draw);
+static void queueCapturedWorldLocked(uint8_t* base,std::shared_ptr<WorldDraw> draw,std::unique_lock<std::mutex>& lock);
+template<class Geometry>
+static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry) {
+    EngineCpuScope profile(EnginePhase::snapshot);
+    if (!active) return;
+    if(!worldActive.load(std::memory_order_relaxed))worldActive.store(true,std::memory_order_relaxed);
+    try {
+        auto draw=captureWorldDraw(base,std::forward<Geometry>(geometry));
+        if(!draw)return;
+        queueCapturedWorldInto(base,std::move(draw));
+    } catch (...) {}
+}
+void previewQueueCapturedWorld(uint8_t* base,std::shared_ptr<WorldDraw> draw) {
+    EngineCpuScope profile(EnginePhase::snapshot);
+    if (!active) return;
+    if(!worldActive.load(std::memory_order_relaxed))worldActive.store(true,std::memory_order_relaxed);
+    try {
+        // Retain images and preserve queue order before observation returns.
+        // Another resource worker may replace a texture immediately afterward.
+        queueCapturedWorldInto(base,std::move(draw));
+    } catch (...) {}
+}
+__attribute__((hot)) static void queueCapturedWorldInto(uint8_t* base,std::shared_ptr<WorldDraw> draw) {
+    screenFogBeforeQueue(draw.get());
+    std::unique_lock<std::mutex> lock(queueMutex);
+    // Before anything reads the geometry: its owner must be known to be held.
+    if(draw->geometry.pinEpoch!=framePinEpoch && !admitUnownedGeometry(*draw)) [[unlikely]] return;
+    screenFogObserveDraw(*draw);
+    queueCapturedWorldLocked(base,std::move(draw),lock);
+}
+__attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::shared_ptr<WorldDraw> draw,std::unique_lock<std::mutex>& lock) {
+    {
         ++pendingCounts.worldDraws;
         // Draws retain shared immutable buffers. Count each retained resource
         // once, not once per depth/light/fog/material pass. UI vertices are
@@ -1429,6 +1880,9 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry,PreviewCap
         // publication. Accounting needs identities, not extra shared_ptr copies
         // that contend with resource releases on the render thread.
         const std::array resources{draw->geometry.vertices.get(),draw->geometry.indices.get()};
+        const bool sameGeom = resources[1] == resources[0];
+        const size_t maxAddVertices = resources[0]->vertexCount + (sameGeom ? 0 : resources[1]->vertexCount);
+        const size_t maxAddBytes = resources[0]->bytes() + (sameGeom ? 0 : resources[1]->bytes());
         auto measureGeometry=[&] {
             additionalVertices=additionalBytes=0;
             for(size_t i=0;i<resources.size();++i) {
@@ -1439,48 +1893,101 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry,PreviewCap
                 }
             }
         };
-        measureGeometry();
-        if(liveStreaming() && !pending.empty() && (pending.size()>=livePartCommands ||
-           pendingWorldVertices+additionalVertices>4*1024*1024 ||
-           pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)) {
-            publishPreviewPart(lock,false);measureGeometry();
+        const bool streaming = liveStreaming();
+        // Publishing a part releases queueMutex for a moment. Hold this
+        // epoch's owners across it; if another thread ended the epoch in that
+        // moment, the draw's references move to the new epoch's set below.
+        std::shared_ptr<FramePins> pinsBeforePublish;
+        uint32_t unownedImages=0;
+        auto publishPart=[&] {
+            if(!pinsBeforePublish)pinsBeforePublish=framePins;
+            publishPreviewPart(lock,false);
+        };
+        bool geometryMeasured = false;
+        if(streaming || pendingWorldVertices+maxAddVertices>4*1024*1024 ||
+           pendingGeometryBytes+maxAddBytes>worldGeometryByteLimit) {
+            measureGeometry();
+            geometryMeasured = true;
+            if(streaming && !pending.empty() && (pending.size()>=livePartCommands ||
+               pendingWorldVertices+additionalVertices>4*1024*1024 ||
+               pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)) {
+                publishPart();measureGeometry();
+            }
         }
-        if (!reservePreviewCommand(lock) || pendingWorldVertices+additionalVertices>4*1024*1024 ||
-            pendingGeometryBytes+additionalBytes>worldGeometryByteLimit) {
-            notePendingContentMutation();
+        // As reservePreviewCommand(), publishing through publishPart().
+        if(liveStreaming() && pending.size()>=livePartCommands)publishPart();
+        if (pending.size()>=4096 ||
+            (geometryMeasured && (pendingWorldVertices+additionalVertices>4*1024*1024 ||
+                                  pendingGeometryBytes+additionalBytes>worldGeometryByteLimit))) {
             if(pending.size()>=4096)++pendingCounts.commandDrops;else ++pendingCounts.vertexDrops;
             const auto dropped=pending.size()>=4096?++worldCommandBudgetDrops:++worldVertexBudgetDrops;
-            capture.rejected(FrameIntegrityReason::budget);
             if(dropped<=8)std::fprintf(stderr,"[EngineWorldQueueDrop] frame=%llu program=%s commands=%zu uniqueVertices=%zu uniqueGeometry=%zu uniqueBytes=%zu additionalVertices=%zu\n",
                 frames.load()+1,draw->fragmentName.c_str(),pending.size(),pendingWorldVertices,pendingGeometry.size(),pendingGeometryBytes,additionalVertices);
             return;
         }
+        std::array<const ColorImage*,16> images{};
+        size_t imageCount=0;
+        size_t maxAddImageBytes=0;
+        auto recordImage=[&](const ColorImage* image) noexcept {
+            for(size_t i=0;i<imageCount;++i)if(images[i]==image)return;
+            images[imageCount++]=image;
+            // The exact streaming budget counts each new image once below;
+            // do not rescan its mip chain for an unused maximum on every pass.
+            if(!streaming)maxAddImageBytes+=image->bytes();
+        };
+        uint32_t unresolvedSlots=0;
+        SampledTextureGenerations sampledTextures;
         for (uint32_t slots=draw->textureMask;slots;slots&=slots-1) {
             const unsigned s=std::countr_zero(slots);
-            if(!draw->textureObjects[s].object || !draw->textureIds[s])continue;
-            const auto it=colorTextures.find(draw->textureIds[s]);
-            if(it==colorTextures.end())continue;
-            const auto& texture=draw->textureObjects[s];const auto& sampler=draw->samplers[s];
-            if(it->second.resource && (it->second.resource!=texture.object ||
-               it->second.image->width!=texture.width || it->second.image->height!=texture.height ||
-               it->second.image->faces!=texture.faces))continue;
-            const auto required=(std::max)(texture.firstMip,sampler.lodValid?unsigned(sampler.minLevel):0u);
-            if(it->second.image->firstMip>required)continue;
-            draw.attachTexture(s,it->second.image);it->second.used=++colorUse;
-        }
-        for (uint32_t slots=draw->textureMask;slots;slots&=slots-1) {
-            const unsigned s=std::countr_zero(slots);
-            if(draw->textures[s])continue;
             if(!draw->textureObjects[s].object)continue;
+            const auto id=draw->textureIds[s];
+            if(!id) {unresolvedSlots|=(1u<<s);continue;}
+            // NATIVE_LAYER: memoized map lookup and immutable image fields.
+            auto& memo=colorLookupMemo[id&(colorLookupMemo.size()-1)];
+            const auto generation=colorIdGenerations[id];
+            sampledTextures.sample(s,generation);
+            if(memo.id!=id || memo.generation!=generation) {
+                const auto it=colorTextures.find(id);
+                memo.id=id;memo.generation=generation;
+                memo.entry=it==colorTextures.end()?nullptr:&it->second;
+                if(memo.entry) {
+                    const auto& image=*memo.entry->image;
+                    memo.resource=memo.entry->resource;memo.width=image.width;memo.height=image.height;
+                    memo.faces=image.faces;memo.firstMip=image.firstMip;
+                }
+            }
+            if(!memo.entry) {unresolvedSlots|=(1u<<s);continue;}
+            const auto& texture=draw->textureObjects[s];const auto& sampler=draw->samplers[s];
+            if(memo.resource && (memo.resource!=texture.object ||
+               memo.width!=texture.width || memo.height!=texture.height ||
+               memo.faces!=texture.faces)) {unresolvedSlots|=(1u<<s);continue;}
+            const auto required=(std::max)(texture.firstMip,sampler.lodValid?unsigned(sampler.minLevel):0u);
+            if(memo.firstMip>required) {unresolvedSlots|=(1u<<s);continue;}
+            memo.entry->used=++colorUse;
+            if(drawReferencesOwned) [[unlikely]] draw->textures[s]=memo.entry->image;
+            else {
+                // One owner per image and epoch instead of a reference count
+                // per draw and slot. The owner is in place before anything
+                // below can replace or evict the cache entry.
+                if(memo.entry->pinEpoch!=framePinEpoch) {
+                    framePins->images.push_back(memo.entry->image);memo.entry->pinEpoch=framePinEpoch;
+                }
+                draw->textures[s]=unownedReference(memo.entry->image.get());unownedImages|=1u<<s;
+            }
+            recordImage(memo.entry->image.get());
+        }
+        for (uint32_t slots=unresolvedSlots;slots;slots&=slots-1) {
+            const unsigned s=std::countr_zero(slots);
             if(auto it=textures.find(draw->textureIds[s]);draw->textureIds[s] && it!=textures.end()) {
                 auto& cached=alphaColors[draw->textureIds[s]];
-                if(cached) {draw.attachTexture(s,cached);continue;}
+                if(cached) {draw->textures[s]=cached;recordImage(cached.get());continue;}
                 auto color=std::make_shared<ColorImage>();color->width=it->second->width;color->height=it->second->height;
                 color->sourceCodec=2;color->pixels.resize(it->second->pixels.size()*4);
                 for(size_t i=0;i<it->second->pixels.size();++i) {
                     color->pixels[i*4]=color->pixels[i*4+1]=color->pixels[i*4+2]=255;color->pixels[i*4+3]=it->second->pixels[i];
                 }
-                cached=color;draw.attachTexture(s,std::move(color));
+                cached=color;draw->textures[s]=std::move(color);
+                recordImage(draw->textures[s].get());
             }
             if(!draw->textures[s] && draw->textureObjects[s].object) {
                 traceMissingWorldTexture(base,draw->textureIds[s],draw->textureObjects[s].object,draw->textureObjects[s].storage);
@@ -1520,27 +2027,18 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry,PreviewCap
                         // temporary pair swap. Fetch10 endian/selector decoding
                         // already exposes the shader's logical U,U,U,V view.
                         if(auto old=colorTextures.find(draw->textureIds[s]);old!=colorTextures.end()) {
-                            colorBytes-=old->second.image->bytes();colorTextures.erase(old);
+                            colorBytes-=old->second.image->bytes();bumpColorId(old->first);colorTextures.erase(old);
                         }
                         if (makeColorCacheRoom(decoded->bytes())) {
-                            colorBytes+=decoded->bytes();colorTextures[draw->textureIds[s]]={decoded,++colorUse,draw->textureObjects[s].object};
+                            colorBytes+=decoded->bytes();colorTextures[draw->textureIds[s]]={decoded,++colorUse,draw->textureObjects[s].object};bumpColorId(draw->textureIds[s]);
                         }
-                        draw.attachTexture(s,decoded);++colorImages;
+                        draw->textures[s]=decoded;++colorImages;
+                        recordImage(decoded.get());
                         if (TextureUploadTraceEnabled())
                             std::fprintf(stderr,"[EngineStreamedTexture] owned id=%u size=%ux%u format=%u\n",draw->textureIds[s],decoded->width,decoded->height,draw->textureObjects[s].format);
                     }
                 }
             }
-        }
-        // Capture only distinct images used by this draw. Reuse this short
-        // list if a budget boundary publishes the pending batch; all image
-        // ownership stays in draw while the non-owning list is in use.
-        std::array<const ColorImage*,16> images{};
-        size_t imageCount=0;
-        for(uint32_t slots=draw->textureMask;slots;slots&=slots-1) {
-            const auto* image=draw->textures[std::countr_zero(slots)].get();
-            if(image && std::find(images.begin(),images.begin()+imageCount,image)==images.begin()+imageCount)
-                images[imageCount++]=image;
         }
         size_t additionalImageBytes=0;
         auto measureImages=[&] {
@@ -1548,44 +2046,537 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry,PreviewCap
             for(size_t i=0;i<imageCount;++i)
                 if(!pendingWorldImages.contains(images[i]))additionalImageBytes+=images[i]->bytes();
         };
-        measureImages();
-        if(liveStreaming() && !pending.empty() && pendingWorldImageBytes+additionalImageBytes>worldImageByteLimit) {
-            publishPreviewPart(lock,false);measureGeometry();measureImages();
+        if(streaming || pendingWorldImageBytes+maxAddImageBytes>worldImageByteLimit) {
+            measureImages();
+            if(streaming && !pending.empty() && pendingWorldImageBytes+additionalImageBytes>worldImageByteLimit) {
+                publishPart();measureGeometry();geometryMeasured=true;measureImages();
+            }
+            if(geometryMeasured && (pendingWorldVertices+additionalVertices>4*1024*1024 ||
+               pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)) {
+                ++pendingCounts.vertexDrops;++worldVertexBudgetDrops;return;
+            }
+            if(pendingWorldImageBytes+additionalImageBytes>worldImageByteLimit) {
+                ++pendingCounts.imageDrops;++worldImageBudgetDrops;return;
+            }
         }
-        if(pendingWorldVertices+additionalVertices>4*1024*1024 ||
-           pendingGeometryBytes+additionalBytes>worldGeometryByteLimit) {
-            notePendingContentMutation();
-            ++pendingCounts.vertexDrops;++worldVertexBudgetDrops;capture.rejected(FrameIntegrityReason::budget);return;
+        if(pendingGeometry.insert(resources[0])) {
+            pendingGeometryBytes+=resources[0]->bytes();
+            pendingWorldVertices+=resources[0]->vertexCount;
         }
-        if(pendingWorldImageBytes+additionalImageBytes>worldImageByteLimit) {
-            notePendingContentMutation();
-            ++pendingCounts.imageDrops;++worldImageBudgetDrops;capture.rejected(FrameIntegrityReason::budget);return;
+        if(!sameGeom && pendingGeometry.insert(resources[1])) {
+            pendingGeometryBytes+=resources[1]->bytes();
+            pendingWorldVertices+=resources[1]->vertexCount;
         }
-        notePendingContentMutation();
-        for(const auto* resource:resources)if(pendingGeometry.insert(resource))pendingGeometryBytes+=resource->bytes();
-        pendingWorldVertices+=additionalVertices;
-        for(size_t i=0;i<imageCount;++i)pendingWorldImages.insert(images[i]);
-        pendingWorldImageBytes+=additionalImageBytes;
-        SimpleMesh command;command.promptContext=draw->promptContext;
-        command.world=std::move(draw).publish();appendPreviewCommand(std::move(command),capture);
+        for(size_t i=0;i<imageCount;++i) {
+            if(pendingWorldImages.insert(images[i]))
+                pendingWorldImageBytes+=images[i]->bytes();
+        }
+        if(pinsBeforePublish && pinsBeforePublish!=framePins) [[unlikely]] {
+            // The epoch ended while this draw waited to be queued. What it
+            // refers to is alive (pinsBeforePublish, or the cache's pins that
+            // joined it); the epoch it is queued into must own it as well.
+            if(draw->geometry.pinEpoch)repinGeometry(*draw);
+            for(uint32_t slots=unownedImages;slots;slots&=slots-1)
+                framePins->images.push_back(ownerOf(draw->textures[std::countr_zero(slots)]));
+            ++stalePinRepins;
+        }
+        // Later elements of the same record may repeat this draw; never a
+        // fog draw (each one is offered to screenFogTake) or one that carries
+        // fog requests of its own.
+        const bool repeatable=!draw->screenFog && !draw->fogDepthSnapshot && !draw->fogVerifyStay &&
+                              draw->fragmentName!="XREngine_DepthFog";
+        auto& command=pending.emplace_back();command.promptContext=draw->promptContext; // NATIVE_LAYER: in place
+        command.world=std::move(draw);
+        lastQueuedWorld=repeatable?QueuedWorld{pendingPartSerial,pending.size()-1,command.world.get(),framePinEpoch,sampledTextures}:QueuedWorld{};
         ++worldQueued;
-        capture.accepted();
-    } catch (...) {capture.rejected(FrameIntegrityReason::exception);}
-}
-void previewObserveWorld(uint8_t* base,const StoredDraw& geometry,PreviewCaptureScope* source) {
-    previewObserveWorldInto(base,geometry,source);
-}
-void previewObserveWorld(uint8_t* base,StoredDraw&& geometry,PreviewCaptureScope* source) {
-    previewObserveWorldInto(base,std::move(geometry),source);
-}
-void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t count,PreviewCaptureScope* source) {
-    PreviewCaptureScope ownSource(source == nullptr && active && worldActive,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::draw});
-    auto& capture = source ? *source : ownSource;
-    if(!capture.captureAllowed())return;
-    if (!active || !worldActive || !device || uint64_t(device)+12456>0x100000000ull) {
-        capture.rejected(FrameIntegrityReason::invalidState); return;
     }
-    if (!count) {capture.empty();return;}
+}
+// The command and its sampled images must still be current (queueMutex held).
+static bool repeatAnchorPending() noexcept {
+    const auto& anchor=repeatAnchor;
+    return anchor.part==pendingPartSerial && anchor.index<pending.size() && pending[anchor.index].world.get()==anchor.draw &&
+           anchor.epoch==framePinEpoch && anchor.textures.current(anchor.draw->textureIds,colorIdGenerations);
+}
+// Queue `geometry` as a repeat of repeatAnchor. False, with nothing changed,
+// whenever the ordinary path has a decision to make instead: the anchor's
+// part was published, a budget is reached, or the fog pass needs this draw's
+// own flags.
+namespace {
+const int fastRepeatEmitterMode = [] {
+    const char* value = std::getenv("DARK_FAST_REPEAT_EMITTER");
+    int mode = (value && *value) ? std::atoi(value) : 1;
+    if (mode < 0 || mode > 2) mode = 1;
+    std::fprintf(stderr, "[FastRepeatEmitter] mode=%d (0=off, 1=batch, 2=check)\n", mode);
+    return mode;
+}();
+struct FastRepeatEmitterCounts {
+    uint64_t batches = 0, batched = 0, checked = 0, mismatches = 0;
+};
+FastRepeatEmitterCounts fastRepeatEmitterCounts;
+struct FastRepeatCheckOutcome {
+    bool valid = false;
+    bool queued = false;
+    const StoredGeometry* vertices = nullptr;
+    const StoredGeometry* indices = nullptr;
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
+};
+thread_local FastRepeatCheckOutcome lastRepeatCheckOutcome{};
+inline void writeNativeGuest32(uint8_t* base, uint32_t address, uint32_t value) noexcept {
+    const uint32_t be = _byteswap_ulong(value);
+    std::memcpy(base + address, &be, 4);
+}
+}
+static bool queueRepeatedWorld(StoredDraw& geometry) {
+    if(!active)return false;
+    try {
+        screenFogBeforeQueue(nullptr); // A repeat is never a fog draw: it ends a held run.
+        std::unique_lock<std::mutex> lock(queueMutex);
+        if(!repeatAnchorPending() || !geometry || (geometry.pinEpoch && geometry.pinEpoch!=framePinEpoch))return false;
+        if((liveStreaming() && pending.size()>=livePartCommands) || pending.size()>=4096)return false;
+        const std::array resources{geometry.vertices.get(),geometry.indices.get()};
+        size_t additionalVertices=0,additionalBytes=0;
+        for(size_t i=0;i<resources.size();++i) {
+            if(i && resources[i]==resources[0])continue;
+            if(!pendingGeometry.contains(resources[i])) {
+                additionalVertices+=resources[i]->vertexCount;additionalBytes+=resources[i]->bytes();
+            }
+        }
+        if(pendingWorldVertices+additionalVertices>4*1024*1024 || pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)return false;
+        const WorldDraw& state=*repeatAnchor.draw;
+        if(!screenFogObserveRepeat(state,screenFogGeometryKey(resources[0]->id,resources[1]->id,geometry.firstIndex,geometry.indexCount)))
+            return false;
+        auto& command=pending.emplace_back();
+        command.promptContext=state.promptContext;command.world=unownedReference(repeatAnchor.draw);
+        for(size_t i=0;i<resources.size();++i) {
+            if(i && resources[i]==resources[0])continue;
+            if(pendingGeometry.insert(resources[i])) {
+                pendingGeometryBytes+=resources[i]->bytes();pendingWorldVertices+=resources[i]->vertexCount;
+            }
+        }
+        if (lastRepeatCheckOutcome.valid) {
+            lastRepeatCheckOutcome.queued = true;
+            lastRepeatCheckOutcome.vertices = resources[0];
+            lastRepeatCheckOutcome.indices = resources[1];
+            lastRepeatCheckOutcome.firstIndex = geometry.firstIndex;
+            lastRepeatCheckOutcome.indexCount = geometry.indexCount;
+        }
+        command.repeat={std::move(geometry.vertices),std::move(geometry.indices),geometry.firstIndex,geometry.indexCount,geometry.pinEpoch};
+        ++pendingCounts.worldDraws;++worldQueued;
+        return true;
+    } catch(...) {return false;}
+}
+size_t screenFogEmitterTryRepeatBatch(uint8_t* base, const ScreenFogQueuedElement* elements, size_t remaining,
+                                      FastRepeatCheckState& checkState) noexcept {
+    checkState.active = false;
+    lastRepeatCheckOutcome.valid = false;
+    if (!fastRepeatEmitterMode || !active || !remaining || !elements ||
+        nativeLayerMode() != NativeLayerMode::on || recordProbe ||
+        !fogEmitter.executing || fogEmitter.thread != currentThreadIdFast())
+        return 0;
+    if (screenFog.holding.load(std::memory_order_relaxed)) return 0;
+    if (recordRepeatCounts.failed || !repeatAnchor.valid ||
+        repeatAnchor.record != fogEmitter.recordSerial ||
+        repeatAnchor.prepares != engineVertexProgramPrepares() ||
+        !fogEmitter.elementClean)
+        return 0;
+    const uint32_t boundVertex = nativeGuest32(base, context + 16532);
+    const uint32_t pendingPrepare = nativeGuest32(base, context + 16512);
+    const uint32_t device = nativeGuest32(base, context + 15748);
+    if (!boundVertex || pendingPrepare || !device || uint64_t(device) + 12432 > 0x100000000ull)
+        return 0;
+    if (!elements[0].vertices || elements[0].vertices != boundVertex || !elements[0].indices || !elements[0].triangles)
+        return 0;
+    if (!nativeGuestRange(context + 17180, 4) || !nativeGuestRange(device + 12428, 4))
+        return 0;
+    const unsigned tillAudit = 63u - (recordRepeatCounts.audit & 63u);
+    if (!tillAudit) return 0;
+    const size_t maxElements = (std::min)(remaining, (std::min)(size_t(tillAudit), size_t(64)));
+    if (fastRepeatEmitterMode == 2) {
+        StoredGeometryCache::FastBatchInput in{elements[0].vertices, elements[0].indices,
+                                              elements[0].first, uint32_t(elements[0].triangles) * 3u};
+        StoredGeometryCache::FastBatchOutput out;
+        if (storedGeometryCache().drawFastBatch(base, boundVertex, &in, 1, &out) != 1) return 0;
+        checkState.active = true;
+        checkState.expectedBoundIB = out.boundIndexBuffer;
+        checkState.device = device;
+        checkState.vertices = out.vertices;
+        checkState.indices = out.indices;
+        checkState.firstIndex = out.firstIndex;
+        checkState.indexCount = out.indexCount;
+        lastRepeatCheckOutcome.valid = true;
+        lastRepeatCheckOutcome.queued = false;
+        return 0;
+    }
+    size_t scan = 1;
+    while (scan < maxElements && elements[scan].vertices == boundVertex &&
+           elements[scan].indices && elements[scan].triangles) {
+        ++scan;
+    }
+    std::array<StoredGeometryCache::FastBatchInput, 64> inputs;
+    std::array<StoredGeometryCache::FastBatchOutput, 64> outputs;
+    for (size_t j = 0; j < scan; ++j) {
+        inputs[j] = {elements[j].vertices, elements[j].indices, elements[j].first,
+                     uint32_t(elements[j].triangles) * 3u};
+    }
+    const size_t verified = storedGeometryCache().drawFastBatch(base, boundVertex, inputs.data(), scan, outputs.data());
+    if (!verified) return 0;
+    size_t queued = 0;
+    uint32_t lastBoundIB = 0;
+    try {
+        std::lock_guard<std::mutex> lock(queueMutex);
+        if (!active || !repeatAnchorPending()) return 0;
+        const WorldDraw& state = *repeatAnchor.draw;
+        if (state.material == WorldMaterial::post && state.fragmentName == "XREngine_DepthFog") return 0;
+        const size_t maxQueue = liveStreaming() ? livePartCommands : size_t(4096);
+        const size_t availQueue = pending.size() < maxQueue ? (maxQueue - pending.size()) : 0;
+        const size_t maxProcess = (std::min)(verified, availQueue);
+        if (!maxProcess) return 0;
+        const auto* firstV = outputs[0].vertices;
+        if (!firstV || (outputs[0].pinEpoch && outputs[0].pinEpoch != framePinEpoch)) return 0;
+        bool vInserted = pendingGeometry.contains(firstV);
+        const size_t vExtraVerts = vInserted ? 0 : firstV->vertexCount;
+        const size_t vExtraBytes = vInserted ? 0 : firstV->bytes();
+        if (pendingWorldVertices + vExtraVerts > 4 * 1024 * 1024 ||
+            pendingGeometryBytes + vExtraBytes > worldGeometryByteLimit) return 0;
+        if (pending.capacity() < pending.size() + maxProcess) pending.reserve(pending.size() + maxProcess);
+        const auto* stateAttr = state.attributes.data();
+        const bool needFogObserve = screenFog.watching && (stateAttr[95] & 4) &&
+                                    !((stateAttr[95] & 2) && stateAttr[96] == 3) && state.targets[4] && screenFog.enabled;
+        const auto* unownedWorld = repeatAnchor.draw;
+        const StoredGeometry* prevTrackedI = nullptr;
+        for (; queued < maxProcess; ++queued) {
+            const auto& item = outputs[queued];
+            const auto* iPtr = item.indices;
+            if (!iPtr) break;
+            const bool iAlreadyTracked = (iPtr == firstV) ? vInserted : (iPtr == prevTrackedI || pendingGeometry.contains(iPtr));
+            size_t additionalVertices = vInserted ? 0 : vExtraVerts;
+            size_t additionalBytes = vInserted ? 0 : vExtraBytes;
+            bool needInsertI = false;
+            if (!iAlreadyTracked && iPtr != firstV) {
+                additionalVertices += iPtr->vertexCount;
+                additionalBytes += iPtr->bytes();
+                needInsertI = true;
+            }
+            if (pendingWorldVertices + additionalVertices > 4 * 1024 * 1024 ||
+                pendingGeometryBytes + additionalBytes > worldGeometryByteLimit) break;
+            if (needFogObserve && !screenFogObserveRepeat(state, screenFogGeometryKey(firstV->id, iPtr->id,
+                                                                                        item.firstIndex, item.indexCount)))
+                break;
+            auto& command = pending.emplace_back();
+            command.promptContext = state.promptContext;
+            command.world = unownedReference(unownedWorld);
+            if (!vInserted) {
+                if (pendingGeometry.insert(firstV)) {
+                    pendingGeometryBytes += firstV->bytes();
+                    pendingWorldVertices += firstV->vertexCount;
+                }
+                vInserted = true;
+            }
+            if (needInsertI && pendingGeometry.insert(iPtr)) {
+                pendingGeometryBytes += iPtr->bytes();
+                pendingWorldVertices += iPtr->vertexCount;
+            }
+            prevTrackedI = iPtr;
+            command.repeat = {unownedReference(firstV), unownedReference(iPtr),
+                              item.firstIndex, item.indexCount, item.pinEpoch};
+            lastBoundIB = item.boundIndexBuffer;
+        }
+        pendingCounts.worldDraws += queued;
+        worldQueued += queued;
+    } catch (...) { return 0; }
+    if (!queued) return 0;
+    writeNativeGuest32(base, context + 17180, nativeGuest32(base, context + 17180) & 0x3FFFFFFFu);
+    writeNativeGuest32(base, device + 12428, lastBoundIB);
+    recordRepeatCounts.audit += uint32_t(queued);
+    recordRepeatCounts.repeats += queued;
+    fogEmitter.armed = false;
+    fogEmitter.elementActive = false;
+    fogEmitter.executed += queued;
+    ++fastRepeatEmitterCounts.batches;
+    fastRepeatEmitterCounts.batched += queued;
+    return queued;
+}
+void screenFogEmitterVerifyRepeatCheck(uint8_t* base, const FastRepeatCheckState& checkState) noexcept {
+    if (!checkState.active) return;
+    ++fastRepeatEmitterCounts.checked;
+    if (!fogEmitter.observed || fogEmitter.absorbed) return;
+    const uint32_t actualIB = nativeGuest32(base, checkState.device + 12428);
+    const uint32_t actualCtxFlags = nativeGuest32(base, context + 17180) & 0xC0000000u;
+    bool mismatch = (actualIB != checkState.expectedBoundIB) || (actualCtxFlags != 0);
+    if (lastRepeatCheckOutcome.valid && lastRepeatCheckOutcome.queued) {
+        if (lastRepeatCheckOutcome.vertices != checkState.vertices ||
+            lastRepeatCheckOutcome.indices != checkState.indices ||
+            lastRepeatCheckOutcome.firstIndex != checkState.firstIndex ||
+            lastRepeatCheckOutcome.indexCount != checkState.indexCount)
+            mismatch = true;
+    }
+    if (mismatch && ++fastRepeatEmitterCounts.mismatches <= 16) {
+        std::fprintf(stderr, "[FastRepeatEmitter] MISMATCH actualIB=%08X expectedIB=%08X ctxHi=%08X queued=%d\n",
+            actualIB, checkState.expectedBoundIB, actualCtxFlags, int(lastRepeatCheckOutcome.queued));
+    }
+    lastRepeatCheckOutcome.valid = false;
+}
+// A predicted repeat that was captured in full instead: it must equal its anchor in everything but geometry.
+static void auditRepeatedWorld(const WorldDraw& fresh) {
+    auto& counts=recordRepeatCounts;
+    std::lock_guard<std::mutex> lock(queueMutex);
+    if(!repeatAnchorPending())return;
+    ++counts.audits;
+    const char* field=nullptr;
+    if(sameCapturedWorldDraw(*repeatAnchor.draw,fresh,field,true)) {++counts.agreed;return;}
+    if(field && std::strcmp(field,"textureObjects")==0 &&
+       repeatAnchor.draw->textureIds==fresh.textureIds &&
+       sameCapturedWorldDraw(*repeatAnchor.draw,fresh,field,true,true)) {
+        // A background streaming worker updated a guest texture's residency
+        // header between the anchor and this repeat without going through a
+        // completed publish; invalidate the anchor's texture generations and
+        // let this full capture become the new anchor instead of disabling repeats.
+        for(unsigned s=0;s<16;++s) {
+            const auto& a=repeatAnchor.draw->textureObjects[s];
+            const auto& b=fresh.textureObjects[s];
+            if(a.object!=b.object || a.storage!=b.storage || a.firstMip!=b.firstMip ||
+               a.width!=b.width || a.height!=b.height || a.format!=b.format ||
+               a.exponent!=b.exponent || a.faces!=b.faces || a.mipLevels!=b.mipLevels) {
+                if(fresh.textureIds[s])bumpColorId(fresh.textureIds[s]);
+            }
+        }
+        ++counts.streamInvalidated;
+        return;
+    }
+    ++counts.mismatches;
+    if(!counts.failed) {
+        counts.failed=true;
+        std::fprintf(stderr,"[RecordRepeat] MISMATCH field=%s: a predicted repeat differs from its anchor; every draw is captured in full again\n",
+            field?field:"?");
+    }
+}
+void previewObserveWorld(uint8_t* base,const StoredDraw& geometry) {
+    previewObserveWorldInto(base,geometry);
+}
+void previewObserveWorld(uint8_t* base,StoredDraw&& geometry) {
+    previewObserveWorldInto(base,std::move(geometry));
+}
+// NATIVE_LAYER_BEGIN: stored-draw observation through the native layer, with exact fallback to
+// the original sequence (resolve, captureEngineVertexBindings, previewObserveWorld) whenever the
+// fast path cannot decide. Check mode runs both and queues the original result.
+namespace {
+struct NativeLayerCounters {
+    ThreadCounters<3> hot; // 0=fast, 1=empty, 2=immediateFast
+    void addFast() noexcept { thread_local const auto w = hot.acquireWriter(); w.increment(0); }
+    void addEmpty() noexcept { thread_local const auto w = hot.acquireWriter(); w.increment(1); }
+    void addImmediateFast() noexcept { thread_local const auto w = hot.acquireWriter(); w.increment(2); }
+    std::atomic<uint64_t> resolveFallback{}, bindingFallback{}, snapshotFallback{};
+    std::atomic<uint64_t> checked{}, mismatches{}, resolveMismatches{}, bindingMismatches{}, presenceMismatches{};
+    std::atomic<uint64_t> immediateFallback{}, immediateChecked{}, immediateMismatches{};
+    std::atomic<uint64_t> retainChecked{}, retainMismatches{};
+    std::atomic<uint64_t> frames{};
+};
+NativeLayerCounters nativeLayerCounts;
+}
+NativeLayerMode nativeLayerMode() noexcept {
+    static const NativeLayerMode mode = [] {
+        const char* value = std::getenv("DARK_NATIVE_LAYER");
+        unsigned selected = value && *value ? unsigned(std::strtoul(value, nullptr, 10)) : 1u;
+        if (selected > 2) selected = 1;
+        std::fprintf(stderr, "[NativeLayer] mode=%u (0=original capture, 1=native layer, 2=check: run both, queue original)\n", selected);
+        return NativeLayerMode(selected);
+    }();
+    return mode;
+}
+void printNativeLayerCounters() {
+    auto& c = nativeLayerCounts;
+    const auto hot = c.hot.snapshot();
+    std::fprintf(stderr, "[NativeLayer] frames=%llu fast=%llu empty=%llu resolveFallback=%llu bindingFallback=%llu snapshotFallback=%llu checked=%llu mismatches=%llu resolveMismatches=%llu bindingMismatches=%llu presenceMismatches=%llu immediateFast=%llu immediateFallback=%llu immediateChecked=%llu immediateMismatches=%llu retainChecked=%llu retainMismatches=%llu\n",
+        c.frames.load(), hot[0], hot[1], c.resolveFallback.load(), c.bindingFallback.load(), c.snapshotFallback.load(),
+        c.checked.load(), c.mismatches.load(), c.resolveMismatches.load(), c.bindingMismatches.load(), c.presenceMismatches.load(),
+        hot[2], c.immediateFallback.load(), c.immediateChecked.load(), c.immediateMismatches.load(),
+        c.retainChecked.load(), c.retainMismatches.load());
+    std::fprintf(stderr, "[FastRepeatEmitter] mode=%d batches=%llu batched=%llu checked=%llu mismatches=%llu\n",
+        fastRepeatEmitterMode, static_cast<unsigned long long>(fastRepeatEmitterCounts.batches),
+        static_cast<unsigned long long>(fastRepeatEmitterCounts.batched),
+        static_cast<unsigned long long>(fastRepeatEmitterCounts.checked),
+        static_cast<unsigned long long>(fastRepeatEmitterCounts.mismatches));
+}
+namespace {
+void nativeLayerFrame() noexcept {
+    if (nativeLayerMode() == NativeLayerMode::off) return;
+    if (nativeLayerCounts.frames.fetch_add(1, std::memory_order_relaxed) % 1000 == 999) {
+        printNativeLayerCounters();
+        printFramePins();
+        printRecordRepeat();
+        if (recordProbe) printRecordProbe();
+    }
+}
+void reportNativeLayerMismatch(const char* kind, const char* field, const StoredDraw* geometry, const WorldDraw* draw) {
+    static std::atomic<unsigned> reports{};
+    if (reports.fetch_add(1, std::memory_order_relaxed) >= 48) return;
+    std::fprintf(stderr, "[NativeLayerMismatch] kind=%s field=%s frame=%llu geometry=%08X program=%s material=%u\n",
+        kind, field ? field : "-", nativeLayerCounts.frames.load(),
+        geometry && geometry->vertices ? geometry->vertices->address : 0u,
+        draw ? draw->fragmentName.c_str() : "-", draw ? unsigned(draw->material) : 0u);
+}
+// The exact original sequence after a resolve.
+void originalAfterResolve(uint8_t* base, StoredDraw&& owned) {
+    if (owned) captureEngineVertexBindings(base, owned.vertexBindings);
+    if (owned) previewObserveWorld(base, std::move(owned));
+}
+}
+void nativeLayerReportCheck(const char* kind, bool same) noexcept {
+    auto& counts = nativeLayerCounts;
+    counts.retainChecked.fetch_add(1, std::memory_order_relaxed);
+    if (same) return;
+    counts.retainMismatches.fetch_add(1, std::memory_order_relaxed);
+    counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+    reportNativeLayerMismatch(kind, nullptr, nullptr, nullptr);
+}
+__attribute__((hot)) void nativeLayerObserveStoredDraw(uint8_t* base, const StoredDrawRequest& request, uint32_t returnAddress,
+                                  uint32_t primitive, uint32_t baseVertex, uint32_t first, uint32_t count,
+                                  uint32_t boundVertexId, uint32_t boundIndexBuffer) noexcept {
+    auto& counts = nativeLayerCounts;
+    const bool check = nativeLayerMode() == NativeLayerMode::check;
+    StoredDraw owned;
+    auto resolved = resolveStoredDrawFast(request, storedGeometryCache(), base, returnAddress, primitive, baseVertex,
+                                          first, count, boundVertexId, boundIndexBuffer, owned);
+    if (resolved == NativeLayerResult::fallback) {
+        counts.resolveFallback.fetch_add(1, std::memory_order_relaxed);
+        owned = {};
+        try { owned = request.resolve(storedGeometryCache(), base, returnAddress, primitive, baseVertex, first, count,
+                                      boundVertexId, boundIndexBuffer); } catch (...) {}
+        try { originalAfterResolve(base, std::move(owned)); } catch (...) {}
+        return;
+    }
+    if (check) {
+        // Original resolve for comparison (diagnostic: cache statistics count it twice).
+        StoredDraw slow;
+        try { slow = request.resolve(storedGeometryCache(), base, returnAddress, primitive, baseVertex, first, count,
+                                     boundVertexId, boundIndexBuffer); } catch (...) {}
+        counts.checked.fetch_add(1, std::memory_order_relaxed);
+        if (bool(slow) != bool(owned) || slow.vertices.get() != owned.vertices.get() || slow.indices.get() != owned.indices.get() ||
+            slow.firstIndex != owned.firstIndex || slow.indexCount != owned.indexCount) {
+            counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+            counts.resolveMismatches.fetch_add(1, std::memory_order_relaxed);
+            reportNativeLayerMismatch("resolve", nullptr, &slow, nullptr);
+        }
+        if (!slow) return;
+        EngineVertexBindingState binding;
+        const auto fastBinding = owned ? currentEngineVertexBindingFast(base, binding) : NativeLayerResult::empty;
+        try { captureEngineVertexBindings(base, slow.vertexBindings); } catch (...) {}
+        const bool slowBinding = slow.vertexBindings.has_value();
+        if ((fastBinding == NativeLayerResult::ok) != slowBinding ||
+            (slowBinding && !(static_cast<const EngineVertexBindingState&>(*slow.vertexBindings) == binding))) {
+            if (fastBinding != NativeLayerResult::fallback) {
+                counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+                counts.bindingMismatches.fetch_add(1, std::memory_order_relaxed);
+                reportNativeLayerMismatch("binding", nullptr, &slow, nullptr);
+            }
+        }
+        std::shared_ptr<WorldDraw> fastDraw;
+        if (fastBinding == NativeLayerResult::ok && owned) fastDraw = captureWorldDrawFast(base, binding, owned);
+        std::shared_ptr<WorldDraw> slowDraw;
+        try { slowDraw = captureWorldDraw(base, std::move(slow)); } catch (...) {}
+        if (fastDraw && !slowDraw) {
+            counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+            counts.presenceMismatches.fetch_add(1, std::memory_order_relaxed);
+            reportNativeLayerMismatch("fast-only", nullptr, nullptr, fastDraw.get());
+        } else if (fastDraw && slowDraw) {
+            const char* field = nullptr;
+            if (!sameCapturedWorldDraw(*fastDraw, *slowDraw, field)) {
+                counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+                reportNativeLayerMismatch("draw", field, nullptr, slowDraw.get());
+            } else counts.addFast();
+        } else if (slowDraw) counts.snapshotFallback.fetch_add(1, std::memory_order_relaxed);
+        fastDraw.reset();
+        if (slowDraw) previewQueueCapturedWorld(base, std::move(slowDraw));
+        return;
+    }
+    if (resolved == NativeLayerResult::empty) { counts.addEmpty(); return; }
+    // A repeat: same record as the anchor, nothing applied for this element,
+    // no vertex program preparation since the anchor was captured.
+    bool auditRepeat = false;
+    if (repeatAnchor.valid) {
+        auto& repeat = recordRepeatCounts;
+        if (!repeat.failed && recordElementUnchanged() && repeatAnchor.record == fogEmitter.recordSerial &&
+            repeatAnchor.prepares == engineVertexProgramPrepares()) {
+            if (!(++repeat.audit & 63)) auditRepeat = true;
+            else if (queueRepeatedWorld(owned)) { ++repeat.repeats; return; }
+            else ++repeat.declined;
+        }
+        repeatAnchor.valid = false; // The full capture below becomes the anchor.
+    }
+    EngineVertexBindingState binding;
+    if (currentEngineVertexBindingFast(base, binding) != NativeLayerResult::ok) {
+        counts.bindingFallback.fetch_add(1, std::memory_order_relaxed);
+        try { originalAfterResolve(base, std::move(owned)); } catch (...) {}
+        return;
+    }
+    auto draw = captureWorldDrawFast(base, binding, owned);
+    if (!draw) {
+        counts.snapshotFallback.fetch_add(1, std::memory_order_relaxed);
+        try { originalAfterResolve(base, std::move(owned)); } catch (...) {}
+        return;
+    }
+    counts.addFast();
+    if (recordProbe) [[unlikely]] probeCapturedDraw(*draw);
+    if (auditRepeat) [[unlikely]] auditRepeatedWorld(*draw);
+    try { if (screenFogTake(base, binding, draw)) return; } catch (...) {}
+    lastQueuedWorld = {};
+    previewQueueCapturedWorld(base, std::move(draw));
+    if (recordRepeatMode == 1 && lastQueuedWorld.draw && fogEmitter.elementActive && fogEmitter.thread == currentThreadIdFast()) {
+        static_cast<QueuedWorld&>(repeatAnchor) = lastQueuedWorld;
+        repeatAnchor.record = fogEmitter.recordSerial;
+        repeatAnchor.prepares = engineVertexProgramPrepares();
+        repeatAnchor.valid = true;
+        ++recordRepeatCounts.anchors;
+    }
+}
+// Immediate world draws after their original geometry snapshot (non-diagnostic runs only).
+// true: the draw was fully handled; false: the caller continues with the original sequence.
+bool nativeLayerObserveImmediate(uint8_t* base, uint32_t device, StoredDraw& geometry) noexcept {
+    const auto mode = nativeLayerMode();
+    if (mode == NativeLayerMode::off) return false;
+    auto& counts = nativeLayerCounts;
+    try {
+        if (mode == NativeLayerMode::check) {
+            EngineVertexBindingState binding;
+            const auto fastBinding = currentEngineVertexBindingFast(base, binding);
+            StoredDraw references = geometry;
+            std::shared_ptr<WorldDraw> fastDraw;
+            if (fastBinding == NativeLayerResult::ok && binding.deviceAddress == device)
+                fastDraw = captureWorldDrawFast(base, binding, references);
+            // The original non-diagnostic sequence: bindings, device check, capture, queue.
+            std::shared_ptr<WorldDraw> slowDraw;
+            if (captureEngineVertexBindings(base, geometry.vertexBindings) && geometry.vertexBindings->deviceAddress == device)
+                slowDraw = captureWorldDraw(base, std::move(geometry));
+            counts.immediateChecked.fetch_add(1, std::memory_order_relaxed);
+            const char* field = nullptr;
+            const bool same = fastBinding == NativeLayerResult::fallback ||
+                (fastDraw ? slowDraw && sameCapturedWorldDraw(*fastDraw, *slowDraw, field) : true);
+            if (!same) {
+                counts.immediateMismatches.fetch_add(1, std::memory_order_relaxed);
+                counts.mismatches.fetch_add(1, std::memory_order_relaxed);
+                reportNativeLayerMismatch("immediate", field, nullptr, slowDraw ? slowDraw.get() : fastDraw.get());
+            }
+            fastDraw.reset();
+            if (slowDraw) previewQueueCapturedWorld(base, std::move(slowDraw));
+            return true;
+        }
+        EngineVertexBindingState binding;
+        if (currentEngineVertexBindingFast(base, binding) != NativeLayerResult::ok || binding.deviceAddress != device) {
+            counts.immediateFallback.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        auto draw = captureWorldDrawFast(base, binding, geometry);
+        if (!draw) { counts.immediateFallback.fetch_add(1, std::memory_order_relaxed); return false; }
+        counts.addImmediateFast();
+        previewQueueCapturedWorld(base, std::move(draw));
+        return true;
+    } catch (...) {}
+    return false;
+}
+// NATIVE_LAYER_END
+void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t count) {
+    if (!active || !worldActive || !device || uint64_t(device)+12456>0x100000000ull) return;
     // Task-59 bounded pre-capture failure diagnostics. diagnose is read once;
     // when false the original path below runs with no extra guest reads,
     // logging, hashing or allocations. Failure collection never stops after
@@ -1601,7 +2592,6 @@ void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices
     uint32_t beFlags=0,id=0,boundVal=0,descriptor=0;
     bool haveAttr=false;
     auto fail=[&](unsigned category,const ImmediateCaptureReason* reason=nullptr) {
-        capture.rejected(category == 6 ? FrameIntegrityReason::exception : FrameIntegrityReason::capture);
         if(diagnose)reportImmediateCapture(category,smokeTex0,device,indices,count,
             beFlags,id,boundVal,descriptor,reason,haveAttr);
     };
@@ -1623,6 +2613,7 @@ void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices
         ImmediateCaptureReason reason;
         if (!snapshotImmediateWorldGeometry(base,descriptor,indices,count,std::move(stored),geometry,
             diagnose?&reason:nullptr)) {fail(3,diagnose?&reason:nullptr);return;}
+        if(!diagnose && nativeLayerObserveImmediate(base,device,geometry))return; // NATIVE_LAYER
         if(!captureEngineVertexBindings(base,geometry.vertexBindings)) {fail(4);return;}
         if(geometry.vertexBindings->deviceAddress!=device) {fail(5);return;}
         if(diagnose && smoke && immediateSmokeSuccessLogged.fetch_add(1,std::memory_order_relaxed)<2)
@@ -1631,73 +2622,62 @@ void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices
                 frames.load(std::memory_order_relaxed),GetTickCount64(),smokeTex0,
                 device,indices,count,descriptor,id,
                 geometry.vertices?geometry.vertices->vertexCount:0u,geometry.indexCount,beFlags);
-        previewObserveWorld(base,std::move(geometry),&capture);
+        previewObserveWorld(base,std::move(geometry));
     } catch (...) { fail(6); }
 }
 void previewObserveClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,float depth,uint32_t stencil,const std::array<int32_t,4>& rectangle) {
     if (!active) return;
-    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::clear});
-    if(!capture.captureAllowed())return;
+    screenFogBeforeQueue(nullptr);
     try {
         auto clear=std::make_shared<WorldClear>();
-        if (!snapshotWorldClear(base,device,flags,color,depth,stencil,*clear)) {capture.rejected(FrameIntegrityReason::capture);return;}
-        if(rectangle[2]<rectangle[0] || rectangle[3]<rectangle[1]) {capture.rejected(FrameIntegrityReason::invalidState);return;}
-        const bool emptyRectangle=rectangle[2]==rectangle[0] || rectangle[3]==rectangle[1];
+        if (!snapshotWorldClear(base,device,flags,color,depth,stencil,*clear)) return;
+        if(rectangle[2]<rectangle[0] || rectangle[3]<rectangle[1])return;
         clear->rectangle=rectangle;
+        screenFogObserveClear(*clear);
         std::unique_lock lock(queueMutex);
-        if (!reservePreviewCommand(lock)) {notePendingContentMutation();++pendingCounts.clearDrops;capture.rejected(FrameIntegrityReason::budget);return;}
-        SimpleMesh command;command.worldClear=std::move(clear);appendPreviewCommand(std::move(command),capture);
-        if(emptyRectangle)capture.empty();else capture.accepted();
-    } catch (...) {capture.rejected(FrameIntegrityReason::exception);}
+        if (!reservePreviewCommand(lock)) {++pendingCounts.clearDrops;return;}
+        SimpleMesh command;command.worldClear=std::move(clear);pending.push_back(std::move(command));
+    } catch (...) {}
 }
 void previewObserveDecodedTriangles(uint8_t* base, uint32_t indices, uint32_t capacity, uint32_t produced) {
     if (!active) return;
-    PreviewCaptureScope capture(!worldActive);
-    if(!capture.captureAllowed())return;
     ++decodedBatches;
     // Original 8225DE78 allocates at most 8192 BE16 indices per chunk and
     // passes the produced count directly to triangle-list DrawIndexed.
-    if (!capacity || capacity > 8192 || produced > capacity || produced % 3) {
-        ++decodedInvalid;capture.rejected(FrameIntegrityReason::invalidState);return;
-    }
-    if (!produced) {capture.empty();return;}
+    if (!capacity || capacity > 8192 || produced > capacity || produced % 3) { ++decodedInvalid; return; }
+    if (!produced) return;
     decodedIndices += produced;
-    if (submitTriangles(base, indices, produced / 3,&capture)) ++decodedAccepted;
+    if (submitTriangles(base, indices, produced / 3)) ++decodedAccepted;
 }
 bool previewWorldActive() {return worldActive;}
 void previewObserveResolve(uint8_t* base,uint32_t device,uint32_t flags,uint32_t rectangle,uint32_t destination,
                            uint32_t offset,uint32_t color,float depth,uint32_t stencil,uint32_t face,uint32_t mip) {
     if(!active || !worldActive) return;
-    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::resolve});
-    if(!capture.captureAllowed())return;
+    screenFogBeforeQueue(nullptr);
     try {
         auto resolve=std::make_shared<WorldResolve>();
-        if(!snapshotWorldResolve(base,device,flags,rectangle,destination,offset,color,depth,stencil,face,mip,*resolve)) {capture.rejected(FrameIntegrityReason::capture);return;}
-        std::unique_lock lock(queueMutex);if(!reservePreviewCommand(lock)) {notePendingContentMutation();++pendingCounts.resolveDrops;capture.rejected(FrameIntegrityReason::budget);return;}
-        SimpleMesh command;command.worldResolve=std::move(resolve);appendPreviewCommand(std::move(command),capture);
-        capture.accepted();
-    }catch(...){capture.rejected(FrameIntegrityReason::exception);}
+        if(!snapshotWorldResolve(base,device,flags,rectangle,destination,offset,color,depth,stencil,face,mip,*resolve)) return;
+        std::unique_lock lock(queueMutex);if(!reservePreviewCommand(lock)) {++pendingCounts.resolveDrops;return;}
+        SimpleMesh command;command.worldResolve=std::move(resolve);pending.push_back(std::move(command));
+    }catch(...){}
 }
-void previewObservePresent(uint8_t* base,uint32_t frontbuffer,uint32_t device) {
+void previewObservePresent(uint8_t* base,uint32_t frontbuffer) {
     if(!active || !worldActive) return;
-    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::present});
-    if(!capture.captureAllowed())return;
+    screenFogBeforeQueue(nullptr);
     try {
         auto texture=std::make_shared<WorldTexture>();
-        if(!snapshotWorldTexture(base,frontbuffer,*texture)) {capture.rejected(FrameIntegrityReason::capture);return;}
+        if(!snapshotWorldTexture(base,frontbuffer,*texture)) return;
         std::unique_lock lock(queueMutex);
-        if(liveStreaming() && !reservePreviewCommand(lock)) {capture.rejected(FrameIntegrityReason::budget);return;}
-        SimpleMesh command;command.worldPresent=std::move(texture);appendPreviewCommand(std::move(command),capture);
-        capture.accepted();
-    }catch(...){capture.rejected(FrameIntegrityReason::exception);}
+        if(liveStreaming())reservePreviewCommand(lock);
+        SimpleMesh command;command.worldPresent=std::move(texture);pending.push_back(std::move(command));
+    }catch(...){}
 }
-void previewObserveDisplayGamma(uint8_t* base,uint32_t ramp,bool piecewise,uint32_t device) {
+void previewObserveDisplayGamma(uint8_t* base,uint32_t ramp,bool piecewise) {
     if(!active)return;
-    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::gamma});
-    if(!capture.captureAllowed())return;
+    screenFogBeforeQueue(nullptr);
     try {
         std::array<uint8_t,1536> bytes{};
-        if(!copyRenderMemory(base,ramp,bytes.data(),bytes.size())) {capture.rejected(FrameIntegrityReason::capture);return;}
+        if(!copyRenderMemory(base,ramp,bytes.data(),bytes.size()))return;
         DisplayGamma gamma;gamma.piecewise=piecewise;
         for(unsigned channel=0;channel<3;++channel) {
             for(unsigned entry=0;entry<(piecewise?128u:256u);++entry) {
@@ -1708,46 +2688,110 @@ void previewObserveDisplayGamma(uint8_t* base,uint32_t ramp,bool piecewise,uint3
         }
         std::unique_lock lock(queueMutex);
         static std::shared_ptr<const DisplayGamma> previous;
-        if(previous && *previous==gamma) {capture.empty();return;}
-        if(liveStreaming() && !reservePreviewCommand(lock)) {capture.rejected(FrameIntegrityReason::budget);return;}
+        if(previous && *previous==gamma)return;
+        if(liveStreaming())reservePreviewCommand(lock);
         auto table=std::make_shared<DisplayGamma>(std::move(gamma));
-        SimpleMesh command;command.displayGamma=table;appendPreviewCommand(std::move(command),capture);
+        SimpleMesh command;command.displayGamma=table;pending.push_back(std::move(command));
         previous=std::move(table);
-        capture.accepted();
-    }catch(...){capture.rejected(FrameIntegrityReason::exception);}
+    }catch(...){}
+}
+namespace {
+struct PreviewRetireWorker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::condition_variable drainedCv;
+    std::deque<std::vector<SimpleMesh>> queue;
+    bool busy=false;
+    bool stop=false;
+    std::thread thread;
+
+    void ensureStarted() {
+        if(!thread.joinable())thread=std::thread([this]{run();});
+    }
+    void run() {
+        for(;;) {
+            std::vector<SimpleMesh> batch;
+            {
+                std::unique_lock lock(mutex);
+                cv.wait(lock,[this]{return stop || !queue.empty();});
+                if(queue.empty()) {
+                    if(stop)return;
+                    continue;
+                }
+                batch=std::move(queue.front());
+                queue.pop_front();
+                busy=true;
+            }
+            batch.clear();
+            {
+                std::lock_guard recycleLock(queueMutex);
+                returnRecycledFrameLocked(std::move(batch));
+            }
+            {
+                std::lock_guard lock(mutex);
+                busy=false;
+                if(queue.empty())drainedCv.notify_all();
+            }
+        }
+    }
+    void enqueue(std::vector<SimpleMesh>&& batch) {
+        {
+            std::lock_guard lock(mutex);
+            ensureStarted();
+            if(queue.size()<2) {
+                queue.push_back(std::move(batch));
+                cv.notify_one();
+                return;
+            }
+        }
+        batch.clear();
+        std::lock_guard recycleLock(queueMutex);
+        returnRecycledFrameLocked(std::move(batch));
+    }
+    void drain() {
+        std::unique_lock lock(mutex);
+        drainedCv.wait(lock,[this]{return queue.empty() && !busy;});
+    }
+    ~PreviewRetireWorker() {
+        {
+            std::lock_guard lock(mutex);
+            stop=true;
+        }
+        cv.notify_all();
+        if(thread.joinable())thread.join();
+    }
+};
+PreviewRetireWorker& previewRetireWorker() {
+    static PreviewRetireWorker worker;
+    return worker;
+}
 }
 void setPreviewFrameBackpressure(bool enabled,bool streaming) {
-    {std::lock_guard lock(queueMutex);
-        notePendingContentMutation();
-        if(!enabled && pendingIntegrity.snapshot().epoch) pendingIntegrity.cancel();
-        frameBackpressure=enabled;streamLargeFrames=enabled && streaming;}
+    {std::lock_guard lock(queueMutex);frameBackpressure=enabled;streamLargeFrames=enabled && streaming;}
     if(!enabled)frameConsumed.notify_all();
+    if(!enabled || !streaming)previewRetireWorker().drain();
 }
-PreviewLifecycleQueueDiagnostic previewLifecycleQueueDiagnostic() {
+void setPreviewFrameTimelineEnabled(bool enabled) {
     std::lock_guard lock(queueMutex);
-    return {pendingContentGeneration.value,waitingPublishers,pendingContentGeneration.exhausted};
+    if(!pending.empty() || frameReady)throw std::logic_error("Configure frame timeline before guest entry");
+    frameTimelineEnabled=enabled;pendingTimeline={};producerTimelineClock={};timelinePartThread=0;
 }
-void previewBeginHistogram(unsigned bin,RenderFrameWitness::SourceSpec source) {
-    if(!active || !worldActive)return;
-    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,source);
-    if(!capture.captureAllowed())return;
-    if(bin>=histogramResults.size() || activeHistogram || activeFlare) {capture.rejected(FrameIntegrityReason::invalidState);return;}
+void previewBeginHistogram(unsigned bin) {
+    if(!active || !worldActive || bin>=histogramResults.size() || activeHistogram || activeFlare)return;
+    screenFogBeforeQueue(nullptr);
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
     auto& result=histogramResults[bin];if(!result)result=std::make_shared<WorldQueryResult>();
     activeHistogram=std::make_shared<WorldQuery>();activeHistogram->result=result;
     SimpleMesh command;command.worldQuery=activeHistogram;command.worldQueryBegin=true;
-    appendPreviewCommand(std::move(command),capture);
-    capture.accepted();
+    pending.push_back(std::move(command));
 }
-void previewEndHistogram(RenderFrameWitness::SourceSpec source) {
-    PreviewCaptureScope capture(active && worldActive,FrameIntegrityReason::capture,source);
-    if(!capture.captureAllowed())return;
-    if(!activeHistogram) {capture.rejected(FrameIntegrityReason::invalidState);return;}
+void previewEndHistogram() {
+    if(!activeHistogram)return;
+    screenFogBeforeQueue(nullptr);
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
-    SimpleMesh command;command.worldQuery=std::move(activeHistogram);appendPreviewCommand(std::move(command),capture);
-    capture.accepted();
+    SimpleMesh command;command.worldQuery=std::move(activeHistogram);pending.push_back(std::move(command));
 }
 bool previewReadHistogram(unsigned bin,uint64_t& samples) {
     std::lock_guard lock(queueMutex);
@@ -1756,11 +2800,9 @@ bool previewReadHistogram(unsigned bin,uint64_t& samples) {
     if(value==UINT64_MAX)return false;
     samples=value;return true;
 }
-void previewBeginFlare(unsigned id,RenderFrameWitness::SourceSpec source) {
-    if(!active || !worldActive)return;
-    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,source);
-    if(!capture.captureAllowed())return;
-    if(id>flareQueryMaximumId || activeHistogram || activeFlare) {capture.rejected(FrameIntegrityReason::invalidState);return;}
+void previewBeginFlare(unsigned id) {
+    if(!active || !worldActive || id>flareQueryMaximumId || activeHistogram || activeFlare)return;
+    screenFogBeforeQueue(nullptr);
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
     // The u16 key bounds this lazy map to at most 65536 result owners. Keep
@@ -1768,17 +2810,14 @@ void previewBeginFlare(unsigned id,RenderFrameWitness::SourceSpec source) {
     auto& result=flareResults[id];if(!result)result=std::make_shared<WorldQueryResult>();
     activeFlare=std::make_shared<WorldQuery>();activeFlare->result=result;
     SimpleMesh command;command.worldQuery=activeFlare;command.worldQueryBegin=true;
-    appendPreviewCommand(std::move(command),capture);
-    capture.accepted();
+    pending.push_back(std::move(command));
 }
-void previewEndFlare(RenderFrameWitness::SourceSpec source) {
-    PreviewCaptureScope capture(active && worldActive,FrameIntegrityReason::capture,source);
-    if(!capture.captureAllowed())return;
-    if(!activeFlare) {capture.rejected(FrameIntegrityReason::invalidState);return;}
+void previewEndFlare() {
+    if(!activeFlare)return;
+    screenFogBeforeQueue(nullptr);
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
-    SimpleMesh command;command.worldQuery=std::move(activeFlare);appendPreviewCommand(std::move(command),capture);
-    capture.accepted();
+    SimpleMesh command;command.worldQuery=std::move(activeFlare);pending.push_back(std::move(command));
 }
 bool previewReadFlare(unsigned id,uint64_t& samples) {
     std::lock_guard lock(queueMutex);
@@ -1789,62 +2828,77 @@ bool previewReadFlare(unsigned id,uint64_t& samples) {
     samples=value;return true;
 }
 namespace {
-bool sameIntegrityProof(const FrameIntegrityProof& a,const FrameIntegrityProof& b) noexcept {
-    const auto& x=a.counts;const auto& y=b.counts;
-    return a.epoch==b.epoch && a.frameId==b.frameId && a.known==b.known && a.sealed==b.sealed &&
-        a.cancelled==b.cancelled && a.reasons==b.reasons && x.attempted==y.attempted &&
-        x.accepted==y.accepted && x.safeEmpty==y.safeEmpty && x.fallback==y.fallback &&
-        x.rejected==y.rejected && x.unknown==y.unknown && x.outstanding==y.outstanding;
+void printFramePins() {
+    size_t geometry=0,images=0;uint32_t epoch=0;
+    {std::lock_guard lock(queueMutex);geometry=lastFrameGeometryPins;images=lastFrameImagePins;epoch=framePinEpoch;}
+    std::fprintf(stderr,"[EngineFramePins] owned=%u epoch=%u lastFrameGeometry=%zu lastFrameImages=%zu staleRepins=%llu staleDrops=%llu\n",
+        unsigned(drawReferencesOwned),epoch,geometry,images,stalePinRepins.load(),stalePinDrops.load());
+    if(drawPinCheck)printDrawPinCheck();
 }
-void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last,PreviewCaptureBoundary* boundary) {
-    ensureFrameLifecycle();
-    ensureFrameIntegrity();
-    // Freeze only an observation candidate. Payload/proof/part publication keeps
-    // its original order after the wait, which releases queueMutex to producers.
-    const bool lifecycleEnabled=frameLifecycleSource().enabled();
-    auto candidate=pendingLifecycle;
-    std::optional<FrameLifecycleAccumulator> renderCandidate;
-    if(RenderFrameWitness::enabled())renderCandidate.emplace(pendingRenderSemanticLifecycle);
-    const auto observation=lifecycleEnabled?frameLifecycleSource().read():LifecycleObservation{};
-    if(lifecycleEnabled)candidate.observe(observation);
-    if(lifecycleEnabled&&renderCandidate&&renderCandidate->started())renderCandidate->observe(observation);
-    if(renderCandidate&&renderCandidate->started())RenderFrameWitness::observeSemanticIdentity(*renderCandidate,renderSemanticIdentityFirst,observation);
-    const auto generation=pendingContentGeneration.value,epoch=integrityCollectionEpoch();
-    const auto logicalFrame=frames.load(std::memory_order_relaxed);
-    const auto integrity=pendingIntegrity.snapshot();
-    const auto partIndex=pendingIntegrityPart;
-    const auto previousCompleted=previousFrameCompletedLifecycleSequence;
-    const bool first=pendingFirst,backpressure=frameBackpressure,streaming=streamLargeFrames;
+void checkDrawPins() {
+    std::vector<const StoredGeometry*> cachePins;
+    storedGeometryCache().pinnedNow(cachePins);
+    std::unordered_set<const void*> pinned(cachePins.begin(),cachePins.end());
+    for(const auto& owner:framePins->geometry)pinned.insert(owner.get());
+    for(const auto& owner:framePins->images)pinned.insert(owner.get());
+    auto& counts=drawPinCheckCounts;
+    const auto check=[&](const auto& reference,const char* kind,const WorldDraw& draw) {
+        if(!reference)return;
+        ++counts.references;
+        if(reference.use_count()) {++counts.owning;return;}
+        if(pinned.contains(reference.get()))return;
+        if(++counts.unpinned<=16)std::fprintf(stderr,"[DrawPinCheck] UNPINNED %s program=%s drawEpoch=%u epoch=%u\n",
+            kind,draw.fragmentName.c_str(),draw.geometry.pinEpoch,framePinEpoch);
+    };
+    for(const auto& command:pending)if(command.world) {
+        const auto& draw=*command.world;++counts.draws;
+        check(draw.geometry.vertices,"vertices",draw);check(draw.geometry.indices,"indices",draw);
+        check(command.repeat.vertices,"repeat vertices",draw);check(command.repeat.indices,"repeat indices",draw);
+        for(const auto& image:draw.textures)check(image,"image",draw);
+    }
+    if((++counts.parts&8191)==4096)printDrawPinCheck();
+}
+void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
+    const auto publishStart=frameTimelineEnabled?previewTimelineNowNs():0;
     {
-        struct WaitingPublisher {
-            WaitingPublisher(){++waitingPublishers;}
-            ~WaitingPublisher(){--waitingPublishers;}
-        } waiting;
         const auto* ctx=currentContext;
         StallProfiler::Scope stallWait(StallProfiler::Section::Wait, "preview frame producer backpressure",
             ctx ? ctx->lastFunction : 0, ctx ? uint32_t(ctx->lr) : 0,
             reinterpret_cast<uint64_t>(&frameConsumed), "frameConsumed condition variable");
-        frameConsumed.wait(lock,[]{return !frameBackpressure || !frameReady;});
+        frameConsumed.wait(lock,[]{return !frameBackpressure || readyParts.size()<readyPartDepth;});
     }
-    uint64_t fallbackReasons=0;
-    const auto reason=[&](PreviewLifecycleScopeFallback bit){fallbackReasons|=uint64_t(bit);};
-    if(pendingContentGeneration.exhausted)reason(PreviewLifecycleScopeFallback::generationExhausted);
-    if(generation!=pendingContentGeneration.value)reason(PreviewLifecycleScopeFallback::contentChanged);
-    if(integrity.frameId!=logicalFrame+1 || logicalFrame!=frames.load(std::memory_order_relaxed) || partIndex!=pendingIntegrityPart ||
-       first!=pendingFirst || previousCompleted!=previousFrameCompletedLifecycleSequence)
-        reason(PreviewLifecycleScopeFallback::identityChanged);
-    if(!sameIntegrityProof(integrity,pendingIntegrity.snapshot()))reason(PreviewLifecycleScopeFallback::proofChanged);
-    if(!epoch || integrity.epoch!=epoch || epoch!=integrityCollectionEpoch())reason(PreviewLifecycleScopeFallback::epochChanged);
-    const auto lifecycleConfiguration=frameLifecycleSource().configuration();
-    if(observation.configurationExhausted || lifecycleConfiguration.exhausted ||
-       observation.configurationGeneration!=lifecycleConfiguration.value ||
-       lifecycleEnabled!=frameLifecycleSource().enabled() || backpressure!=frameBackpressure || streaming!=streamLargeFrames)
-        reason(PreviewLifecycleScopeFallback::configurationChanged);
-    // No unlock is permitted between this revalidation and packet publication.
-    notePendingContentMutation();
+    if(frameTimelineEnabled) {
+        const auto afterWait=previewTimelineNowNs();
+        pendingTimeline.publishWaitNs+=uint64_t((std::max)(int64_t(0),afterWait-publishStart));
+        const auto tid=GetCurrentThreadId();
+        if(!timelinePartThread)timelinePartThread=tid;
+        else if(timelinePartThread!=tid)pendingTimeline.mixedProducerThreads=true;
+        uint64_t run=0;
+        for(const auto& command:pending) {
+            using K=PreviewCommandKind;K kind=K::Gui;
+            // Match the consumer's command precedence exactly, including the
+            // false query-end marker. Ordinary queued kinds are exclusive.
+            if(command.displayGamma)kind=K::Gamma;
+            else if(command.worldQuery)kind=command.worldQueryBegin?K::QueryBegin:K::QueryEnd;
+            else if(command.worldClear)kind=K::Clear;
+            else if(command.worldResolve)kind=K::Resolve;
+            else if(command.worldPresent)kind=K::Present;
+            else if(command.world)kind=K::World;
+            ++pendingTimeline.kinds[unsigned(kind)];
+            if(kind==K::World) {
+                if(!run)++pendingTimeline.worldRuns;
+                pendingTimeline.maxWorldRun=(std::max)(pendingTimeline.maxWorldRun,++run);
+            } else run=0;
+        }
+    }
     pendingCounts.commands+=pending.size();++pendingCounts.parts;
     for(const auto& command:pending)if(command.world)++pendingCounts.passes[size_t(command.world->material)];
     if(!last)++streamedParts;
+    if(frameTimelineEnabled && last) {
+        pendingTimeline.logicalFrame=frames.load()+1;
+        pendingTimeline.commands=pendingCounts.commands;pendingTimeline.worldAttempts=pendingCounts.worldDraws;
+        pendingTimeline.parts=pendingCounts.parts;
+    }
     if(last) {
     queueHighWater.store((std::max)(queueHighWater.load(std::memory_order_relaxed),pendingCounts.commands),std::memory_order_relaxed);
     if(pendingCounts.commands>4096 || pendingCounts.commandDrops || pendingCounts.vertexDrops ||
@@ -1861,75 +2915,73 @@ void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last,PreviewCapt
     }
     pendingCounts={};pendingGuiDraws=0;++frames;
     }
-    if (frameLifecycleSource().enabled()) {
-        if(!fallbackReasons) {
-            pendingLifecycle=std::move(candidate);
-            if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started()) {
-                pendingRenderSemanticLifecycle=std::move(*renderCandidate);
-                renderSemanticIdentityLast=observation.identityChangeGeneration;
-                renderSemanticIdentityExhausted|=observation.identityChangeExhausted;
-            }
-        } else {
-            const auto fallback=frameLifecycleSource().read(); // Original conservative fallback.
-            pendingLifecycle.observe(fallback);
-            if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started()) {
-                pendingRenderSemanticLifecycle.observe(fallback);
-                renderSemanticIdentityLast=fallback.identityChangeGeneration;
-                renderSemanticIdentityExhausted|=fallback.identityChangeExhausted;
-                RenderFrameWitness::observeSemanticIdentity(pendingRenderSemanticLifecycle,renderSemanticIdentityFirst,fallback);
-            }
-        }
-        pendingLifecycle.noteObservationScope(!fallbackReasons,fallbackReasons);
-        if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started())
-            pendingRenderSemanticLifecycle.noteObservationScope(!fallbackReasons,fallbackReasons);
-    } else if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started())
-        pendingRenderSemanticLifecycle.noteIdentityChange(); // Disabled/reset semantic source is never positive evidence.
-    readyPart={pendingFirst,last,pendingLifecycle.snapshot(),pendingIntegrity.part(pendingIntegrityPart++,last),{}};pendingFirst=last;
-    if(RenderFrameWitness::enabled()) {
-        readyPart.renderWitness=pendingRenderWitness.part(readyPart.integrity.partIndex,last,RenderFrameWitness::terminal());
-        readyPart.renderWitness.semanticSafety=pendingRenderSemanticLifecycle.snapshot();
-        readyPart.renderWitness.semanticIdentityFirst=renderSemanticIdentityFirst;
-        readyPart.renderWitness.semanticIdentityLast=renderSemanticIdentityLast;
-        readyPart.renderWitness.semanticIdentityExhausted=renderSemanticIdentityExhausted;
-        if(last)RenderFrameWitness::noteTailPublication(readyPart.renderWitness);
+    // The part's draws rely on this epoch's owners for as long as the part exists.
+    if(drawPinCheck) [[unlikely]] {try {checkDrawPins();} catch(...) {}}
+    if(!pending.empty())pending.front().retained=framePins;
+    std::shared_ptr<FramePins> retiredPins;
+    if(last && ++framePinAge>=previewPinEpochFrames) {
+        // Close the epoch's set: the owners the geometry cache collected join
+        // it, and both sides start the next epoch. The set of the epoch
+        // before the one that just ended is released below, outside the lock;
+        // its parts were retired long ago unless the consumer is far behind.
+        framePinAge=0;
+        try {
+            framePinEpoch=storedGeometryCache().takePins(framePins->geometry);
+            lastFrameGeometryPins=framePins->geometry.size();lastFrameImagePins=framePins->images.size();
+            auto next=std::make_shared<FramePins>();
+            next->geometry.reserve(framePins->geometry.size());next->images.reserve(framePins->images.size());
+            retiredPins=std::move(previousFramePins);previousFramePins=std::move(framePins);framePins=std::move(next);
+        } catch(...) {}
     }
-    if(last) {
-        previousFrameCompletedLifecycleSequence = readyPart.lifecycle.completedSequence;
-        pendingLifecycle.reset();
-        if(RenderFrameWitness::enabled()) {
-            previousRenderSemanticCompleted=readyPart.renderWitness.semanticSafety.completedSequence;
-            pendingRenderSemanticLifecycle.reset();pendingRenderWitness.reset();
-            renderSemanticIdentityFirst=renderSemanticIdentityLast=0;renderSemanticIdentityExhausted=false;
-        }
-    }
-    ready = std::move(pending); pending.clear();
+    // Without backpressure the newest publication replaces unconsumed ones.
+    if(!frameBackpressure)readyParts.clear();
+    auto& readyPart=readyParts.emplace_back();
+    readyPart.part={pendingFirst,last,previewMotionBlurEnabled()};pendingFirst=last;
+    readyPart.commands=std::move(pending); pending.clear();
+    ++pendingPartSerial;
     // The consumer returns only empty storage. Reuse capacity without moving
     // thousands of commands through the vector's growth stages every frame.
-    pending.swap(recycledFrame);
+    if (!recycledFrames.empty()) {
+        auto best = std::max_element(recycledFrames.begin(), recycledFrames.end(),
+            [](const auto& a, const auto& b) { return a.capacity() < b.capacity(); });
+        pending.swap(*best);
+        if (best + 1 != recycledFrames.end()) *best = std::move(recycledFrames.back());
+        recycledFrames.pop_back();
+    }
     if(pending.capacity())frameBufferReuses.fetch_add(1,std::memory_order_relaxed);
     pendingVertices = pendingVideoBytes = pendingColorBytes = 0;
     pendingGeometry.clear();pendingGeometryBytes=pendingWorldVertices=0;
     pendingWorldImages.clear();pendingWorldImageBytes=0;frameReady = true;
-    if(last)PreviewCaptureBoundaryAccess::bind(boundary);
+    if(frameTimelineEnabled) {
+        if(last) {
+            // Last DELIVERED replay time belongs to this producer publication,
+            // not a later frame being built while the display presents it.
+            pendingTimeline.producerReplayUs=-1; // No replay clock is configured here.
+            const auto boundary=previewTimelineBoundary();
+            pendingTimeline.publishWallNs+=uint64_t((std::max)(int64_t(0),boundary.wallNs-publishStart));
+            producerTimelineClock.finish(pendingTimeline,boundary);
+            readyPart.part.diagnostics=pendingTimeline;pendingTimeline={};timelinePartThread=0;
+        } else pendingTimeline.publishWallNs+=uint64_t((std::max)(int64_t(0),previewTimelineNowNs()-publishStart));
+    }
     lock.unlock();frameAvailable.notify_one();
+    retiredPins.reset();
     lock.lock();
 }
 }
-void previewEndFrame(PreviewCaptureBoundary* boundary) {
-    if(captureAdmissionClosed.load(std::memory_order_acquire))return;
+void previewEndFrame() {
     StallProfiler::Scope stallRender(StallProfiler::Section::Rendering, "previewEndFrame");
     EngineCpuScope profile(EnginePhase::handoff);
     recordEngineFrameProcessor();
+    nativeLayerFrame(); // NATIVE_LAYER: periodic counter report
     if (!active) return;
-    PreviewCaptureBoundary publication(PreviewCaptureBoundaryKind::none);
-    if(!publication.captureAllowed()||(boundary&&!boundary->captureAllowed()))return;
     std::unique_lock lock(queueMutex,std::defer_lock);
     {
         StallProfiler::Scope stallWait(StallProfiler::Section::Wait, "previewEndFrame queue mutex",
             0,0,reinterpret_cast<uint64_t>(&queueMutex),"preview queue mutex");
         lock.lock();
     }
-    publishPreviewPart(lock,true,boundary);
+    publishPreviewPart(lock,true);
+    frameMotionBlur.store(-1,std::memory_order_release);
 }
 bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,PreviewFramePart* part) {
     StallProfiler::Scope stallRender(StallProfiler::Section::Rendering, "takePreviewFrame");
@@ -1939,39 +2991,47 @@ bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,P
             0,0,reinterpret_cast<uint64_t>(&queueMutex),"preview queue mutex");
         lock.lock();
     }
-    if(waitMilliseconds && !frameReady) {
+    if(waitMilliseconds && readyParts.empty()) {
         StallProfiler::Scope stallWait(StallProfiler::Section::Wait, "preview frame consumer wait",
             0,0,reinterpret_cast<uint64_t>(&frameAvailable),"frameAvailable condition variable");
-        frameAvailable.wait_for(lock,std::chrono::milliseconds(waitMilliseconds),[]{return frameReady;});
+        frameAvailable.wait_for(lock,std::chrono::milliseconds(waitMilliseconds),[]{return !readyParts.empty();});
     }
-    if (!frameReady) return false;
-    if(part)*part=readyPart;
-    auto completed=std::move(ready);ready.clear();frameReady=false;
+    if (readyParts.empty()) return false;
+    const bool asyncRetire = frameBackpressure && streamLargeFrames;
+    if(part)*part=std::move(readyParts.front().part);
+    auto completed=std::move(readyParts.front().commands);
+    readyParts.pop_front();frameReady=!readyParts.empty();
     lock.unlock();frameConsumed.notify_one();
     // Retiring thousands of draw snapshots must not hold the producer's
     // queue lock. Their immutable shared resources outlive either frame.
     frame.swap(completed);
+    if(asyncRetire && completed.size()>=256) {
+        previewRetireWorker().enqueue(std::move(completed));
+        return true;
+    }
     completed.clear();
     // Never destroy retained resources under queueMutex. Publish only the
-    // cleared allocation, retaining at most one spare command buffer.
+    // cleared allocation, retaining a small pool of spare command buffers.
     {std::lock_guard recycleLock(queueMutex);
-        if(completed.capacity()>recycledFrame.capacity())completed.swap(recycledFrame);
+        returnRecycledFrameLocked(std::move(completed));
     }
     return true;
 }
 void printPreviewCounters() {
     if (!active) return;
+    uint64_t queued=0;
+    {std::lock_guard lock(queueMutex);queued=worldQueued;}
     printPromptOriginCounters();
     printStoredGeometryCounters();
     printWorldCounters();
-    printWorldBankResetPerformance();
     std::fprintf(stderr,"[EngineWorldQueue] queued=%llu vertexBudgetDrops=%llu commandBudgetDrops=%llu\n",
-        worldQueued.load(),worldVertexBudgetDrops.load(),worldCommandBudgetDrops.load());
+        queued,worldVertexBudgetDrops.load(),worldCommandBudgetDrops.load());
     std::fprintf(stderr,"[EngineQueueFrames] highWater=%zu oversizedFrames=%zu\n",
         queueHighWater.load(std::memory_order_relaxed),oversizedFrames.load(std::memory_order_relaxed));
     std::fprintf(stderr,"[EngineQueueStreaming] intermediateParts=%llu imageBudgetDrops=%llu partCommandLimit=%zu geometryMiB=%zu imageMiB=%zu\n",
         streamedParts.load(),worldImageBudgetDrops.load(),livePartCommands,worldGeometryByteLimit/(1024*1024),worldImageByteLimit/(1024*1024));
     std::fprintf(stderr,"[EngineFrameBuffers] reused=%llu\n",frameBufferReuses.load(std::memory_order_relaxed));
+    printFramePins();
     printEngineTextureCounters();
     printEngineVertexDescriptorCounters();
     printEnginePaletteCounters();

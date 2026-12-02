@@ -245,6 +245,7 @@ BOOL QueryPerformanceCounter(LARGE_INTEGER *);
 BOOL QueryPerformanceFrequency(LARGE_INTEGER *);
 ULONGLONG GetTickCount64();
 DWORD GetCurrentThreadId();
+DWORD GetThreadId(HANDLE);
 DWORD GetCurrentProcessId();
 HANDLE GetCurrentProcess();
 HANDLE GetCurrentThread();

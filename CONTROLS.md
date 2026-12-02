@@ -1,5 +1,32 @@
 # Native keyboard and mouse controls
 
+**Movement options:** In **Options > Controls > Movement Style**, choose
+**Original** or **Alternate Movement** with Left/Right, the mouse wheel, or
+confirm. Changes apply immediately and save for the next launch. Original is
+the default.
+
+Alternate Movement uses a 198-unit/second run speed, quick starts and stops,
+normalized diagonals and stronger air steering. Hold **Alt** to walk at 99
+units/second; remap Walk on the final Keyboard Controls page. Shift retains
+Zoom. Crouching halves speed. The jump eases smoothly around the apex; softer descending gravity
+and a fall-speed limit ease the return to the ground. Its camera keeps a level horizon. The original
+eye position, crouch pose and camera collision still apply. Scripted movement, ladders, swimming and noclip use
+their original handling.
+
+**Alternate Movement is experimental.** Some contact/camera snags remain under
+investigation. F5 > Player Speed scales horizontal movement in either style from
+0.25x to 4x; 1x is the center line and retains the speeds above. This remains a
+session-only developer option. Jump impulse
+and gravity are independent of this slider. Click or drag the track, or use
+Left/Right. Video Settings > FOV uses the same slider interaction:
+Original is the minimum at the far left, and the maximum is 120 degrees.
+
+The saved preference is `[Game] MovementStyle=original|alternate` in
+`DarkRecomp.settings.ini`. Existing `doom` selections load Alternate Movement;
+removed `hl2` selections and invalid values load Original.
+See [movement notes](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/MOVEMENT.md)
+for integration details and limits.
+
 Run `Launch.cmd` for audio, or `Launch.cmd mute` for a muted game.
 Keyboard/mouse play captures the cursor as soon as Continue or a confirmed New
 Game starts loading. Camera movement begins when the gameplay client is ready;
@@ -7,6 +34,17 @@ mouse movement during loading is discarded. Escape and Alt-Tab release capture.
 The first controller detected by the game uses the same local profile as keyboard and mouse,
 regardless of its Windows controller slot. It stays selected until disconnected;
 start the game with only your preferred controller connected to choose it.
+
+DualSense controllers can connect directly over USB or Bluetooth. Cross confirms
+and Circle goes back; Options pauses, and Create or a touchpad click supplies the
+original Back action. Both sticks, analog triggers, shoulder buttons, stick
+clicks, the D-pad and normal rumble are supported. PlayStation button prompts
+appear after using the controller. Adaptive triggers and advanced haptics are
+outside this first pass.
+
+For direct DualSense input, use the controller without an XInput remapper such
+as DS4Windows or Steam Input. If Windows lists a paired Bluetooth controller but
+the game does not respond, wake it with the PS button or try a USB data cable.
 Run `LaunchWithSettings.cmd` to choose video options and language before the game
 opens, then play with audio. It reads and saves `DarkRecomp.settings.ini`, so
 the pre-game launcher and in-game Video Settings share your choices.
@@ -49,6 +87,14 @@ It plays with sound under your saved graphics settings (no captures, no profilin
 auto-skips intro videos, and writes lightweight slow-frame timings to
 `build_native/run/stutter-*.log` plus a slow-frame count at the end.
 
+To find out what is causing frame drops, use `LaunchFrameDrops.cmd` (the same as
+`Launch.cmd frame-drops`). Play for a minute or two where frames drop and press
+**F9** right after each drop you notice. Each run writes a folder
+`build_native/run/frame-drops-*` containing `frames.csv` (one row per presented
+frame), `game.log` (runtime log with slow-frame stall reports) and, when Python is
+installed, `report.txt` from `tools/analyze_frame_drops.py`. See RENDERING.md,
+"Frame-drop timeline", for the columns.
+
 Both launchers default to borderless fullscreen using your monitor's aspect ratio,
 including ultrawide and 32:9 displays. **Alt+Enter** switches between fullscreen
 and a resizable window. Gameplay expands horizontally; movies keep their
@@ -83,6 +129,16 @@ Open **Options > Video Settings** for the game's native graphics rows:
 - **Field of view:** Original or **60�120 horizontal degrees at 16:9**;
   ultrawide displays show more at the sides.
 - **Bloom:** on by default; toggle the final-composite glow.
+- **Reduce flicker:** Off by default. On holds animated lamp intensity
+  steady while preserving light switches, destruction and color fades. Applies
+  immediately and saves as `ReduceLightFlicker=1` in `[Display]` of
+  `DarkRecomp.settings.ini`; listed as **Reduce light flicker** in the settings
+  launcher. This covers light animation, not every screen flash or bloom artifact.
+  In **v0.1.10**, a destroyed lamp can keep lighting the cemetery gate with
+  this option on. To keep flicker reduction enabled, use a build that includes
+  the lamp burnout fix. If you're playing v0.1.10 and can't summon the
+  Darkling, turning **Reduce flicker** off in **Options > Video Settings**
+  lets the broken lamps go dark immediately. [Lamp burnout fix](https://github.com/portingpete/The-Darkness-Recomp/pull/166)
 - **Vertical sync:** off by default; synchronize presentation to the display.
 - **Frame limit:** 30, 60 (default), 90, 120, 144, 165, 240, 360, or Unlimited.
 - **Resolution:** 360p, 480p, 720p, 1080p, 1440p or 2160p; requires a restart.
@@ -101,6 +157,16 @@ and A work through the same original menu controls. Escape/Backspace or B goes
 back. PC graphics changes save automatically to `DarkRecomp.settings.ini` beside
 `Darkness` and apply immediately except resolution and language. Gamma uses the
 original game profile and save confirmation. A failed PC settings save is shown in the row text.
+
+**Draw distance** is in the settings launcher opened by `LaunchWithSettings.cmd`
+(the in-game Video Settings page has no free row): Original, Far (3000 units),
+Medium (2000), **Near (1500, default)** or Very near (1000). Original keeps the
+game's own ranges, which most levels leave unlimited; choose it to restore the
+original look. A shorter distance stops
+drawing props and physics objects beyond it, which lowers the draw-call count in
+large open views at the cost of distant objects disappearing; characters, pickups
+and moving engine paths are always drawn. It is saved as `DrawDistance` in
+`[Display]`; `--draw-distance N` overrides it for one run.
 
 All play modes use saved settings. Direct-launch options `--fov 100`, `--fps 120`,
 `--render-height 720`, `--fullscreen` / `--windowed`, and `--vsync` / `--no-vsync`
@@ -195,14 +261,25 @@ mode plays with sound instead of `--mute`.
 
 Press **F5** to open or close the developer panel. Select a campaign destination
 and press **Load**, choose a player speed from **0.25× to 4×**, or toggle
-**Invincible** and **Noclip**. Player controls become available once a player is active.
+**Invincible**, **Noclip**, **Infinite Ammo**, **Enemies Ignore Player** and
+**Auto-Break Nearby Lights**.
+Player controls become available once a player is active.
+**Infinite Ammo** keeps loaded rounds from being spent when you fire. Reload or
+switch weapons first if your gun is already empty.
+**Enemies Ignore Player** makes the player ineligible for ordinary AI targeting.
+Scripted damage and encounters can still occur.
+**Auto-Break Nearby Lights** breaks nearby lit fixtures as you move through a
+level. Turning it off stops breaking additional lights.
+**Unlock All Weapons** grants 14 conventional campaign firearms plus both
+Darkness guns and the power needed to use them. Use it in a combat area such
+as Pier 19. The panel reports how many weapons the current area could prepare.
 **Unlock all Darkness** grants all six original Darkness abilities.
 **Max Darkness level** raises progression to the original maximum, level 5;
 it preserves an existing higher heart count. These one-shot grants can be included
 in later autosaves. Back up your checkpoint before changing progression.
 **Enable F6 resolution shortcut** allows the live resolution hotkey for this session;
-it starts off. **Restore defaults** returns to 1× speed and disables invincibility,
-noclip and the F6 shortcut. It does not undo Darkness progression grants.
+it starts off. **Restore defaults** returns to 1× speed and disables all cheat
+toggles and the F6 shortcut. Broken lights and one-shot grants may autosave.
 **Load** closes the panel before the mission's opening sequence; press F5 to reopen it.
 
 Loading a mission restarts the current session, then loads the destination
@@ -218,7 +295,8 @@ Keyboard input uses Win32 window messages. Mouse look uses foreground Raw Input
 (`WM_INPUT` / `GetRawInputData`) with relative mouse counts. These native C++
 paths feed the AOT game's existing input ABI directly. No virtual controller,
 external remapper, or runtime interpreter is installed or required. Physical
-XInput controllers remain supported.
+XInput controllers remain supported. DualSense input uses a native Rust HID
+backend on the same background input worker, with no extra runtime DLL.
 
 Relative mouse counts are kept separately from the XInput state. Reading
 controller input does not consume mouse movement or turn it into a held stick
@@ -238,8 +316,9 @@ Raw Input uses the [Microsoft Win32 interface](https://learn.microsoft.com/en-us
 
 In-game button prompts use the light keyboard and mouse artwork from
 [Xelu's free CC0 prompt pack](https://thoseawesomeguys.com/prompts/). When a physical
-controller becomes the primary active input, prompts switch to the original
-controller artwork; keyboard/mouse activity, focus loss, or controller
+controller becomes the primary active input, prompts switch to PlayStation
+symbols for a direct DualSense connection or the original Xbox artwork for
+XInput; keyboard/mouse activity, focus loss, or controller
 disconnect restores the keyboard/mouse set. Shared action icons combine their
 bindings, such as R/Esc in menus or Shift/middle mouse during gameplay.
 Gameplay prompts use their action bindings, so portal choices show R without
@@ -296,7 +375,8 @@ options omitted, no texture-pack worker or file access is enabled.
 The [video pack tool](tools/video_mods/README.md) imports an authored WMV3 or
 Theora file for an original video pathname. Set `DARK_VIDEO_MOD_DIR` to the new
 pack directory before launching a build with the loader. Omit or clear that
-variable to select original videos. No original game file is overwritten.
+variable to select original videos. The tool also converts footage to Theora
+and imports matching local MPEG-2 TV clips with `import-tv`.
 
 The importer checks codec, frame rate, duration and audio stream layout. The
 original decoder, playback clock and screen geometry remain in use. External

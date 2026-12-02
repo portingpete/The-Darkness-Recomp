@@ -4636,9 +4636,11 @@ return color;
             }
             if (captureFrame)
                 std::fprintf(stderr, "[MetalInspectFrame] begin frame=%llu\n", frames);
-            promptSource = Native::nativeInput().promptSource() == Native::PromptInputSource::Controller
-                               ? Native::PromptRenderSource::Controller
-                               : Native::PromptRenderSource::KeyboardMouse;
+            switch (Native::nativeInput().promptSource()) {
+            case Native::PromptInputSource::Controller: promptSource = Native::PromptRenderSource::Controller; break;
+            case Native::PromptInputSource::PlayStation: promptSource = Native::PromptRenderSource::PlayStation; break;
+            case Native::PromptInputSource::KeyboardMouse: promptSource = Native::PromptRenderSource::KeyboardMouse; break;
+            }
             auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = target;
             pass.colorAttachments[0].loadAction = MTLLoadActionClear;

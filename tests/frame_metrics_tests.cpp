@@ -1,4 +1,6 @@
 #include "app/windows/frame_metrics.h"
+#include "app/windows/fps_counter.h"
+#include "renderer/d3d11/fps_overlay.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -283,7 +285,32 @@ int main() {
             const auto reset=t.onPresent(t0+ms(80),S_OK,empty,true,false);
             require(reset.serial==1 && !reset.shouldLog,"Disabled/unpresented state survived reset");
         }
-        std::puts("FrameMetricsContract passed: completed-only percentiles, growing age, epoch-zero, stall/recovery, present outcomes and rendered separation verified without wall clock.");
+        {
+            FpsCounter counter;
+            counter.reset(t0);
+            require(counter.text() == "-- FPS", "initial FPS counter label wrong");
+            require(!counter.onFrame(t0 + ms(100)), "sub-cadence frame must not publish");
+            for (unsigned i = 1; i < 29; ++i)
+                (void)counter.onFrame(t0 + ms(int(i) * 16));
+            require(counter.onFrame(t0 + ms(500)), "500ms cadence must publish FPS readout");
+            require(counter.text() == "60 FPS  16.7 MS", "steady 60 FPS formatting wrong");
+            require(!counter.onTick(t0 + ms(1200)), "sub-1s idle must not drop to 0 FPS");
+            require(counter.onTick(t0 + ms(1500)) && counter.text() == "0 FPS", "stale idle must report 0 FPS");
+            require(!counter.onTick(t0 + ms(2500)), "unchanged 0 FPS must not trigger redundant invalidation");
+            const auto raster = DarkRecomp::FpsOverlay::rasterize(counter.text());
+            require(raster.width > 0 && raster.height > 0 && raster.rgba.size() == size_t(raster.width) * raster.height * 4,
+                    "FPS overlay raster dimensions invalid");
+            bool hasBrightGlyph = false;
+            for (size_t i = 0; i < raster.rgba.size(); i += 4)
+                if (raster.rgba[i] >= 200 && raster.rgba[i + 3] == 255) { hasBrightGlyph = true; break; }
+            require(hasBrightGlyph, "FPS overlay raster has no visible glyph pixels");
+            const auto placed = DarkRecomp::FpsOverlay::topRightPlacement(raster.width, raster.height, 1280, 720);
+            require(placed.x > 0 && placed.y > 0 && placed.x + placed.width <= 1280.f && placed.y + placed.height <= 720.f,
+                    "FPS overlay placement escaped 720p viewport");
+            const auto tiny = DarkRecomp::FpsOverlay::topRightPlacement(raster.width, raster.height, 64, 64);
+            require(tiny.x >= 0 && tiny.y >= 0, "FPS overlay placement negative on tiny viewport");
+        }
+        std::puts("FrameMetricsContract passed: completed-only percentiles, growing age, epoch-zero, stall/recovery, present outcomes, rendered separation and FPS counter verified without wall clock.");
         std::puts("FrameStreamingMetrics: non-present loops, complete-frame timing, zero fabricated outcomes, single-charge tail and reset passed.");
         std::puts("FrameOutlierContract passed: disabled gate, baseline, miss accumulation, reset, rate-limit, cap and threshold verified without wall clock.");
         return 0;

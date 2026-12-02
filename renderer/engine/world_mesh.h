@@ -1,8 +1,10 @@
 #pragma once
 #include "stored_geometry.h"
 #include "simple_mesh.h"
+#if defined(__APPLE__)
 #include "world_control_block_allocator.h"
 #include "world_texture_capture_trace.h"
+#endif
 #include <atomic>
 #include <string>
 #include <string_view>
@@ -44,6 +46,7 @@ struct WorldSampler {
     float bias=0;
 };
 WorldSampler decodeWorldSampler(const std::array<uint32_t,6>& state) noexcept;
+#if defined(__APPLE__)
 // The GPU needs immutable geometry and prepared constants, not a second copy
 // of the 4 KiB engine constant bank used to validate those constants.
 struct WorldGeometry {
@@ -51,6 +54,9 @@ struct WorldGeometry {
     uint32_t firstIndex=0,indexCount=0;
     explicit operator bool() const {return vertices && indices;}
 };
+#else
+// WorldGeometry is declared in simple_mesh.h (a queued command can carry one).
+#endif
 // Original82861698/8285E378 latch these words into the device. Surface objects
 // are temporary descriptors, not storage owners, and may be edited or recycled
 // before the render consumer executes the command.
@@ -104,6 +110,7 @@ struct WorldDraw : WorldSurfaceTargets {
     std::array<EngineVector,64> fragmentConstants{};
     std::array<uint16_t,16> textureIds{};
     uint16_t textureMask=0xFFFF; // Conservative original-source usage; manual draws retain all slots.
+#if defined(__APPLE__)
     // Captured bound objects whose sampler descriptor was unsupported. The
     // backend intersects this with reflected live slots before certifying an
     // equivalent default. Synthetic/default samplers intentionally leave zero.
@@ -117,6 +124,50 @@ struct WorldDraw : WorldSurfaceTargets {
     PromptRenderContext promptContext = PromptRenderContext::Menu;
     bool subtitle = false;
 };
+#else
+    std::array<WorldTexture,16> textureObjects{};
+    std::array<WorldSampler,16> samplers{};
+    std::array<std::shared_ptr<const ColorImage>,16> textures{};
+    PromptRenderContext promptContext = PromptRenderContext::Menu;
+    bool subtitle = false;
+    // Screen-space depth fog (screen_fog.h). Nonzero: this XREngine_DepthFog
+    // draw stands for its whole run and is rendered as one pass over the
+    // eligible pixels; 2 also requires the stored depth to equal the snapshot
+    // taken at fogDepthSnapshot. fogClearDepth is the pass's cleared depth.
+    // Bit 4 (DARK_SCREEN_FOG_VERIFY): draw the geometry as captured, then
+    // compare with the pass; fogVerifyStay counts the run's fog draws that
+    // would have stayed per object.
+    uint8_t screenFog = 0;
+    bool fogDepthSnapshot = false; // Copy the depth target before this draw.
+    uint16_t fogVerifyStay = 0;
+    float fogClearDepth = 0;
+};
+// One draw of a part, kept beyond the part. Its stored geometry and images
+// may be unowned references (unowned_reference.h) that are valid only while
+// the part's owners exist; the result shares those owners.
+inline std::shared_ptr<const WorldDraw> keepWorldDraw(const std::vector<SimpleMesh>& part,size_t index) {
+    struct Kept {std::shared_ptr<const void> retained;std::shared_ptr<const WorldDraw> draw;};
+    std::shared_ptr<const WorldDraw> owner=part[index].world;
+    if(owner && owner.use_count()==0) {
+        const WorldDraw* target=owner.get();
+        for(size_t i=index;i-->0;) {
+            if(part[i].world.get()==target && part[i].world.use_count()!=0) {
+                owner=part[i].world;
+                break;
+            }
+        }
+    }
+    auto kept=std::make_shared<Kept>(Kept{part.front().retained,std::move(owner)});
+    return std::shared_ptr<const WorldDraw>(kept,kept->draw.get());
+}
+struct WorldCaptureCounters {
+    uint64_t observed=0,captured=0,rejected=0;
+    std::array<uint64_t,5> submitted{};
+    uint64_t motionBatchesSkipped=0;
+};
+WorldCaptureCounters worldCaptureCounters() noexcept;
+void recordSkippedMotionBatch();
+#endif
 uint16_t worldFragmentTextureMask(std::string_view name,uint32_t flags) noexcept;
 struct WorldResolve : WorldSurfaceTargets {
     WorldTexture destination;
@@ -181,12 +232,14 @@ struct ImmediateCaptureReason {
 bool snapshotImmediateWorldGeometry(uint8_t* base,uint32_t descriptor,uint32_t indices,uint32_t indexCount,
                                     std::shared_ptr<const StoredGeometry> stored,StoredDraw&,
                                     ImmediateCaptureReason* reason=nullptr) noexcept;
+#if defined(__APPLE__)
 // Cumulative retention attempts across producer threads. Collisions are
 // occupied, unequal small-snapshot buckets; oversized snapshots count as
 // misses without entering the fixed 512 * 16 KiB per-thread cache.
 struct ImmediateGeometryCachePerformance {uint64_t hits=0,misses=0,collisions=0,oversize=0;};
 ImmediateGeometryCachePerformance immediateGeometryCachePerformance() noexcept;
 void printImmediateGeometryCachePerformance();
+#endif
 bool prepareWorldVertexProgram(const EngineVertexBindingSnapshot&, WorldVertexOptions&, WorldVertexConstants&) noexcept;
 // Shader identity only. Live preparation separately validates stages, inputs
 // and constant ranges before publishing a draw; initialization uses authored
@@ -220,6 +273,7 @@ bool snapshotWorldDraw(uint8_t* base, const StoredDraw&, WorldDraw&) noexcept;
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,const StoredDraw&) noexcept;
 // Consume only the geometry references, and only after successful capture.
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,StoredDraw&&) noexcept;
+#if defined(__APPLE__)
 // ON-only TLS counts cover last-owner recycling on the CALLING thread,
 // including rejected captures. They count cleared rows, not guest reads,
 // process totals or host memory bandwidth. OFF does not initialize this TLS.
@@ -236,8 +290,14 @@ struct WorldControlBlockCachePerformance {
 };
 WorldControlBlockCachePerformance worldControlBlockCachePerformance() noexcept;
 void printWorldControlBlockCachePerformance();
+#endif
 bool snapshotWorldClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,
                         float depth,uint32_t stencil,WorldClear&) noexcept;
 void printWorldCounters();
 void recordWorldSubmission(WorldMaterial material);
+#if defined(__APPLE__)
 }
+#else
+void recordWorldSubmissions(WorldMaterial material,uint64_t count);
+}
+#endif
