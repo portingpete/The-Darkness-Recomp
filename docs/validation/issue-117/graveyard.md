@@ -137,6 +137,20 @@ clustered on return, with a 45.32 ms maximum. Engine CPU in that frame was
 over sustained stretches of the dense view, with intermittent late frames.
 The captures do not identify what delayed the producer on those frames.
 
+### Sensitivity to the return view
+
+With verbose movement and camera probes disabled, a quiet 30-second arrival
+at 2,952 median world draws ran at 59.91 FPS (17.75 ms p99). A later quiet
+return at a different camera depth drew 3,004 and ran at **32.10 FPS**
+(239.03 ms p99, 600.90 ms maximum). The renderer uploaded a median of
+50 images per frame, averaging 16.43 MiB/frame. Moving back to 2,952 draws
+in that same process produced **55.65 FPS** over the remaining 24.82 seconds
+(24.72 ms p99). These are accepted world presents with notify and a fixed
+256 MiB budget. The deeper angle is a separate workload. The 256 MiB
+optimization still falls short of a reliable 60 FPS across the courtyard.
+
+### Automatic budget
+
 With the ordinary Release executable and automatic budgeting, notify
 delivered 60.00 FPS in all three ten-second holds. The selected cache
 budget ranged from 1,066 to 1,482 MiB across the holds. P99 intervals were
