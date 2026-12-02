@@ -517,10 +517,11 @@ static void testSynchronization(PPCContext& ctx, uint32_t scratch) {
         check(mapGuestProcessors({{0,0,0,0},{0,1,0,0},{0,2,1,0},{0,3,1,0}},0,15)==
               std::array<unsigned,6>{0,2,0,2,0,2},"Small host did not prefer different physical cores");
         check(guestProcessorMask(63,mapGuestProcessors({},0,0))==0,"Empty host topology produced a processor mask");
-        // Issue #162: only the unpaced pump pass inside 825A4278 yields; 0 restores the original loop.
+        // The original and yield-only loops remain available for comparisons.
         check(applicationPollModeFrom(nullptr)==ApplicationPollMode::yield &&
               applicationPollModeFrom("0")==ApplicationPollMode::original &&
               applicationPollModeFrom("1")==ApplicationPollMode::yield &&
+              applicationPollModeFrom("notify")==ApplicationPollMode::notify &&
               applicationPollModeFrom("00")==ApplicationPollMode::yield,"Application poll mode parsing changed");
         check(applicationPollPass(true,0x825A4388) && !applicationPollPass(false,0x825A4388) &&
               !applicationPollPass(true,0x825A42A0) && !applicationPollPass(true,0x825A42E4),

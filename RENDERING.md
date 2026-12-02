@@ -711,12 +711,22 @@ and relocks, with no delay; its sibling loop above sleeps 10 ms per pass. In
 this port the loop ran about 1.8 million passes per second and kept a host
 core busy at any frame cap. On a four-core CPU without SMT (issue #162, i5-7400) it competed
 with the engine, display and worker threads for every core and for those
-locks. `runtime/native/application_poll.cpp` now calls `SwitchToThread` after
-each pump returns at `825A4388`, where the thread holds none of the locks:
-threads ready on that processor run first, and with nothing ready the call
-returns at once. The predicate, timeout, lock order and pump calls are
-unchanged. `DARK_APP_POLL=0` restores the original loop, and the log reports
-`[ApplicationPoll]` waits, passes and yields every 30 seconds.
+locks. The host can wait after the pump returns at `825A4388`, where the
+application thread holds none of those locks.
+
+With `DARK_APP_POLL=notify`, the per-frame call from `820DE198` can wait on a host
+condition variable after an empty pump. The producer at `82236248` publishes after submitting
+work. The buffer-return path at `825A46A0` publishes after signaling the
+guest event. A generation sampled before entering the guest wait catches
+publications that raced the empty check. A one-millisecond timeout lets the
+guest recheck other state. If the pump found a fence, it still yields and
+rechecks the fence through the guest code. All guest queue operations and
+timeout checks run normally.
+
+The default and `DARK_APP_POLL=1` use the yield-only loop. `DARK_APP_POLL=0`
+selects the original busy loop. The 30-second `[ApplicationPoll]` reports
+include pump passes, successful yields and host queue waits. See the
+[Canal Street CPU and frame-time measurements](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/validation/issue-117/README.md).
 
 Measured with `chinatown-tour` at 60 FPS, the process restricted to four
 i9-14900K E-cores (`start /affinity F0000`) to approximate the reporter's CPU,

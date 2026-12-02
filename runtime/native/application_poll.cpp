@@ -2,17 +2,28 @@
 #include "ppc_recomp_shared.h"
 
 #include <windows.h>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 
 using namespace DarkRecomp::Native;
 
 namespace {
+const char* modeName(ApplicationPollMode mode) {
+    switch (mode) {
+    case ApplicationPollMode::original: return "original";
+    case ApplicationPollMode::yield: return "yield";
+    default: return "notify";
+    }
+}
+
 ApplicationPollMode applicationPollMode() {
     static const ApplicationPollMode mode = [] {
         const auto selected = applicationPollModeFrom(std::getenv("DARK_APP_POLL"));
         std::fprintf(stderr, "[ApplicationPoll] mode=%s (DARK_APP_POLL=0 restores the original loop)\n",
-            selected == ApplicationPollMode::original ? "original" : "yield");
+            modeName(selected));
         return selected;
     }();
     return mode;
@@ -34,21 +45,51 @@ uint64_t qpcFrequency() {
 // thread, but 820E2E50 can reach it from another thread as well.
 struct PollState {
     bool insideWait = false;
+    bool frameWait = false;
+    bool sawFence = false;
+    uint64_t observed = 0, parks = 0;
     uint64_t waits = 0, passes = 0, yields = 0, reportStart = 0;
     unsigned reports = 0;
 };
 thread_local PollState poll;
+
+// More than one guest thread can produce work. The generation preserves a
+// publication between the guest's last empty check and the host wait.
+std::mutex queueMutex;
+std::condition_variable queueChanged;
+uint64_t generation = 0;
+
+void publish() {
+    if (applicationPollMode() != ApplicationPollMode::notify) return;
+    {
+        std::lock_guard lock(queueMutex);
+        ++generation;
+    }
+    queueChanged.notify_all();
+}
+
+void waitForPublication() {
+    std::unique_lock lock(queueMutex);
+    if (generation == poll.observed) {
+        ++poll.parks;
+        // Bound the delay for other guest state changes without a publisher.
+        queueChanged.wait_for(lock, std::chrono::milliseconds(1),
+            [] { return generation != poll.observed; });
+    }
+    poll.observed = generation;
+}
 
 void report() {
     const auto now = qpcNow();
     if (!poll.reportStart) { poll.reportStart = now; return; }
     if (now - poll.reportStart < qpcFrequency() * 30 || poll.reports >= 32) return;
     ++poll.reports;
-    std::fprintf(stderr, "[ApplicationPoll] tid=%u mode=%s seconds=%.1f waits=%llu passes=%llu yieldedToReadyThreads=%llu\n",
-        unsigned(GetCurrentThreadId()), applicationPollMode() == ApplicationPollMode::original ? "original" : "yield",
+    std::fprintf(stderr, "[ApplicationPoll] tid=%u mode=%s seconds=%.1f waits=%llu passes=%llu yieldedToReadyThreads=%llu queueWaits=%llu\n",
+        unsigned(GetCurrentThreadId()), modeName(applicationPollMode()),
         double(now - poll.reportStart) / double(qpcFrequency()), static_cast<unsigned long long>(poll.waits),
-        static_cast<unsigned long long>(poll.passes), static_cast<unsigned long long>(poll.yields));
-    poll.waits = poll.passes = poll.yields = 0;
+        static_cast<unsigned long long>(poll.passes), static_cast<unsigned long long>(poll.yields),
+        static_cast<unsigned long long>(poll.parks));
+    poll.waits = poll.passes = poll.yields = poll.parks = 0;
     poll.reportStart = now;
 }
 }
@@ -58,16 +99,52 @@ PPC_FUNC(sub_825A4278) {
     ++poll.waits;
     report();
     const bool outer = !poll.insideWait;
+    const bool previousFrameWait = poll.frameWait;
+    poll.frameWait = outer && ctx.lr == applicationFrameWaitReturn &&
+        applicationPollMode() == ApplicationPollMode::notify;
+    if (poll.frameWait) {
+        std::lock_guard lock(queueMutex);
+        poll.observed = generation;
+    }
     poll.insideWait = true;
     __imp__sub_825A4278(ctx, base);
+    poll.frameWait = previousFrameWait;
     if (outer) poll.insideWait = false;
 }
 
 extern "C" PPC_FUNC(__imp__sub_822360B8);
 PPC_FUNC(sub_822360B8) {
     const bool pass = applicationPollPass(poll.insideWait, uint32_t(ctx.lr));
+    if (pass) poll.sawFence = false;
     __imp__sub_822360B8(ctx, base);
     if (!pass) return;
     ++poll.passes;
-    if (applicationPollMode() == ApplicationPollMode::yield && SwitchToThread()) ++poll.yields;
+    if (poll.frameWait && !poll.sawFence) {
+        waitForPublication();
+    } else if (applicationPollMode() != ApplicationPollMode::original && SwitchToThread()) {
+        ++poll.yields;
+    }
+}
+
+// The pump calls this guest fence query only after finding a queue entry.
+// Preserve its result and keep polling while the GPU can make progress.
+extern "C" PPC_FUNC(__imp__sub_8285D8E0);
+PPC_FUNC(sub_8285D8E0) {
+    if (ctx.lr == 0x8223612C) poll.sawFence = true;
+    __imp__sub_8285D8E0(ctx, base);
+}
+
+// The submit path can link a new entry into the pump queue.
+extern "C" PPC_FUNC(__imp__sub_82236248);
+PPC_FUNC(sub_82236248) {
+    __imp__sub_82236248(ctx, base);
+    publish();
+}
+
+// 825A46A0 links a completed buffer and then signals its guest event.
+extern "C" PPC_FUNC(__imp__sub_828A9F20);
+PPC_FUNC(sub_828A9F20) {
+    const bool returnedBuffer = ctx.lr == 0x825A478C;
+    __imp__sub_828A9F20(ctx, base);
+    if (returnedBuffer) publish();
 }

@@ -1,0 +1,43 @@
+wait world
+wait 1000
+dev open
+wait menu
+dev mission NY1_Chinatown:ny1+layer1
+dev open
+wait player
+wait 1000
+dev close
+83 2200
+capture
+wait 19000
+68 600
+76 800
+capture
+87 2200
+capture
+wait 7500
+65 300
+74 250
+87 1500
+capture
+74 650
+capture
+wait 5000
+capture
+wait 45000
+87 700
+76 650
+capture
+87 1800
+capture
+wait 12000
+65 1100
+capture
+87 1100
+capture
+74 750
+capture
+wait 1100
+capture
+wait 70000
+quit
