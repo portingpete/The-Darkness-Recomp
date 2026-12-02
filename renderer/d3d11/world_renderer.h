@@ -1,5 +1,6 @@
 #pragma once
 #include "renderer/engine/world_mesh.h"
+#include "renderer/engine/texture_demand_history.h"
 #include "constant_ring_buffer.h"
 #include "gpu_pass_profiler.h"
 #include "streaming_geometry_ring.h"
@@ -342,8 +343,16 @@ private:
     StringCache<std::unique_ptr<WorldVertexShaderD3D11>> shaders_;
     uint64_t vertexShaderCompileCount_=0;
     std::unordered_map<uint64_t,Surface> surfaces_;
-    struct Image {std::shared_ptr<const ColorImage> source;Ptr<ID3D11ShaderResourceView> view;uint64_t used=0;size_t bytes=0;};
+    struct Image {
+        std::shared_ptr<const ColorImage> source;
+        Ptr<ID3D11ShaderResourceView> view;
+        uint64_t used=0;
+        size_t bytes=0;
+        unsigned lastHitFrame=0;
+        void hit(uint64_t serial,unsigned frame) noexcept {used=serial;lastHitFrame=frame;}
+    };
     std::unordered_map<const ColorImage*,Image> images_;
+    TextureDemandHistory imageDemandHistory_;
     size_t imageBytes_=0;
     size_t imageBudget_=512*1024*1024;
     size_t imageHardwareBudget_=512*1024*1024;

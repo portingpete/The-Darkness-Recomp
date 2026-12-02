@@ -7,6 +7,7 @@
 // guest allocation instead. This function overwrites that scratch span only.
 #include "renderer/engine/texture_upload.h"
 #include "renderer/engine/texture_mip_layout.h"
+#include "renderer/engine/texture_demand_history.h"
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -605,6 +606,23 @@ inline void run(uint8_t* base, uint32_t scratch) {
 } // namespace TextureUploadTests
 
 static void testTextureUpload(uint8_t* base = nullptr, uint32_t scratchAddress = 0) {
+    // A newly visible working set can alternate between two keys while the
+    // previous frame's hits occupy the cache. Each repeated miss must become
+    // eligible for admission, and the evidence must expire at the next frame.
+    DarkRecomp::TextureDemandHistory demand;
+    constexpr uintptr_t first = 0x101, second = 0x202;
+    using TextureUploadTests::expect;
+    expect(!demand.repeated(1, first) && !demand.repeated(1, second),
+           "First demands in a new working set were treated as repeats");
+    expect(demand.repeated(1, first) && demand.repeated(1, second) && demand.repeated(1, first),
+           "Alternating evicted textures did not become repeated demands");
+    expect(!demand.repeated(2, second) && !demand.repeated(2, first),
+           "Demand history leaked into the next frame");
+    expect(demand.repeated(2, second) && demand.repeated(2, first),
+           "The next frame did not learn repeated demands independently");
+    DarkRecomp::TextureDemandHistory independent;
+    expect(!independent.repeated(2, first) && independent.repeated(2, first),
+           "Independent texture caches shared demand history");
     TextureUploadTests::run(base, scratchAddress);
     TextureUploadTests::incremental(base, scratchAddress);
 }

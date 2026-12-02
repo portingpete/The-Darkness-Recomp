@@ -1611,7 +1611,7 @@ ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const 
     // A cached entry retains its immutable source image, validated on upload.
     if (auto it=images_.find(source.get());it!=images_.end()) {
         if(!speculative) {
-            it->second.used=++resourceUse_;
+            it->second.hit(++resourceUse_,orphanSweep_);
             imageFast_[fastPtrHash(source.get(),kImageFastShift)]={
                 source.get(),&it->second,it->second.view.Get(),
                 uint8_t(source->faces),uint8_t(source->firstMip),uint8_t(source->promptOrigin)
@@ -1634,13 +1634,20 @@ ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const 
     // until a draw uses them, so ordinary LRU eviction prefers unused images.
     // A draw's reference may own nothing; the cache entry must (unowned_reference.h).
     Image result;result.source=ownerOf(source);result.used=speculative?0:++resourceUse_;
+    if(!speculative && imageDemandHistory_.repeated(orphanSweep_,reinterpret_cast<uintptr_t>(source.get())))
+        result.lastHitFrame=orphanSweep_;
     for(unsigned mip=0;mip<desc.MipLevels;++mip)
         result.bytes+=size_t((std::max)(1u,source->width>>mip))*(std::max)(1u,source->height>>mip)*source->faces*4;
     if(source->generatedSubtitleFont && result.bytes>imageBudget_)return nullptr;
     if(speculative && (imageBytes_>imageBudget_ || result.bytes>imageBudget_-imageBytes_))return nullptr;
     auto makeRoom=[&] {
         while(!images_.empty() && imageBytes_+result.bytes>imageBudget_) {
-            auto oldest=std::min_element(images_.begin(),images_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
+            const auto evictionKey=[this](const auto& entry) {
+                return std::pair{entry.lastHitFrame && orphanSweep_-entry.lastHitFrame<=1,entry.used};
+            };
+            auto oldest=std::min_element(images_.begin(),images_.end(),[&](const auto& l,const auto& r){
+                return evictionKey(l.second)<evictionKey(r.second);
+            });
             // A draw in progress may already have chosen this view for an earlier slot.
             if(drawDepth_)retiredViews_.push_back(std::move(oldest->second.view));
             imageMemo_.fill({});
@@ -3417,7 +3424,7 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
                         if(rawImg->faces!=(cube?6u:1u))return rejected(3);
                         views[slot]=entry->view.Get();
                         firstMip=rawImg->firstMip;
-                        if(!entry->used || imageBytes_*4>=imageBudget_*3)entry->used=++resourceUse_;
+                        if(!entry->used || imageBytes_*4>=imageBudget_*3)entry->hit(++resourceUse_,orphanSweep_);
                         usedImageFast=true;
                     }
                 } else {
@@ -3433,7 +3440,7 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
                         if(fast.faces!=(cube?6u:1u))return rejected(3);
                         views[slot]=fast.view;
                         firstMip=fast.firstMip;
-                        if(imageBytes_*4>=imageBudget_*3)fast.entry->used=++resourceUse_;
+                        if(imageBytes_*4>=imageBudget_*3)fast.entry->hit(++resourceUse_,orphanSweep_);
                         usedImageFast=true;
                     }
                 }
