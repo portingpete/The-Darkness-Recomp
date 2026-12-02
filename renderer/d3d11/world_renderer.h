@@ -427,7 +427,7 @@ private:
         uint8_t faces=0,firstMip=0,promptOrigin=0;
     };
     std::vector<ImageFastEntry> imageFast_;
-    struct ImageMemo {const ColorImage* source=nullptr;ID3D11ShaderResourceView* view=nullptr;};
+    struct ImageMemo {const ColorImage* source=nullptr;Image* entry=nullptr;};
     std::array<ImageMemo,16> imageMemo_{};
     ID3D11ShaderResourceView* slotImage(unsigned slot,const std::shared_ptr<const ColorImage>&);
     // One bit per hashed key ever inserted into resolved_ (never erased one
@@ -658,7 +658,9 @@ private:
     void synchronizeSurface(Surface&,bool stencil=false);
     Surface& surface(uint64_t storageKey,uint32_t width,uint32_t height,bool depth);
     std::vector<uint8_t> readSurfaceKey(uint64_t storageKey,bool depth);
-    ID3D11ShaderResourceView* image(const std::shared_ptr<const ColorImage>&,bool speculative=false);
+    Image* cachedImage(const std::shared_ptr<const ColorImage>&,bool speculative=false);
+    ID3D11ShaderResourceView* image(const std::shared_ptr<const ColorImage>&);
+    void recordFastImageHit(Image& entry) noexcept;
     ID3D11SamplerState* sampler(const Native::WorldSampler&);
     void transfer(ID3D11ShaderResourceView*,ID3D11RenderTargetView*,const std::array<uint32_t,4>& source,
                   const std::array<uint32_t,2>& offset,float scale);
