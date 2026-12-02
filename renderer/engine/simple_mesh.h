@@ -5,6 +5,9 @@
 #include "runtime/native/frame_integrity.h"
 #include "runtime/native/render_frame_witness.h"
 #endif
+#if defined(_WIN32)
+#include "texture_pixel_storage.h"
+#endif
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -134,6 +137,18 @@ struct ColorImage {
 // line holding the fields the display thread reads for every such draw.
 struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
     ColorImage() noexcept {} // Not an aggregate: its base cannot be list-initialized.
+#if defined(_WIN32)
+    ColorImage(const ColorImage&) = default;
+    ColorImage(ColorImage&&) noexcept = default;
+    ColorImage& operator=(const ColorImage&) = default;
+    ColorImage& operator=(ColorImage&&) noexcept = default;
+    ~ColorImage() noexcept {
+        // Formats 0 and 4 are the decoded BC1 and BC3 codec tags.
+        if (authoredMips && !firstMip && faces == 1 && !promptOrigin && !generatedSubtitleFont &&
+            (sourceCodec == 0 || sourceCodec == 4 || sourceCodec == 49))
+            Native::TexturePixelStorage::retire(pixels);
+    }
+#endif
     uint32_t width = 0, height = 0;
     uint32_t faces = 1;
     GpuCacheLink gpuImgLink;
