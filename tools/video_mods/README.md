@@ -126,8 +126,9 @@ A byte-identical WMV copy played through the original decoder at 1024x576 and
 advanced to subsequent startup movies. At Canal Street Station, the original
 game decoder opened an authored 400×304 replacement for the 200×152 Duskfall
 music video. Its decoded frames showed the authored counters 78, 108 and 138
-at 3.12, 4.32 and 5.52 seconds. The 3.2.1 control exited after its first
-16 KiB read. Looping and synchronization with the XWC soundtrack still need
+at 3.12, 4.32 and 5.52 seconds. Two rendered views of the station's CRT
+showed counters 4164 and 4208 on its screen. The 3.2.1 control exited after
+its first 16 KiB read. Looping and synchronization with the XWC soundtrack still need
 in-game verification.
 
 The manifest is a UTF-8 tab-separated file with complete LF or CRLF lines:
