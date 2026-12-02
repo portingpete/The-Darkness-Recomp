@@ -70,15 +70,19 @@ the 60 FPS cap. Each executable completed one matched A/B/A route.
 ## Accepted presents with a larger cache
 
 Separate baseline and production-candidate replays used Windows DXVK 3.2
-on the RTX 5080. Both selected 2,048 MiB. All six ten-second holds recorded
+on the RTX 5080. All selected 2,048 MiB. All nine ten-second holds recorded
 599 accepted world intervals, with zero non-successful Present calls within
 those intervals. Median image uploads per frame were zero in each hold.
 
 | Version | A p99 (ms) | B p99 (ms) | A return p99 (ms) | Median submitted world draws, A / B / return |
 | --- | ---: | ---: | ---: | ---: |
-| Baseline | 17.36 | 18.94 | 17.15 | 2,940 / 276 / 2,940 |
-| Production candidate | 17.17 | 17.15 | 17.19 | 2,875 / 229 / 2,758 |
+| Baseline, notify | 17.36 | 18.94 | 17.15 | 2,940 / 276 / 2,940 |
+| Production candidate, yield | 17.17 | 17.15 | 17.19 | 2,875 / 229 / 2,758 |
+| Production candidate, notify | 17.09 | 17.09 | 17.14 | 2,925 / 273 / 2,928 |
 
-Both versions sustained the frame cap at these landmarks. The camera positions
-and draw counts differed slightly between runs. Performance on a physical
-Steam Deck remains unverified.
+Both versions sustained the frame cap at these landmarks. On the same
+production executable, mean process CPU per accepted interval at A, B and
+return measured 37.24 / 27.34 / 37.89 ms with yield and 33.76 / 20.50 /
+33.53 ms with notify. This timeline metric sums process cycles across
+threads. The camera positions and draw counts differed between runs.
+Performance on a physical Steam Deck remains unverified.
