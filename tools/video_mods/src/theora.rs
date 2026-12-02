@@ -1,0 +1,165 @@
+use super::{Result, MAX_VIDEO_BYTES};
+use std::io::{Read, Seek, SeekFrom, Write};
+
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c11db7 } else { 0 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+fn checksum(page: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = crc_table();
+    page.iter().fold(0u32, |crc, &byte| {
+        (crc << 8) ^ TABLE[((crc >> 24) as u8 ^ byte) as usize]
+    })
+}
+
+// Work only on a private output copy. The guest's identification parser at
+// 827D4ED0 rejects 3.2.1 with -22. Theora spec A.2.3 defines the corresponding
+// change in Ogg granule positions: 3.2.0 numbers keyframes starting at zero.
+pub(super) fn make_retail_compatible(file: &mut (impl Read + Write + Seek)) -> Result<bool> {
+    let size = file.seek(SeekFrom::End(0))?;
+    if size == 0 || size > MAX_VIDEO_BYTES {
+        return Err("Theora file outside pack size limits".into());
+    }
+    file.rewind()?;
+    let mut pos = 0;
+    let mut serial = [0; 4];
+    let mut keyframe_unit = 0;
+    let mut ended = false;
+    let mut page = Vec::new();
+    while pos < size {
+        page.resize(27, 0);
+        file.read_exact(&mut page)?;
+        if &page[..5] != b"OggS\0" {
+            return Err("invalid Ogg page header".into());
+        }
+        let header = 27 + usize::from(page[26]);
+        page.resize(header, 0);
+        file.read_exact(&mut page[27..])?;
+        let body: usize = page[27..].iter().map(|&n| usize::from(n)).sum();
+        page.resize(header + body, 0);
+        file.read_exact(&mut page[header..])?;
+        if pos == 0 {
+            if page[5] != 2
+                || page[26] != 1
+                || body != 42
+                || &page[header..header + 7] != b"\x80theora"
+            {
+                return Err("expected a Theora identification page".into());
+            }
+            let version: [u8; 3] = page[header + 7..header + 10].try_into()?;
+            if version <= [3, 2, 0] {
+                return Ok(false);
+            }
+            if version != [3, 2, 1] {
+                return Err("unsupported Theora bitstream version".into());
+            }
+            serial.copy_from_slice(&page[14..18]);
+            let shift = ((page[header + 40] & 3) << 3) | (page[header + 41] >> 5);
+            keyframe_unit = 1i64 << shift;
+        }
+        if page[14..18] == serial {
+            if ended {
+                return Err("unexpected page after Theora end of stream".into());
+            }
+            let stored = u32::from_le_bytes(page[22..26].try_into()?);
+            page[22..26].fill(0);
+            if checksum(&page) != stored {
+                return Err("invalid Theora page checksum".into());
+            }
+            let granule = i64::from_le_bytes(page[6..14].try_into()?);
+            if pos == 0 {
+                page[header + 9] = 0;
+            } else if granule > 0 {
+                if granule < keyframe_unit {
+                    return Err("invalid 3.2.1 keyframe position".into());
+                }
+                page[6..14].copy_from_slice(&(granule - keyframe_unit).to_le_bytes());
+            } else if granule < -1 {
+                return Err("invalid negative Theora granule position".into());
+            }
+            // Header-only pages use zero; pages with no completed packet use -1.
+            if pos == 0 || granule > 0 {
+                let crc = checksum(&page);
+                page[22..26].copy_from_slice(&crc.to_le_bytes());
+                file.seek(SeekFrom::Start(pos))?;
+                file.write_all(&page)?;
+            }
+            ended = page[5] & 4 != 0;
+        }
+        pos += page.len() as u64;
+    }
+    if !ended {
+        return Err("incomplete Theora stream".into());
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn page(serial: u32, sequence: u32, flags: u8, granule: i64, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 28];
+        bytes[..4].copy_from_slice(b"OggS");
+        bytes[5] = flags;
+        bytes[6..14].copy_from_slice(&granule.to_le_bytes());
+        bytes[14..18].copy_from_slice(&serial.to_le_bytes());
+        bytes[18..22].copy_from_slice(&sequence.to_le_bytes());
+        bytes[26] = 1;
+        bytes[27] = u8::try_from(payload.len()).unwrap();
+        bytes.extend_from_slice(payload);
+        let crc = checksum(&bytes);
+        bytes[22..26].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    fn stream(revision: u8, keyframe_bias: i64) -> Vec<u8> {
+        let mut id = [0; 42];
+        id[..10].copy_from_slice(b"\x80theora\x03\x02\0");
+        id[9] = revision;
+        id[41] = 6 << 5; // Six low granule bits count frames since the keyframe.
+        [
+            page(5, 0, 2, 0, &id),
+            page(5, 1, 0, 0, b"\x81theora"),
+            page(5, 2, 0, 0, b"\x82theora"),
+            page(5, 3, 0, keyframe_bias, b"keyframe"),
+            page(8, 0, 2, 17, b"other stream"),
+            page(5, 4, 0, -1, &[0x20; 255]),
+            page(5, 5, 5, keyframe_bias + (8 << 6) + 3, b"frame tail"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn converts_keyframe_indices_and_crcs_without_changing_packet_data() {
+        let mut file = Cursor::new(stream(1, 64));
+        assert!(make_retail_compatible(&mut file).unwrap());
+        assert_eq!(file.get_ref(), &stream(0, 0));
+        assert!(!make_retail_compatible(&mut file).unwrap());
+        assert_eq!(file.into_inner(), stream(0, 0));
+    }
+
+    #[test]
+    fn rejects_truncated_or_damaged_modern_streams() {
+        let mut damaged = stream(1, 64);
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(make_retail_compatible(&mut Cursor::new(&mut damaged)).is_err());
+        let mut short = stream(1, 64);
+        short.pop();
+        assert!(make_retail_compatible(&mut Cursor::new(short)).is_err());
+        assert!(make_retail_compatible(&mut Cursor::new(stream(1, 3))).is_err());
+    }
+}

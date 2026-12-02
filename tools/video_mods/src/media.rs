@@ -13,6 +13,7 @@ pub struct Video {
     pub pixel_format: String,
     pub width: u32,
     pub height: u32,
+    pub pixel_aspect: (u32, u32),
     pub fps: (u32, u32),
     pub duration: f64,
     pub start: f64,
@@ -74,7 +75,17 @@ pub fn parse_probe(text: &str) -> Result<Video, Error> {
     let audio = streams.iter().filter(|s| s.get("codec_type").map(String::as_str) == Some("audio"))
         .map(|s| Ok(Audio { codec: get(s, "codec_name")?, rate: number(s, "sample_rate")?, channels: number(s, "channels")? }))
         .collect::<Result<Vec<_>, Error>>()?;
-    Ok(Video { codec: get(stream, "codec_name")?, pixel_format: get(stream, "pix_fmt")?,
+    let pixel_aspect = match stream.get("sample_aspect_ratio").map(String::as_str) {
+        None | Some("N/A" | "0:1") => (1, 1),
+        Some(ratio) => {
+            let (n, d) = ratio.split_once(':').ok_or(Error("invalid sample aspect ratio"))?;
+            let n: u32 = n.parse().map_err(|_| Error("invalid sample aspect ratio"))?;
+            let d: u32 = d.parse().map_err(|_| Error("invalid sample aspect ratio"))?;
+            if n == 0 || d == 0 { return Err(Error("invalid sample aspect ratio")); }
+            (n, d)
+        }
+    };
+    Ok(Video { codec: get(stream, "codec_name")?, pixel_format: get(stream, "pix_fmt")?, pixel_aspect,
         width: number(stream, "width")?, height: number(stream, "height")?, fps: positive_ratio(&get(stream, "r_frame_rate")?)?,
         duration, start, audio })
 }
@@ -102,16 +113,22 @@ pub fn compatible(original: &Video, replacement: &Video, allow_aspect_change: bo
         return Err(Error("replacement duration/start differs by more than one original frame"));
     }
     if original.audio != replacement.audio { return Err(Error("replacement audio stream layout differs from the original")); }
-    if !allow_aspect_change && u64::from(original.width) * u64::from(replacement.height) != u64::from(replacement.width) * u64::from(original.height) {
-        return Err(Error("replacement aspect differs; pad/crop it or explicitly use --allow-aspect-change"));
+    let same_shape = u64::from(original.width) * u64::from(replacement.height)
+        == u64::from(replacement.width) * u64::from(original.height);
+    let (ox, oy) = original.pixel_aspect;
+    let (rx, ry) = replacement.pixel_aspect;
+    let same_pixels = u64::from(ox) * u64::from(ry) == u64::from(rx) * u64::from(oy);
+    if allow_aspect_change || (same_shape && same_pixels) {
+        Ok(())
+    } else {
+        Err(Error("replacement aspect differs; pad/crop it or explicitly use --allow-aspect-change"))
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn video() -> Video { Video { codec: "theora".into(), pixel_format: "yuv420p".into(), width: 200, height: 152, fps: (30,1), duration: 4.0, start: 0.0, audio: vec![] } }
+    fn video() -> Video { Video { codec: "theora".into(), pixel_format: "yuv420p".into(), width: 200, height: 152, pixel_aspect: (1,1), fps: (30,1), duration: 4.0, start: 0.0, audio: vec![] } }
     #[test] fn accepts_higher_resolution_with_same_timeline() {
         let a = video(); let mut b = a.clone(); b.width *= 4; b.height *= 4; b.fps = (60,2);
         assert!(compatible(&a, &b, false).is_ok()); b.duration += 0.01; assert!(compatible(&a, &b, false).is_ok());
@@ -128,6 +145,16 @@ mod tests {
     #[test] fn aspect_change_requires_explicit_choice() {
         let a = video(); let mut b = a.clone(); b.width = 640; b.height = 480;
         assert!(compatible(&a, &b, false).is_err()); assert!(compatible(&a, &b, true).is_ok());
+    }
+    #[test] fn prepared_replacement_preserves_pixel_aspect_unless_overridden() {
+        let mut stock = video();
+        stock.pixel_aspect = (19, 20);
+        let mut replacement = stock.clone();
+        replacement.pixel_aspect = (38, 40);
+        assert!(compatible(&stock, &replacement, false).is_ok());
+        replacement.pixel_aspect = (1, 1);
+        assert!(compatible(&stock, &replacement, false).is_err());
+        assert!(compatible(&stock, &replacement, true).is_ok());
     }
     #[test] fn parses_writer_and_rejects_invalid_streams() {
         let input = "[STREAM]\ncodec_name=theora\ncodec_type=video\nwidth=200\nheight=152\npix_fmt=yuv420p\nr_frame_rate=30/1\nstart_time=0.000000\nduration=N/A\n[/STREAM]\n[FORMAT]\nduration=4.000000\n[/FORMAT]\n";
