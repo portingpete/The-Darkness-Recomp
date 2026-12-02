@@ -122,13 +122,13 @@ pack is disabled with a diagnostic and the original videos remain selected.
 Container signatures do not certify a media bitstream; use the importer and
 test playback for the intended scene, loop and seek behavior.
 
-Current qualification includes ten Rust manifest/media compatibility tests,
-native pack sharing/lifetime tests and the original guest file I/O contract.
 A byte-identical WMV copy played through the original decoder at 1024x576 and
-advanced to subsequent startup movies. The Theora UI observer also passes
-synthetic frame ownership, object-type and GPU resize checks up to 1536x1152.
-Authored HD replacements, actual Theora scene playback, looping and audio/video
-synchronization remain unverified. No frame-rate improvement is claimed.
+advanced to subsequent startup movies. At Canal Street Station, the original
+game decoder opened an authored 400×304 replacement for the 200×152 Duskfall
+music video. Its decoded frames showed the authored counters 78, 108 and 138
+at 3.12, 4.32 and 5.52 seconds. The 3.2.1 control exited after its first
+16 KiB read. Looping and synchronization with the XWC soundtrack still need
+in-game verification.
 
 The manifest is a UTF-8 tab-separated file with complete LF or CRLF lines:
 
