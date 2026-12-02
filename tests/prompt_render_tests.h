@@ -3,7 +3,7 @@
 #include "runtime/native/input.h"
 static void testPromptRenderIntegration(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* swapChain) {
     using namespace DarkRecomp::Prompts;
-    const auto labels = bindingLabelStore().load();
+    const auto labels = std::atomic_load(&bindingLabelStore());
     setBindingLabels(defaultBindingLabels(), defaultGameplayBindingLabels());
     nativeInput().setSettingsOpen(true); nativeInput().setSettingsOpen(false);
     for (unsigned scale : {1u, 2u, 3u}) {

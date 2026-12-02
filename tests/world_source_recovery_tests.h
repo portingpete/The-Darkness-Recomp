@@ -147,6 +147,20 @@ static void testWorldSourceRecovery(Memory& memory,const StoredDraw& world,uint3
                 "Voice recapture reused an evicted generation or failed to cache the reconstructed source");
     }
     for(unsigned i=0;i<pressureCount;++i)previewPrepareTexture(pressureFirst+i);
+    // Visit the recovered sources again, then admit more one-off images than
+    // fit. A cache hit in the preceding frame must survive that scan.
+    const auto revisited=voice(false);verifyVoice(revisited,0x0e);++passes;
+    for(unsigned i=0;i<pressureCount;++i)previewPublishTexture(pressureFirst+i,scratch+i+1,pressure);
+    for(unsigned slot=1;slot<4;++slot)
+        require(previewCapturedTexture(0x780+slot,objects[slot])==revisited->textures[slot],
+                "One-off texture admissions evicted the recently reused voice sources");
+    unsigned residentPressure=0;
+    for(unsigned i=0;i<pressureCount;++i) {
+        if(previewCapturedTexture(pressureFirst+i,scratch+i+1))++residentPressure;
+        previewPrepareTexture(pressureFirst+i);
+    }
+    require(residentPressure>0 && residentPressure<16,
+            "Texture reuse preference failed to admit pressure within the 256 MiB budget");
     pressure.reset();
 
     const auto cold=voice(true);verifyVoice(cold,0x0e);verifyVoice(owned,0x0e);++passes;

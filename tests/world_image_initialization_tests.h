@@ -157,6 +157,27 @@ static void imageBudgetRecoveryContract(ID3D11Device* device,ID3D11DeviceContext
     require(Access::applyBudget(renderer,8),"Demand capacity was not restored after bound-image lifetime check");
     for(unsigned color=0;color<3;++color)demand(color);
     require(renderer.imageUploadCount()>warmed,"Pressure shrink did not restore demanded-image upload behavior");
+
+    auto drawColor=[&](unsigned color) {
+        draw.textures[0]=images[color];
+        require(renderer.draw(draw),"Texture reuse fixture draw rejected");
+    };
+    // Subtitle draws with the original bitmap use the per-slot image memo.
+    // Give the repeated bitmap and the incoming scan separate demand-history
+    // frames so allocator address hashes cannot promote a one-off image.
+    Access::applyBudget(renderer,2);Access::applyBudget(renderer,8);
+    draw.subtitle=true;
+    renderer.beginFrame();renderer.clear(clear);drawColor(1);
+    renderer.beginFrame();drawColor(0);drawColor(0);
+    renderer.beginFrame();drawColor(2);drawColor(1);
+    require(Access::contains(renderer,images[0].get()) && !Access::contains(renderer,images[2].get()),
+            "Repeated slot image was evicted ahead of a single-use image");
+    draw.subtitle=false;
+    Access::applyBudget(renderer,2);Access::applyBudget(renderer,8);
+    renderer.beginFrame();renderer.clear(clear);drawColor(0);drawColor(0);
+    renderer.beginFrame();drawColor(1);drawColor(2);
+    require(Access::contains(renderer,images[0].get()) && !Access::contains(renderer,images[1].get()),
+            "Direct image reuse below the pressure threshold was lost when the cache filled");
     context->ClearState();
     std::puts("ImageBudgetRecovery passed: cyclic pressure, recovered warm residency, unchanged capacity, boundary shrink, retained binding and exact demanded pixels.");
 }

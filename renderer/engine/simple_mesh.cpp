@@ -3,6 +3,7 @@
 #include "display_gamma.h"
 #include "prompt_icons.h"
 #include "texture_mip_layout.h"
+#include "texture_demand_history.h"
 #include "texture_pixel_decode.h"
 #include "engine_performance.h"
 #include "stored_geometry.h"
@@ -116,8 +117,18 @@ constexpr size_t readyPartDepth=previewReadyPartDepth;
 constexpr size_t worldImageByteLimit=256*1024*1024;
 std::unordered_map<uint32_t, std::shared_ptr<const AlphaImage>> textures;
 std::unordered_map<uint32_t, std::shared_ptr<const ColorImage>> alphaColors;
-struct CachedColor { std::shared_ptr<const ColorImage> image; uint64_t used = 0; uint32_t resource = 0; uint32_t pinEpoch = 0; };
+struct CachedColor {
+    std::shared_ptr<const ColorImage> image;
+    uint64_t used = 0;
+    uint32_t resource = 0, pinEpoch = 0;
+    uint64_t lastHitFrame = 0;
+    void hit(uint64_t serial) noexcept {
+        used = serial;
+        lastHitFrame = frames.load(std::memory_order_relaxed) + 1;
+    }
+};
 std::unordered_map<uint32_t, CachedColor> colorTextures;
+TextureDemandHistory colorDemandHistory;
 // NATIVE_LAYER: per-ID generation of colorTextures entries (guarded by queueMutex). An insert,
 // replacement or erase of an ID advances only that ID's generation; other entries' node pointers
 // stay valid across unordered_map inserts and rehashes. Published images are immutable.
@@ -148,11 +159,19 @@ uint64_t colorUse = 0;
 // Retain that owned generation until explicit invalidation or replacement.
 bool makeColorCacheRoom(size_t bytes) {
     if (bytes > colorBudget) return false;
+    const auto frame = frames.load(std::memory_order_relaxed) + 1;
+    // A traversal just beyond the budget can otherwise evict its entire
+    // working set, in the same order, on every frame. Prefer recent cache
+    // hits over a one-time admission. A budget shrink still trims oldest first.
+    const auto evictionKey = [frame,bytes](const CachedColor& candidate) {
+        return std::pair{bytes && candidate.lastHitFrame && frame - candidate.lastHitFrame <= 1,
+                         candidate.used};
+    };
     while (colorBytes > colorBudget - bytes) {
         auto oldest = colorTextures.end();
         for (auto it = colorTextures.begin(); it != colorTextures.end(); ++it) {
             if (it->second.image->promptOrigin) continue;
-            if (oldest == colorTextures.end() || it->second.used < oldest->second.used) oldest = it;
+            if (oldest == colorTextures.end() || evictionKey(it->second) < evictionKey(oldest->second)) oldest = it;
         }
         // Keep the cache bounded even if retained prompts fill its budget.
         if (oldest == colorTextures.end()) return false;
@@ -833,6 +852,11 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
     const uint32_t baseWidth=(fetch[2]&8191)+1,baseHeight=((fetch[2]>>13)&8191)+1;
     if(baseWidth>2048 || baseHeight>2048)return "unsupported streamed texture dimensions";
     const uint32_t format=fetch[1]&63,endian=(fetch[1]>>6)&3,swizzle=fetch[3];
+    const std::array<unsigned,4> selectors{
+        (swizzle>>1)&7, (swizzle>>4)&7, (swizzle>>7)&7, (swizzle>>10)&7};
+    for (unsigned selector : selectors)
+        if (selector >= 6) return "unsupported texture component selector";
+    const bool remapChannels = selectors != std::array<unsigned,4>{0,1,2,3};
     const bool compressed=format==18 || format==20 || format==49,tiled=(fetch[0]&0x80000000u)!=0;
     const unsigned lastMip=(std::min)((fetch[4]>>6)&15,unsigned(std::bit_width((std::max)(baseWidth,baseHeight)))-1u);
     if(firstMip>lastMip)return "resident mip range exceeds resource";
@@ -846,7 +870,8 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
         const uint64_t sourceBytes=uint64_t(layout.faceStrideBytes)*faces;
         if(sourceBytes>32*1024*1024)return "streamed texture extent overflow";
         std::vector<uint8_t> linear(size_t(bw)*bh*bytes);
-        std::vector<uint8_t> combined;combined.reserve(size_t(width)*height*4*faces);
+        std::vector<uint8_t> combined;
+        if (faces > 1) combined.reserve(size_t(width)*height*4*faces);
         for(unsigned face=0;face<faces;++face) {
             // Fast path: copy the whole face once (single SEH guard) and swizzle
             // from that snapshot without further kernel transitions. Padding gaps
@@ -927,18 +952,21 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
                 }
             } else if(compressed) {
                 if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded))return error;
-            } else {decoded.width=width;decoded.height=height;decoded.sourceCodec=format;decoded.pixels=linear;}
+            } else {
+                decoded.width=width;decoded.height=height;decoded.sourceCodec=format;
+                if (face+1==faces) decoded.pixels=std::move(linear);
+                else decoded.pixels=linear;
+            }
             // The original resource's component selectors include constants0/1.
-            for(size_t i=0;i<decoded.pixels.size();i+=4) {
-                const std::array<uint8_t,6> channels{decoded.pixels[i],decoded.pixels[i+1],decoded.pixels[i+2],decoded.pixels[i+3],0,255};
-                for(unsigned c=0;c<4;++c) {
-                    const auto select=(swizzle>>(1+c*3))&7;
-                    if(select>=channels.size())return "unsupported texture component selector";
-                    decoded.pixels[i+c]=channels[select];
+            if (remapChannels) {
+                for(size_t i=0;i<decoded.pixels.size();i+=4) {
+                    const std::array<uint8_t,6> channels{decoded.pixels[i],decoded.pixels[i+1],decoded.pixels[i+2],decoded.pixels[i+3],0,255};
+                    for(unsigned c=0;c<4;++c) decoded.pixels[i+c]=channels[selectors[c]];
                 }
             }
             image.sourceCodec=decoded.sourceCodec;
-            combined.insert(combined.end(),decoded.pixels.begin(),decoded.pixels.end());
+            if (faces==1) combined=std::move(decoded.pixels);
+            else combined.insert(combined.end(),decoded.pixels.begin(),decoded.pixels.end());
         }
         image.faces=faces;
         if(!mip)image.pixels=std::move(combined);else image.mips[mip-1]=std::move(combined);
@@ -1311,7 +1339,7 @@ static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles)
             if (textMaterial && it != textures.end()) texture = it->second;
             auto color = colorTextures.find(u16(attributes + 8));
             if (!texture && color != colorTextures.end() && color->second.image->faces==1) {
-                colorTexture = color->second.image; color->second.used = ++colorUse;
+                colorTexture = color->second.image; color->second.hit(++colorUse);
             }
         }
     }
@@ -1963,7 +1991,7 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
                memo.faces!=texture.faces)) {unresolvedSlots|=(1u<<s);continue;}
             const auto required=(std::max)(texture.firstMip,sampler.lodValid?unsigned(sampler.minLevel):0u);
             if(memo.firstMip>required) {unresolvedSlots|=(1u<<s);continue;}
-            memo.entry->used=++colorUse;
+            memo.entry->hit(++colorUse);
             if(drawReferencesOwned) [[unlikely]] draw->textures[s]=memo.entry->image;
             else {
                 // One owner per image and epoch instead of a reference count
@@ -2030,7 +2058,12 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
                             colorBytes-=old->second.image->bytes();bumpColorId(old->first);colorTextures.erase(old);
                         }
                         if (makeColorCacheRoom(decoded->bytes())) {
-                            colorBytes+=decoded->bytes();colorTextures[draw->textureIds[s]]={decoded,++colorUse,draw->textureObjects[s].object};bumpColorId(draw->textureIds[s]);
+                            const auto id=draw->textureIds[s];
+                            const auto frame=frames.load(std::memory_order_relaxed)+1;
+                            auto& entry=colorTextures[id];
+                            entry={decoded,++colorUse,draw->textureObjects[s].object};
+                            if (colorDemandHistory.repeated(frame,id)) entry.lastHitFrame=frame;
+                            colorBytes+=decoded->bytes();bumpColorId(id);
                         }
                         draw->textures[s]=decoded;++colorImages;
                         recordImage(decoded.get());

@@ -1,5 +1,6 @@
 #pragma once
 #include "renderer/engine/world_mesh.h"
+#include "renderer/engine/texture_demand_history.h"
 #include "constant_ring_buffer.h"
 #include "gpu_pass_profiler.h"
 #include "streaming_geometry_ring.h"
@@ -342,8 +343,16 @@ private:
     StringCache<std::unique_ptr<WorldVertexShaderD3D11>> shaders_;
     uint64_t vertexShaderCompileCount_=0;
     std::unordered_map<uint64_t,Surface> surfaces_;
-    struct Image {std::shared_ptr<const ColorImage> source;Ptr<ID3D11ShaderResourceView> view;uint64_t used=0;size_t bytes=0;};
+    struct Image {
+        std::shared_ptr<const ColorImage> source;
+        Ptr<ID3D11ShaderResourceView> view;
+        uint64_t used=0;
+        size_t bytes=0;
+        unsigned lastHitFrame=0;
+        void hit(uint64_t serial,unsigned frame) noexcept {used=serial;lastHitFrame=frame;}
+    };
     std::unordered_map<const ColorImage*,Image> images_;
+    TextureDemandHistory imageDemandHistory_;
     size_t imageBytes_=0;
     size_t imageBudget_=512*1024*1024;
     size_t imageHardwareBudget_=512*1024*1024;
@@ -418,7 +427,7 @@ private:
         uint8_t faces=0,firstMip=0,promptOrigin=0;
     };
     std::vector<ImageFastEntry> imageFast_;
-    struct ImageMemo {const ColorImage* source=nullptr;ID3D11ShaderResourceView* view=nullptr;};
+    struct ImageMemo {const ColorImage* source=nullptr;Image* entry=nullptr;};
     std::array<ImageMemo,16> imageMemo_{};
     ID3D11ShaderResourceView* slotImage(unsigned slot,const std::shared_ptr<const ColorImage>&);
     // One bit per hashed key ever inserted into resolved_ (never erased one
@@ -649,7 +658,9 @@ private:
     void synchronizeSurface(Surface&,bool stencil=false);
     Surface& surface(uint64_t storageKey,uint32_t width,uint32_t height,bool depth);
     std::vector<uint8_t> readSurfaceKey(uint64_t storageKey,bool depth);
-    ID3D11ShaderResourceView* image(const std::shared_ptr<const ColorImage>&,bool speculative=false);
+    Image* cachedImage(const std::shared_ptr<const ColorImage>&,bool speculative=false);
+    ID3D11ShaderResourceView* image(const std::shared_ptr<const ColorImage>&);
+    void recordFastImageHit(Image& entry) noexcept;
     ID3D11SamplerState* sampler(const Native::WorldSampler&);
     void transfer(ID3D11ShaderResourceView*,ID3D11RenderTargetView*,const std::array<uint32_t,4>& source,
                   const std::array<uint32_t,2>& offset,float scale);

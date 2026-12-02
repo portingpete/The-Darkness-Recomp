@@ -1604,20 +1604,30 @@ void WorldRendererD3D11::stopTextureMods() noexcept {
 bool WorldRendererD3D11::preloadImage(const std::shared_ptr<const ColorImage>& source) {
     Native::StallProfiler::Scope stallRender(Native::StallProfiler::Section::Rendering, "WorldRendererD3D11::preloadImage");
     if(!source || !source->authoredMips || source->firstMip || !source->valid())return false;
-    return image(source,true)!=nullptr;
+    return cachedImage(source,true)!=nullptr;
 }
-ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const ColorImage>& source,bool speculative) {
+void WorldRendererD3D11::recordFastImageHit(Image& entry) noexcept {
+    // Record reuse before an incoming scan can fill the cache. Below the
+    // pressure threshold, the first hit per frame is sufficient.
+    if(entry.lastHitFrame!=orphanSweep_ || !entry.used || imageBytes_*4>=imageBudget_*3)
+        entry.hit(++resourceUse_,orphanSweep_);
+}
+ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const ColorImage>& source) {
+    const auto* entry=cachedImage(source);
+    return entry?entry->view.Get():nullptr;
+}
+WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr<const ColorImage>& source,bool speculative) {
     if (!source)return nullptr;
     // A cached entry retains its immutable source image, validated on upload.
     if (auto it=images_.find(source.get());it!=images_.end()) {
         if(!speculative) {
-            it->second.used=++resourceUse_;
+            it->second.hit(++resourceUse_,orphanSweep_);
             imageFast_[fastPtrHash(source.get(),kImageFastShift)]={
                 source.get(),&it->second,it->second.view.Get(),
                 uint8_t(source->faces),uint8_t(source->firstMip),uint8_t(source->promptOrigin)
             };
         }
-        return it->second.view.Get();
+        return &it->second;
     }
     if (!source->valid())return nullptr;
     const unsigned levels=std::bit_width((std::max)(source->width,source->height));
@@ -1634,13 +1644,20 @@ ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const 
     // until a draw uses them, so ordinary LRU eviction prefers unused images.
     // A draw's reference may own nothing; the cache entry must (unowned_reference.h).
     Image result;result.source=ownerOf(source);result.used=speculative?0:++resourceUse_;
+    if(!speculative && imageDemandHistory_.repeated(orphanSweep_,reinterpret_cast<uintptr_t>(source.get())))
+        result.lastHitFrame=orphanSweep_;
     for(unsigned mip=0;mip<desc.MipLevels;++mip)
         result.bytes+=size_t((std::max)(1u,source->width>>mip))*(std::max)(1u,source->height>>mip)*source->faces*4;
     if(source->generatedSubtitleFont && result.bytes>imageBudget_)return nullptr;
     if(speculative && (imageBytes_>imageBudget_ || result.bytes>imageBudget_-imageBytes_))return nullptr;
     auto makeRoom=[&] {
         while(!images_.empty() && imageBytes_+result.bytes>imageBudget_) {
-            auto oldest=std::min_element(images_.begin(),images_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
+            const auto evictionKey=[this](const auto& entry) {
+                return std::pair{entry.lastHitFrame && orphanSweep_-entry.lastHitFrame<=1,entry.used};
+            };
+            auto oldest=std::min_element(images_.begin(),images_.end(),[&](const auto& l,const auto& r){
+                return evictionKey(l.second)<evictionKey(r.second);
+            });
             // A draw in progress may already have chosen this view for an earlier slot.
             if(drawDepth_)retiredViews_.push_back(std::move(oldest->second.view));
             imageMemo_.fill({});
@@ -1693,7 +1710,7 @@ ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const 
             uint8_t(source->faces),uint8_t(source->firstMip),uint8_t(source->promptOrigin)
         };
     }
-    return cached->second.view.Get();
+    return &cached->second;
 }
 WorldRendererD3D11::Surface& WorldRendererD3D11::surface(uint64_t key,uint32_t width,uint32_t height,bool depth) {
     auto& s=surfaces_[key];
@@ -3417,7 +3434,7 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
                         if(rawImg->faces!=(cube?6u:1u))return rejected(3);
                         views[slot]=entry->view.Get();
                         firstMip=rawImg->firstMip;
-                        if(!entry->used || imageBytes_*4>=imageBudget_*3)entry->used=++resourceUse_;
+                        recordFastImageHit(*entry);
                         usedImageFast=true;
                     }
                 } else {
@@ -3433,7 +3450,7 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
                         if(fast.faces!=(cube?6u:1u))return rejected(3);
                         views[slot]=fast.view;
                         firstMip=fast.firstMip;
-                        if(imageBytes_*4>=imageBudget_*3)fast.entry->used=++resourceUse_;
+                        recordFastImageHit(*fast.entry);
                         usedImageFast=true;
                     }
                 }
@@ -5549,17 +5566,17 @@ ID3D11SamplerState* WorldRendererD3D11::slotSampler(unsigned slot,const Native::
 ID3D11ShaderResourceView* WorldRendererD3D11::slotImage(unsigned slot,const std::shared_ptr<const ColorImage>& source) {
     if(!source)return nullptr;
     auto& memo=imageMemo_[slot];
-    if(memo.source==source.get() && memo.view) {
+    if(memo.source==source.get() && memo.entry) {
+        auto* const entry=memo.entry;
         if(displayMemoCheck) {
-            auto* const expected=memo.view;
-            auto* const fresh=image(source);
-            if(memo.view)displayMemoChecked("image",fresh==expected);
-            else {memo.source=source.get();memo.view=fresh;}
+            const auto found=images_.find(source.get());
+            displayMemoChecked("image",found!=images_.end() && &found->second==entry);
         }
-        return memo.view;
+        recordFastImageHit(*entry);
+        return entry->view.Get();
     }
-    auto* const view=image(source);
-    memo.source=source.get();memo.view=view;
-    return view;
+    auto* const entry=cachedImage(source);
+    memo={source.get(),entry};
+    return entry?entry->view.Get():nullptr;
 }
 }

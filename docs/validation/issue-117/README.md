@@ -1,5 +1,8 @@
 # Application polling in Canal Street
 
+The [Chapter 1 graveyard replay](graveyard.md) covers the separate camera-dependent
+slowdown and its texture-cache measurements.
+
 The application worker runs once per game frame and repeatedly checks for
 returned frame buffers. In the stock build at a 60 FPS cap, the worker used
 28.77 seconds of CPU time in 29.93 seconds of Canal Street gameplay. Windows
