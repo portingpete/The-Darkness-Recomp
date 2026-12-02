@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string_view>
 
 namespace DarkRecomp::Native {
 // Issue #162. 825A4278 runs once per frame on the title's application system
@@ -14,19 +15,18 @@ namespace DarkRecomp::Native {
 // host core kept busy at any frame cap.
 //
 // After each pump returns at 825A4388 the thread holds none of those locks.
-// It now yields there (SwitchToThread), so engine, display and worker threads
-// that are ready on the same processor run first; with nothing ready the
-// call returns at once and the loop continues as before. The guest predicate,
-// timeout, lock order and pump calls are unchanged. Sleeping between passes
-// was measured and rejected: it added 100-780 ms stalls at 60 FPS on four
-// cores. DARK_APP_POLL=0 restores the original loop.
-enum class ApplicationPollMode : int { original = 0, yield = 1 };
+// In the application frame callback an empty pump can wait for the producer
+// to publish work. A queued GPU fence still requires active polling.
+enum class ApplicationPollMode { original, yield, notify };
 inline constexpr uint32_t applicationPollPumpReturn = 0x825A4388;
+inline constexpr uint32_t applicationFrameWaitReturn = 0x820DE1D4;
 constexpr ApplicationPollMode applicationPollModeFrom(const char* value) {
-    return value && value[0] == '0' && !value[1] ? ApplicationPollMode::original : ApplicationPollMode::yield;
+    const std::string_view choice = value ? value : "";
+    if (choice == "0") return ApplicationPollMode::original;
+    if (choice == "notify") return ApplicationPollMode::notify;
+    return ApplicationPollMode::yield;
 }
-// Only the unpaced pump call inside 825A4278 yields; the first pump at
-// 825A42A0 and every other caller of 822360B8 run unchanged.
+// Only the repeated, unpaced call in 825A4278 participates in host scheduling.
 constexpr bool applicationPollPass(bool insideWait, uint32_t returnAddress) {
     return insideWait && returnAddress == applicationPollPumpReturn;
 }
