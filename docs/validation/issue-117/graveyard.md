@@ -69,9 +69,16 @@ the 60 FPS cap. Each executable completed one matched A/B/A route.
 
 ## Accepted presents with a larger cache
 
-A separate baseline replay used Windows DXVK 3.2 on the RTX 5080. The game
-selected 2,048 MiB. Each ten-second bearing produced 599 accepted world
-frames. Present interval p99 was 17.36 ms at A, 18.94 ms at B and 17.15 ms
-on return. Median image uploads per frame were zero in each hold. On this
-host the larger cache sustained the frame cap in the same cemetery view.
-Performance on a physical Steam Deck remains unverified.
+Separate baseline and production-candidate replays used Windows DXVK 3.2
+on the RTX 5080. Both selected 2,048 MiB. All six ten-second holds recorded
+599 accepted world intervals, with zero non-successful Present calls within
+those intervals. Median image uploads per frame were zero in each hold.
+
+| Version | A p99 (ms) | B p99 (ms) | A return p99 (ms) | Median submitted world draws, A / B / return |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 17.36 | 18.94 | 17.15 | 2,940 / 276 / 2,940 |
+| Production candidate | 17.17 | 17.15 | 17.19 | 2,875 / 229 / 2,758 |
+
+Both versions sustained the frame cap at these landmarks. The camera positions
+and draw counts differed slightly between runs. Performance on a physical
+Steam Deck remains unverified.
