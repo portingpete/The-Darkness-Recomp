@@ -113,10 +113,16 @@ pub fn compatible(original: &Video, replacement: &Video, allow_aspect_change: bo
         return Err(Error("replacement duration/start differs by more than one original frame"));
     }
     if original.audio != replacement.audio { return Err(Error("replacement audio stream layout differs from the original")); }
-    if !allow_aspect_change && u64::from(original.width) * u64::from(replacement.height) != u64::from(replacement.width) * u64::from(original.height) {
-        return Err(Error("replacement aspect differs; pad/crop it or explicitly use --allow-aspect-change"));
+    let same_shape = u64::from(original.width) * u64::from(replacement.height)
+        == u64::from(replacement.width) * u64::from(original.height);
+    let (ox, oy) = original.pixel_aspect;
+    let (rx, ry) = replacement.pixel_aspect;
+    let same_pixels = u64::from(ox) * u64::from(ry) == u64::from(rx) * u64::from(oy);
+    if allow_aspect_change || (same_shape && same_pixels) {
+        Ok(())
+    } else {
+        Err(Error("replacement aspect differs; pad/crop it or explicitly use --allow-aspect-change"))
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -139,6 +145,16 @@ mod tests {
     #[test] fn aspect_change_requires_explicit_choice() {
         let a = video(); let mut b = a.clone(); b.width = 640; b.height = 480;
         assert!(compatible(&a, &b, false).is_err()); assert!(compatible(&a, &b, true).is_ok());
+    }
+    #[test] fn prepared_replacement_preserves_pixel_aspect_unless_overridden() {
+        let mut stock = video();
+        stock.pixel_aspect = (19, 20);
+        let mut replacement = stock.clone();
+        replacement.pixel_aspect = (38, 40);
+        assert!(compatible(&stock, &replacement, false).is_ok());
+        replacement.pixel_aspect = (1, 1);
+        assert!(compatible(&stock, &replacement, false).is_err());
+        assert!(compatible(&stock, &replacement, true).is_ok());
     }
     #[test] fn parses_writer_and_rejects_invalid_streams() {
         let input = "[STREAM]\ncodec_name=theora\ncodec_type=video\nwidth=200\nheight=152\npix_fmt=yuv420p\nr_frame_rate=30/1\nstart_time=0.000000\nduration=N/A\n[/STREAM]\n[FORMAT]\nduration=4.000000\n[/FORMAT]\n";

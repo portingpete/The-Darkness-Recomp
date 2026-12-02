@@ -235,11 +235,6 @@ pub(super) fn encode_slot(
         if result.width != stock.width * scale || result.height != stock.height * scale {
             return Err("converted dimensions differ from the requested scale".into());
         }
-        let (a, b) = stock.pixel_aspect;
-        let (c, d) = result.pixel_aspect;
-        if u64::from(a) * u64::from(d) != u64::from(c) * u64::from(b) {
-            return Err("converted pixel aspect ratio differs from the original".into());
-        }
         let bytes = encoded.metadata()?.len();
         drop(encoded);
         publish_new(&staged, output)?;
