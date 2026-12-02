@@ -230,6 +230,7 @@ LocalWorldDrawPool* localWorldDrawPool() {
 void resetPartialWorldDraw(PooledWorldDraw* owner,bool retiring) noexcept {
     auto* raw=&owner->draw;
     raw->textureCaptureTrace.reset();
+    raw->droppedShadowTexture.reset();
     // Fully overwritten fields need no clearing. Reset partial banks before
     // publishing an empty object to the pool, after its last owner retires.
     // Normal queued draws retire on the rendering thread; rejected captures
@@ -1061,6 +1062,7 @@ static bool snapshotWorldTargets(uint8_t* base,uint32_t device,WorldSurfaceTarge
 static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,WorldDraw& result,
                                   WorldBankWrites* writes=nullptr) noexcept {
     result.textureCaptureTrace.reset();
+    result.droppedShadowTexture.reset();
     result.capturedUnsupportedSamplerMask=0;
     result.promptContext = currentPromptRenderContext();
     result.subtitle = currentSubtitleRenderContext();
@@ -1192,8 +1194,12 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
                 auto& sampler=result.samplers[s];sampler=decodeWorldSampler(state);
                 const auto object=word(boundObjects.data()+s*4);
                 auto trace=[&](WorldTextureCaptureStatus status,const WorldTexture* descriptor=nullptr) noexcept {
-                    if(!textureTrace)return;
-                    auto& out=textureTrace->slots[s];out.status=status;out.completedBoundObject=object;
+                    if (!textureTrace && (status == WorldTextureCaptureStatus::published ||
+                                          s != 1 || result.fragmentName != "XREngine_ShadowProj"))
+                        return;
+                    auto& out = textureTrace ? textureTrace->slots[s] : result.droppedShadowTexture.emplace();
+                    out.status = status;
+                    out.completedBoundObject = object;
                     if(descriptor) {
                         out.descriptorKnown=true;
                         out.object=descriptor->object;out.storage=descriptor->storage;

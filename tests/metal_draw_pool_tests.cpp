@@ -185,6 +185,28 @@ static void missingTextureTraceContract(uint8_t* base,const EngineVertexBindingS
     auto draw=capture();
     require(draw->textureObjects[slot].object==object && draw->textureObjects[slot].storage==0x02000000u,
         "Published texture fixture lost its existing captured descriptor");
+    require(!draw->droppedShadowTexture, "A published texture was marked as dropped");
+    if (!requested) {
+        draw.reset();
+        put(base, binding.deviceAddress + 12536 + slot * 4, 0);
+        draw = capture();
+        require(draw->droppedShadowTexture &&
+                    draw->droppedShadowTexture->status == WorldTextureCaptureStatus::boundObjectNull &&
+                    !draw->droppedShadowTexture->completedBoundObject && !draw->droppedShadowTexture->descriptorKnown,
+                "A normal capture must distinguish an original null binding from a failed descriptor read");
+        draw.reset();
+        put(base, binding.deviceAddress + 12536 + slot * 4, object);
+        put(base, object + 36, 4096);
+        draw = capture();
+        require(draw->droppedShadowTexture &&
+                    draw->droppedShadowTexture->status == WorldTextureCaptureStatus::snapshotFailed &&
+                    draw->droppedShadowTexture->completedBoundObject == object && !draw->textureObjects[slot].object,
+                "A dropped descriptor must preserve its original object without publishing a texture");
+        draw.reset();
+        put(base, object + 36, 7u | (3u << 13));
+        draw = capture();
+        require(!draw->droppedShadowTexture, "Pooled draw retained a previous texture failure");
+    }
     if(requested) {
         using Status=WorldTextureCaptureStatus;
         const auto held=draw->textureCaptureTrace;

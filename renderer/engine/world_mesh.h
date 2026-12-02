@@ -4,6 +4,7 @@
 #if defined(__APPLE__)
 #include "world_control_block_allocator.h"
 #include "world_texture_capture_trace.h"
+#include <optional>
 #endif
 #include <atomic>
 #include <string>
@@ -121,6 +122,9 @@ struct WorldDraw : WorldSurfaceTargets {
     // Optional immutable capture outcomes for the bounded missing-texture
     // diagnostic. A null sidecar never changes resource selection or proof.
     std::shared_ptr<const WorldTextureCaptureTrace> textureCaptureTrace;
+    // Preserve the producer's reason if a required projector input is lost
+    // on a normal launch, before this draw crosses the render queue.
+    std::optional<WorldTextureCaptureTrace::Slot> droppedShadowTexture;
     PromptRenderContext promptContext = PromptRenderContext::Menu;
     bool subtitle = false;
 };

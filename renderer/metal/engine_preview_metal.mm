@@ -2931,6 +2931,8 @@ return color;
         const auto &sampler = draw.samplers[slot];
         const auto *image = draw.textures[slot].get();
         const auto *capture = draw.textureCaptureTrace ? &draw.textureCaptureTrace->slots[slot] : nullptr;
+        if (!capture && draw.droppedShadowTexture)
+            capture = &*draw.droppedShadowTexture;
         // One exact-key lookup at rejection, never an alternative-key search
         // or a claim about an unrecorded earlier resolution/cache event.
         const auto found = resolved.find(texture.key());
