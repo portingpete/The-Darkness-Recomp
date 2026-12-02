@@ -375,7 +375,8 @@ options omitted, no texture-pack worker or file access is enabled.
 The [video pack tool](tools/video_mods/README.md) imports an authored WMV3 or
 Theora file for an original video pathname. Set `DARK_VIDEO_MOD_DIR` to the new
 pack directory before launching a build with the loader. Omit or clear that
-variable to select original videos. No original game file is overwritten.
+variable to select original videos. The tool also converts footage to Theora
+and imports matching local MPEG-2 TV clips with `import-tv`.
 
 The importer checks codec, frame rate, duration and audio stream layout. The
 original decoder, playback clock and screen geometry remain in use. External

@@ -31,6 +31,8 @@ The game plays the original XWC soundtrack. The converter takes the first
 video stream from your local file, matches the slot's frame rate, and pads the
 picture to fit its original shape. Use `--scale 2` for twice the original
 width and height. The default is `1`, and each axis is limited to 2048 pixels.
+The converter preserves the slot's pixel aspect ratio, including the non-square
+pixels used by some music videos.
 
 Install FFmpeg with the `libtheora` encoder and `ffprobe` on PATH, or set
 `DARK_FFMPEG` and `DARK_FFPROBE` to the executable paths. For example, to
@@ -44,9 +46,31 @@ $slot = 'Content/Videos/Theora/IngameMisc/fultontv.ogg'
 & $tool create $game $slot 'C:/Art/fulton-hd.ogg' 'C:/Packs/FultonHD'
 ```
 
-Choose a new output filename. The converter checks the encoded clip against
-the original before publishing it. A duration difference greater than one
-original frame is rejected. Use `create-batch` to import several converted clips.
+Choose a new output filename. The converter decodes the entire encoded clip
+and checks its timing against the original before publishing. If FFmpeg reports
+a decode error, the converter retries once using independent keyframes. This
+can make the file larger. The 2 GiB pack limit still applies. A duration
+difference greater than one original frame is rejected.
+
+## Import matching TV clips from a local MPEG-2 collection
+
+Use `import-tv` to build a pack from a folder of `.m2v` files, such as TV
+footage from your own extracted PS3 copy. Supply the Xbox game directory,
+the source folder and a new pack directory.
+
+```powershell
+& $tool import-tv $game 'D:/PS3/TV footage' 'C:/Packs/TV' --scale 2
+$env:DARK_VIDEO_MOD_DIR = 'C:/Packs/TV'
+```
+
+The importer scans subfolders for matching filenames, ignoring case and
+extension. Each source must match the cut of its Xbox TV program. It reports
+titles with no corresponding Xbox slot and stops if a name has multiple
+possible matches. For differently named clips, use `convert-theora` with the
+two explicit paths. The Xbox channel schedule and XWC soundtrack supply the
+program order and audio.
+
+## Build a pack from several prepared replacements
 
 For several clips, save a UTF-8 mapping file with one target and replacement
 path per line. Use a literal tab between the paths. Replacement paths can be
@@ -62,7 +86,7 @@ tools/video_mods/target/release/darkrecomp-video-pack.exe create-batch K:/Games/
 $env:DARK_VIDEO_MOD_DIR = 'C:/Packs/PaulieHD'
 ```
 
-Every clip is validated before the new pack directory is created. Duplicate
+`create-batch` validates every clip before creating the pack directory. Duplicate
 targets are rejected, including case and separator variations. Each pack can
 contain up to 128 clips. The combined `media.txt` records the probe results
 for each target.

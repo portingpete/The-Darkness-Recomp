@@ -104,3 +104,111 @@ fn converts_reference_timing_and_rejects_incompatible_output() {
         .starts_with(".darkrecomp-theora-")));
     fs::remove_dir_all(lab).unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg with libtheora and ffprobe"]
+fn imports_matching_m2v_clips_and_preserves_the_tv_picture_shape() {
+    let lab = env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("darkrecomp-import-tv-{}", std::process::id()));
+    let slots = lab.join("Content/Videos/Theora/DarknessTV/Xenon/MusicVideos");
+    let source = lab.join("PS3 footage");
+    let channel = source.join("Channel");
+    fs::create_dir_all(&slots).unwrap();
+    fs::create_dir_all(&channel).unwrap();
+    let original = slots.join("First.ogg");
+    assert!(ffmpeg()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=200x152:rate=25",
+            "-frames:v",
+            "25",
+            "-vf",
+            "setsar=19/20",
+            "-c:v",
+            "libtheora"
+        ])
+        .arg(&original)
+        .status()
+        .unwrap()
+        .success());
+    fs::copy(&original, slots.join("Second.ogg")).unwrap();
+    let footage = channel.join("FIRST.M2V");
+    assert!(ffmpeg()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x128:rate=25",
+            "-frames:v",
+            "25",
+            "-c:v",
+            "mpeg2video",
+            "-f",
+            "mpeg2video"
+        ])
+        .arg(&footage)
+        .status()
+        .unwrap()
+        .success());
+    fs::copy(&footage, channel.join("second.m2v")).unwrap();
+    fs::write(source.join("BonusFilm.m2v"), b"unmatched").unwrap();
+    let import = |pack: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_darkrecomp-video-pack"))
+            .arg("import-tv")
+            .args([&lab, &source, pack])
+            .args(["--scale", "2"])
+            .output()
+            .unwrap()
+    };
+
+    let pack = lab.join("pack");
+    let result = import(&pack);
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{log}");
+    assert!(log.contains("BonusFilm.m2v"));
+    let manifest = fs::read(pack.join("videos.tsv")).unwrap();
+    let entries = darkrecomp_video_pack::parse(&manifest).unwrap();
+    assert_eq!(entries.len(), 2);
+    for (i, name) in ["first", "second"].iter().enumerate() {
+        assert_eq!(
+            entries[i].target,
+            format!("content/videos/theora/darknesstv/xenon/musicvideos/{name}.ogg")
+        );
+        let file = pack.join(&entries[i].payload);
+        assert_eq!(fs::metadata(&file).unwrap().len(), entries[i].bytes);
+        let decoded = ffmpeg()
+            .args(["-xerror", "-threads", "1", "-i"])
+            .arg(&file)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success() && decoded.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+    }
+    let report = fs::read_to_string(pack.join("media.txt")).unwrap();
+    assert_eq!(report.matches("sample_aspect_ratio=19:20").count(), 4);
+    assert_eq!(report.matches("width=400").count(), 2);
+    assert!(!import(&pack).status.success());
+    assert_eq!(fs::read(pack.join("videos.tsv")).unwrap(), manifest);
+
+    let duplicate = source.join("first.m2v");
+    fs::copy(&footage, &duplicate).unwrap();
+    let failed = lab.join("failed");
+    let result = import(&failed);
+    assert!(
+        !result.status.success() && String::from_utf8_lossy(&result.stderr).contains("Ambiguous")
+    );
+    assert!(!failed.exists());
+    fs::remove_file(duplicate).unwrap();
+    fs::write(channel.join("second.m2v"), b"invalid video").unwrap();
+    assert!(!import(&failed).status.success());
+    assert!(!failed.join("videos.tsv").exists());
+    fs::remove_dir_all(lab).unwrap();
+}

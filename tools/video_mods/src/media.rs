@@ -13,6 +13,7 @@ pub struct Video {
     pub pixel_format: String,
     pub width: u32,
     pub height: u32,
+    pub pixel_aspect: (u32, u32),
     pub fps: (u32, u32),
     pub duration: f64,
     pub start: f64,
@@ -74,7 +75,17 @@ pub fn parse_probe(text: &str) -> Result<Video, Error> {
     let audio = streams.iter().filter(|s| s.get("codec_type").map(String::as_str) == Some("audio"))
         .map(|s| Ok(Audio { codec: get(s, "codec_name")?, rate: number(s, "sample_rate")?, channels: number(s, "channels")? }))
         .collect::<Result<Vec<_>, Error>>()?;
-    Ok(Video { codec: get(stream, "codec_name")?, pixel_format: get(stream, "pix_fmt")?,
+    let pixel_aspect = match stream.get("sample_aspect_ratio").map(String::as_str) {
+        None | Some("N/A" | "0:1") => (1, 1),
+        Some(ratio) => {
+            let (n, d) = ratio.split_once(':').ok_or(Error("invalid sample aspect ratio"))?;
+            let n: u32 = n.parse().map_err(|_| Error("invalid sample aspect ratio"))?;
+            let d: u32 = d.parse().map_err(|_| Error("invalid sample aspect ratio"))?;
+            if n == 0 || d == 0 { return Err(Error("invalid sample aspect ratio")); }
+            (n, d)
+        }
+    };
+    Ok(Video { codec: get(stream, "codec_name")?, pixel_format: get(stream, "pix_fmt")?, pixel_aspect,
         width: number(stream, "width")?, height: number(stream, "height")?, fps: positive_ratio(&get(stream, "r_frame_rate")?)?,
         duration, start, audio })
 }
@@ -111,7 +122,7 @@ pub fn compatible(original: &Video, replacement: &Video, allow_aspect_change: bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn video() -> Video { Video { codec: "theora".into(), pixel_format: "yuv420p".into(), width: 200, height: 152, fps: (30,1), duration: 4.0, start: 0.0, audio: vec![] } }
+    fn video() -> Video { Video { codec: "theora".into(), pixel_format: "yuv420p".into(), width: 200, height: 152, pixel_aspect: (1,1), fps: (30,1), duration: 4.0, start: 0.0, audio: vec![] } }
     #[test] fn accepts_higher_resolution_with_same_timeline() {
         let a = video(); let mut b = a.clone(); b.width *= 4; b.height *= 4; b.fps = (60,2);
         assert!(compatible(&a, &b, false).is_ok()); b.duration += 0.01; assert!(compatible(&a, &b, false).is_ok());
