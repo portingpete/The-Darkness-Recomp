@@ -180,6 +180,7 @@ fn imports_matching_m2v_clips_and_preserves_the_tv_picture_shape() {
         );
         let file = pack.join(&entries[i].payload);
         assert_eq!(fs::metadata(&file).unwrap().len(), entries[i].bytes);
+        assert_eq!(&fs::read(&file).unwrap()[28..38], b"\x80theora\x03\x02\0");
         let decoded = ffmpeg()
             .args(["-xerror", "-threads", "1", "-i"])
             .arg(&file)

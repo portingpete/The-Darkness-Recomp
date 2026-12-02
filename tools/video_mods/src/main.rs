@@ -1,4 +1,5 @@
 mod convert;
+mod theora;
 mod tv;
 use darkrecomp_video_pack::{
     encode, media, parse, target_path, Container, Entry, MAX_ENTRIES, MAX_MANIFEST_BYTES,
@@ -150,7 +151,6 @@ struct PreparedClip {
     // Keep the stock clip's read lock through publication on Windows.
     _original: File,
     replacement: File,
-    #[cfg(not(windows))]
     kind: Container,
     stock: media::Video,
     authored: media::Video,
@@ -187,7 +187,6 @@ fn prepare_clip(
         entry,
         _original: original_lock,
         replacement,
-        #[cfg(not(windows))]
         kind,
         stock,
         authored,
@@ -303,6 +302,7 @@ fn create(args: &[std::ffi::OsString], batch: bool) -> Result<()> {
     for clip in &mut prepared {
         let payload_path = output.join(&clip.entry.payload);
         let mut file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(&payload_path)?;
@@ -311,12 +311,13 @@ fn create(args: &[std::ffi::OsString], batch: bool) -> Result<()> {
         if std::io::copy(&mut payload, &mut file)? != clip.entry.bytes {
             return Err(format!("{} changed during import; incomplete pack retained", clip.entry.target).into());
         }
+        let adjusted = clip.kind == Container::Theora && theora::make_retail_compatible(&mut file)?;
         file.sync_all()?;
         drop(file);
-        #[cfg(not(windows))]
-        {
-            // The held source handle does not prevent in-place edits on Unix.
-            // Probe the exact copy that will be referenced by the manifest.
+        if adjusted { convert::verify_import(&payload_path)?; }
+        if adjusted || cfg!(not(windows)) {
+            // Verify the final timeline after granule conversion. On Unix the
+            // held source can also change in place during the copy.
             container(&File::open(&payload_path)?, clip.kind)?;
             let (authored, authored_probe) = probe(&payload_path)?;
             media::compatible(&clip.stock, &authored, allow_aspect_change)

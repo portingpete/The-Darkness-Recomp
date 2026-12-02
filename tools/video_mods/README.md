@@ -11,6 +11,8 @@ by its creator.
 
 Build with Rust 1.74 or newer. The `create` and `create-batch` commands require
 `ffprobe` from FFmpeg on PATH, or the executable path in `DARK_FFPROBE`.
+Importing a Theora 3.2.1 source also requires `ffmpeg` for a full decode check.
+Set `DARK_FFMPEG` to use a specific executable.
 
 ```powershell
 cargo build --release --locked --manifest-path tools/video_mods/Cargo.toml
@@ -33,6 +35,13 @@ picture to fit its original shape. Use `--scale 2` for twice the original
 width and height. The default is `1`, and each axis is limited to 2048 pixels.
 The converter preserves the slot's pixel aspect ratio, including the non-square
 pixels used by some music videos.
+
+The Xbox video decoder accepts Theora through version 3.2.0. Modern encoders
+usually produce version 3.2.1. The tool converts the pack copy to 3.2.0 by
+updating its identification header, translating the keyframe positions on Ogg
+pages and recalculating their checksums. The same conversion applies to
+`create` and `create-batch` when importing a prepared 3.2.1 clip.
+[Theora granule-position specification](https://github.com/xiph/theora/blob/main/doc/spec/spec.tex#L7450-L7465)
 
 Install FFmpeg with the `libtheora` encoder and `ffprobe` on PATH, or set
 `DARK_FFMPEG` and `DARK_FFPROBE` to the executable paths. For example, to

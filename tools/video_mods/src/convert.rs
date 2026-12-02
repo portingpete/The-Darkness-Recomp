@@ -163,6 +163,16 @@ fn decodes(program: &OsStr, path: &Path) -> Result<bool> {
     Ok(bytes == 0 && status.success())
 }
 
+pub(super) fn verify_import(path: &Path) -> Result<()> {
+    let program = std::env::var_os("DARK_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    if !decodes(&program, path)? {
+        return Err(
+            "Theora replacement failed full decode; re-encode from the source footage".into(),
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn encode_slot(
     original: &Path,
     input: &Path,
@@ -196,12 +206,14 @@ pub(super) fn encode_slot(
         std::process::id()
     ));
     let mut file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(&staged)?;
     let convert = || -> Result<EncodedSlot> {
         let program = std::env::var_os("DARK_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
         encode(&program, input, &filter, &file, false)?;
+        super::theora::make_retail_compatible(&mut file)?;
         if !decodes(&program, &staged)? {
             eprintln!(
                 "The converted stream failed to decode. Retrying with independent keyframes."
@@ -209,6 +221,7 @@ pub(super) fn encode_slot(
             file.rewind()?;
             file.set_len(0)?;
             encode(&program, input, &filter, &file, true)?;
+            super::theora::make_retail_compatible(&mut file)?;
             if !decodes(&program, &staged)? {
                 return Err("the keyframe stream also failed to decode".into());
             }
