@@ -1,7 +1,8 @@
-"""Read the supported retail XEX directly, using Windows' built-in AES provider."""
+"""Read the supported retail XEX using the host's built-in AES provider."""
 import ctypes
 from pathlib import Path
 import struct
+import sys
 
 RETAIL_KEY = bytes.fromhex('20b185a59d28fdc340583fbb0896bf91')
 MAX_IMAGE = 64 * 1024 * 1024
@@ -10,6 +11,22 @@ MAX_IMAGE = 64 * 1024 * 1024
 def decrypt(data: bytes, key: bytes) -> bytes:
     if not data or len(data) % 16:
         raise ValueError('Invalid encrypted XEX length')
+    if sys.platform == 'darwin':
+        # CommonCrypto is part of macOS. CBC, a zero IV, and no padding match
+        # the XEX format and the Windows CNG implementation below.
+        common = ctypes.CDLL('/usr/lib/system/libcommonCrypto.dylib')
+        common.CCCrypt.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                                  ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                                  ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+                                  ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+        common.CCCrypt.restype = ctypes.c_int32
+        output = ctypes.create_string_buffer(len(data))
+        written = ctypes.c_size_t()
+        result = common.CCCrypt(1, 0, 0, key, len(key), None, data, len(data),
+                                output, len(data), ctypes.byref(written))
+        if result or written.value != len(data):
+            raise RuntimeError(f'macOS AES decoding failed ({result})')
+        return output.raw
     cng = ctypes.WinDLL('bcrypt')
     handle = ctypes.c_void_p
     ulong = ctypes.c_ulong

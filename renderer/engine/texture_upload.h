@@ -155,6 +155,17 @@ public:
                 return fail("decoder returned incompatible upload image");
             if (haveCodec_ && codec_ != decoded.sourceCodec)
                 return fail("upload codec changed");
+            if(originalEligible_) {
+                const auto& original=decoded.originalBC.value;
+                // Only an observed original stream matching the COMPLETED
+                // destination fetch format proves native BC interpretation.
+                // Compressed assets can otherwise target an RGBA resource.
+                if(!original||!original->matches(w,h,1,0,1)||unsigned(original->format)!=(fetch_[1]&63u)||
+                   ((level.seen&bit)&&level.original[face]&&
+                    level.original[face]->levels[0]!=original->levels[0]))
+                    dropOriginal();
+                else level.original[face]=original;
+            }
             // Compare actual bytes, not a digest. Source allocations may be
             // reused/released between calls, so retained data is always owned.
             if (level.seen & bit) {
@@ -256,6 +267,8 @@ public:
                 result->mips[mip - 1] = source;
                 published += source.size();
             }
+            finishOriginal(*result);
+            dropOriginal();
             seed_.reset();
             seedBytes_ = 0;
             return result;
@@ -269,6 +282,7 @@ private:
     static constexpr unsigned maxLevels = 12; // 2048 through 1, inclusive.
     struct Level {
         std::array<std::vector<uint8_t>, 6> pixels;
+        std::array<std::shared_ptr<const OriginalBCTexture>,6> original;
         std::array<std::array<uint8_t, 48>, 6> headers{};
         uint8_t seen = 0, completed = 0, skipped = 0;
     };
@@ -282,6 +296,7 @@ private:
         if (!error_) error_ = reason;
         for (auto& level : slots_)
             for (auto& pixels : level.pixels) std::vector<uint8_t>().swap(pixels);
+        dropOriginal();
         owned_ = 0;
         promptOrigin_ = 0;
         promptSeen_ = false;
@@ -289,6 +304,33 @@ private:
         seed_.reset();
         seedBytes_ = 0;
         return false;
+    }
+    void dropOriginal() noexcept {
+        originalEligible_=false;
+        for(auto& level:slots_)for(auto& original:level.original)original.reset();
+    }
+    void finishOriginal(ColorImage& result) noexcept {
+        if(!originalEligible_)return;
+        try {
+            OriginalBCTextureBuilder original;
+            original.texture.format=(fetch_[1]&63u)==18?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
+            original.texture.width=width_;original.texture.height=height_;original.texture.faces=faces_;
+            original.texture.firstMip=first_;original.texture.levels.resize(levels_);
+            for(unsigned mip=first_;mip<end_;++mip)for(unsigned face=0;face<faces_;++face) {
+                const auto& source=slots_[mip].original[face];
+                if(!source||source->format!=original.texture.format||
+                   !source->matches((std::max)(1u,width_>>mip),(std::max)(1u,height_>>mip),1,0,1)||
+                   !original.append(mip,source->levels[0]))return;
+            }
+            if(end_<levels_) {
+                const auto& source=seed_->originalBC.value;
+                if(!source||source->format!=original.texture.format||
+                   !source->matches(width_,height_,faces_,seed_->firstMip,levels_))return;
+                for(unsigned mip=end_;mip<levels_;++mip)
+                    if(!original.append(mip,source->levels[mip]))return;
+            }
+            result.originalBC.value=original.finish();
+        } catch(...) { /* RGBA ownership remains valid when optional proof fails. */ }
     }
     bool bindResource(uint8_t* base, uint32_t resource) noexcept {
         std::array<uint8_t, 24> bytes{};
@@ -314,6 +356,7 @@ private:
             return fail("unsupported or inconsistent resource descriptor");
         if (seed_ && (seed_->width != w || seed_->height != h))
             return fail("prefix update seed dimensions mismatch");
+        if(!originalBCIdentitySelectors(fetch[3])||((fetch[1]&63u)!=18&&(fetch[1]&63u)!=20))dropOriginal();
         base_ = base;
         resource_ = resource;
         fetch_ = fetch;
@@ -332,7 +375,7 @@ private:
     std::shared_ptr<const ColorImage> seed_;
     uint64_t owned_ = 0, seedBytes_ = 0;
     const char* error_ = nullptr;
-    bool haveCodec_ = false, closed_ = false;
+    bool haveCodec_ = false, closed_ = false, originalEligible_=true;
 };
 
 } // namespace DarkRecomp::Native

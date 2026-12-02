@@ -1,6 +1,7 @@
 """Contract checks for translation of the original world fragment programs."""
 from pathlib import Path
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -9,10 +10,142 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from compile_world_fragment import ASSETS, VARIANTS, compile_source, compile_fixed, compile_template, select_template
+from compile_world_fragment import (ASSETS, VARIANTS, METAL_PRECISION_FIXTURES, compile_source,
+                                    compile_fixed, compile_template, select_template,
+                                    metal_precision_fixture_header)
 
 
 class WorldFragmentTests(unittest.TestCase):
+    def test_metal_precise_masks_preserve_alias_lanes_sat_kill_and_instruction_count(self):
+        source = ('OUTPUT o = result.color; PARAM a = program.env[0]; PARAM b = program.env[1]; '
+                  'PARAM c = program.env[2]; TEMP t; MOV t, a; MAD t.xyz, t, b, c; '
+                  'MAD_SAT o.xyzw, -t, b, -c; KIL t.w; MOV o.w, a.x; END;')
+        legacy, metadata = compile_source(source)
+        self.assertEqual(compile_source(source, metal_precise_masks=False), (legacy, metadata))
+        code, actual = compile_source(source, metal_precise_masks=True)
+        self.assertEqual(actual, metadata)
+        self.assertEqual(actual['instruction_count'], 5)
+        self.assertNotIn('_dark_metal_mask_', legacy)
+        self.assertIn('precise float4 _dark_metal_mask_0 = 0;', code)
+        compute = '_dark_metal_mask_0 = ((t) * (b) + (c));'
+        copy = 't.xyz = (_dark_metal_mask_0).xyz;'
+        self.assertIn(compute + '\n' + copy, code)
+        self.assertIn('_dark_metal_mask_1 = ((-t) * (b) + (-c));\n'
+                      'o.xyzw = (saturate(_dark_metal_mask_1)).xyzw;', code)
+        self.assertIn('clip((t.wwww));', code)
+        self.assertIn('_dark_metal_mask_2 = ((a.xxxx));\no.w = (_dark_metal_mask_2).w;', code)
+        # Every masked store copies exactly its original destination lanes.
+        self.assertEqual(re.findall(r'^(?:t|o)\.(\w+) =', code, re.M), ['xyz', 'xyzw', 'w'])
+        self.assertLess(code.index('t = ((a));'), code.index(compute))
+        self.assertLess(code.index(copy), code.index('_dark_metal_mask_1 = ((-t)'))
+        unmasked = 'OUTPUT o = result.color; PARAM a = program.env[0]; MAD o, a, a, a; END;'
+        self.assertEqual(compile_source(unmasked, metal_precise_masks=True), compile_source(unmasked))
+
+    def test_metal_precise_mask_names_do_not_capture_original_identifiers(self):
+        source = ('OUTPUT o = result.color; PARAM a = program.env[0]; TEMP _dark_metal_mask_0; '
+                  'MOV _dark_metal_mask_0, a; MAD o.x, _dark_metal_mask_0, a, a; END;')
+        code, metadata = compile_source(source, metal_precise_masks=True)
+        self.assertEqual(code.count('precise float4 _dark_metal_mask_0 = 0;'), 1)
+        self.assertIn('precise float4 _dark_metal_mask_1 = 0;', code)
+        self.assertIn('_dark_metal_mask_1 = ((_dark_metal_mask_0) * (a) + (a));', code)
+        self.assertEqual(metadata['instruction_count'], 2)
+
+    def test_metal_precise_masks_are_independent_of_rsq_and_preserve_fixed_programs(self):
+        source = ('OUTPUT o = result.color; PARAM a = program.env[0]; TEMP t; '
+                  'RSQ t.x, a.w; MAD o.xyz, t, a, a; END;')
+        masks, metadata = compile_source(source, metal_precise_masks=True)
+        both, actual = compile_source(source, metal_precise_masks=True, metal_native_ops=True)
+        self.assertEqual(actual, metadata)
+        self.assertIn('_dark_metal_mask_0 = (((float4)(1.0 / sqrt(abs((a.wwww).x)))));', masks)
+        self.assertIn('_dark_metal_mask_0 = (((float4)(DARK_ARB_RSQ_SCALAR((a.wwww).x))));', both)
+        self.assertEqual(masks.count('precise float4 _dark_metal_mask_'), 2)
+        self.assertEqual(both.count('precise float4 _dark_metal_mask_'), 2)
+        fixed = 'ps_2_0\ndcl v0\nmov r0, v0\nmov oC0.rgb, r0\nmov oC0.a, r0.x\n'
+        legacy, expected = compile_fixed(fixed)
+        code, actual = compile_fixed(fixed, metal_precise_masks=True)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual['instruction_count'], 3)
+        self.assertNotIn('_dark_metal_mask_', legacy)
+        self.assertIn('outColor.xyz = (_dark_metal_mask_0).xyz;', code)
+        self.assertIn('outColor.w = (_dark_metal_mask_1).w;', code)
+
+    def test_metal_precise_mask_gpu_fixtures_are_generated_from_real_lowering(self):
+        prefix = ('OUTPUT o = result.color; PARAM a = program.env[0]; '
+                  'PARAM b = program.env[1]; PARAM c = program.env[2]; '
+                  'PARAM keep = program.env[3]; TEMP t; ')
+        header = metal_precision_fixture_header()
+        self.assertEqual(len(METAL_PRECISION_FIXTURES), 6)
+        for name, instructions, mask, alias in METAL_PRECISION_FIXTURES:
+            code, metadata = compile_source(prefix + instructions + ' END;', metal_precise_masks=True)
+            self.assertEqual(len(re.findall(r'\bMAD(?:_SAT)?\b', instructions)), 1)
+            self.assertIn(f'{{"{name}", R"DARKMASK({code})DARKMASK", {mask}, {str(alias).lower()}}}', header)
+            self.assertEqual(metadata, compile_source(prefix + instructions + ' END;')[1])
+
+    def test_metal_precise_masks_cli_preserves_original_manifest_and_default_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            default, metal = Path(directory) / 'default', Path(directory) / 'metal'
+            for output, extra in ((default, []), (metal, ['--metal-precise-masks'])):
+                result = subprocess.run([sys.executable, str(ROOT / 'tools/compile_world_fragment.py'),
+                    '--game-dir', str(ROOT / 'Darkness'), '--output-dir', str(output), *extra], capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+            for name in ('engine_world_fragments.source.json', 'engine_world_fragment_bindings.generated.h'):
+                self.assertEqual((default / name).read_bytes(), (metal / name).read_bytes())
+            self.assertNotIn('MetalPrecisionFixtures', (default / 'engine_world_fragments.generated.h').read_text())
+            self.assertIn(metal_precision_fixture_header(), (metal / 'engine_world_fragments.generated.h').read_text())
+            fixed = (metal / 'MRenderXenon_Attrib_TexEnvMode01.native.hlsl').read_text()
+            lighting = (metal / 'XRShader_FP20_LF.native.hlsl').read_text()
+            self.assertIn('precise float4 _dark_metal_mask_', fixed)
+            self.assertIn('precise float4 _dark_metal_mask_', lighting)
+            self.assertNotIn('DARK_ARB_RSQ_SCALAR', lighting)  # Independent from RSQ tagging.
+
+    def test_metal_rsq_tags_preserve_legacy_default_and_other_opcodes(self):
+        source = ('OUTPUT o = result.color; PARAM c = program.env[0]; TEMP t; '
+                  'RSQ t.xz, -c.w; RCP t.y, c.x; RSQ_SAT o.yw, t.x; MOV o.xz, t; END;')
+        legacy, metadata = compile_source(source)
+        # Pinned before adding the opt-in flag: the Windows/default path must
+        # retain every byte, including masked lanes and precise declarations.
+        self.assertEqual(hashlib.sha256(legacy.encode()).hexdigest(),
+                         'a7ce19e28e9f78f873440c23f780344e5a21ddea3b14691052d12320398a0232')
+        self.assertEqual(compile_source(source, metal_native_ops=False), (legacy, metadata))
+        tagged, tagged_metadata = compile_source(source, metal_native_ops=True)
+        self.assertEqual(tagged_metadata, metadata)
+        self.assertTrue(tagged.startswith('#ifndef DARK_ARB_RSQ_SCALAR\n'
+                                         '#define DARK_ARB_RSQ_SCALAR(x) (1.0 / sqrt(abs(x)))\n'
+                                         '#endif\n'))
+        self.assertIn('t.xz = (((float4)(DARK_ARB_RSQ_SCALAR((-c.wwww).x)))).xz;', tagged)
+        self.assertIn('o.yw = (saturate(((float4)(DARK_ARB_RSQ_SCALAR((t.xxxx).x))))).yw;', tagged)
+        self.assertIn('t.y = (((float4)(1.0 / (c.xxxx).x))).y;', tagged)
+        self.assertNotIn('rsqrt(', tagged)  # Intrinsic selection belongs only to the Metal caller.
+        no_rsq = 'OUTPUT o = result.color; PARAM c = program.env[0]; RCP o, c.x; END;'
+        self.assertEqual(compile_source(no_rsq, metal_native_ops=True), compile_source(no_rsq))
+
+    def test_metal_native_ops_cli_preserves_bindings_and_untagged_programs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            default = Path(directory) / 'default'
+            metal = Path(directory) / 'metal'
+            for output, extra in ((default, []), (metal, ['--metal-native-ops'])):
+                result = subprocess.run([sys.executable, str(ROOT / 'tools/compile_world_fragment.py'),
+                                         '--game-dir', str(ROOT / 'Darkness'), '--output-dir', str(output), *extra],
+                                        capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+            for filename in ('engine_world_fragments.source.json', 'engine_world_fragment_bindings.generated.h'):
+                self.assertEqual((default / filename).read_bytes(), (metal / filename).read_bytes())
+            manifest = json.loads((default / 'engine_world_fragments.source.json').read_text())
+            self.assertIn('XRShader_FP20_LF', manifest['programs'])
+            tagged_count = 0
+            for legacy_path in default.glob('*.native.hlsl'):
+                legacy = legacy_path.read_text()
+                tagged = (metal / legacy_path.name).read_text()
+                self.assertNotIn('DARK_ARB_RSQ_SCALAR', legacy)
+                if '1.0 / sqrt(abs(' in legacy:
+                    tagged_count += 1
+                    self.assertIn('DARK_ARB_RSQ_SCALAR', tagged)
+                    self.assertEqual(tagged.count('DARK_ARB_RSQ_SCALAR(') - 1,
+                                     legacy.count('1.0 / sqrt(abs('))
+                else:
+                    self.assertEqual(tagged, legacy)
+            self.assertGreater(tagged_count, 10)
+
     def test_transparent_mesh_restores_saved_rgb_with_opacity_alpha(self):
         name = 'XREngine_TransparentMesh'
         source = (ROOT / 'Darkness/System/Gl/ARB_fragment_program' / (name + '.fp')).read_text(encoding='latin-1')

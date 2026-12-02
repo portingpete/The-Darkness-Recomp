@@ -1,6 +1,6 @@
 #include "runtime/native/xex_image.h"
 #include "ppc_image_metadata.h"
-#include <Windows.h>
+#include <windows.h>
 #include <bcrypt.h>
 #include <array>
 #include <cstdio>

@@ -11,7 +11,15 @@
 #include "language_settings.h"
 #include "native_menu_text.h"
 #include <array>
+#if !defined(__APPLE__)
 #include <dbghelp.h>
+#else
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <execinfo.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -26,6 +34,34 @@ Memory* memory = nullptr;
 thread_local PPCContext* currentContext = nullptr;
 
 Memory::Memory() {
+#if defined(__APPLE__)
+    // Apple Silicon uses 16 KiB host pages. A/C are real shared aliases;
+    // the 4 KiB-biased E alias is translated by PPCGuestPointer in both AOT
+    // accesses and native runtime boundaries.
+    base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, PPC_MEMORY_SIZE, MEM_RESERVE, PAGE_NOACCESS));
+    if (!base_) throw std::runtime_error("Cannot reserve the 4 GB guest address space");
+    char name[80];
+    std::snprintf(name, sizeof(name), "/darkrecomp-%u-%llu", GetCurrentProcessId(),
+                  static_cast<unsigned long long>(GetTickCount64()));
+    int backing = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (backing >= 0) shm_unlink(name);
+    try {
+        if (backing < 0 || ftruncate(backing, 0x20000000))
+            throw std::runtime_error("Cannot create guest physical memory backing");
+        for (const uint32_t address : {0xa0000000u, 0xc0000000u}) {
+            if (mmap(PPCGuestPointer(base_, uint32_t(address)), 0x20000000, PROT_NONE,
+                     MAP_FIXED | MAP_SHARED, backing, 0) == MAP_FAILED)
+                throw std::runtime_error("Cannot map guest physical alias");
+        }
+        close(backing); backing = -1;
+        if (!commit(0x10000, 0x0fff0000) || !commit(0x10000000, 0x20000000))
+            throw std::runtime_error("Cannot commit the title guest arenas");
+    } catch (...) {
+        if (backing >= 0) close(backing);
+        releaseAddressSpace();
+        throw;
+    }
+#else
     // One owned physical store, with the CPU aliases used by the original
     // title. A/C map offset0; E maps offset4096. This is memory, not a GPU
     // command interpreter. Placeholders preserve the contiguous AOT base.
@@ -54,7 +90,7 @@ Memory::Memory() {
     try {
         memoryViews_.emplace_back(0, false);
         for (size_t i=0;i+2<boundaries.size();++i) {
-            if (!VirtualFree(base_+boundaries[i], size_t(boundaries[i+1]-boundaries[i]), MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
+            if (!VirtualFree(PPCGuestPointer(base_, uint32_t(boundaries[i])), size_t(boundaries[i+1]-boundaries[i]), MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER))
                 throw std::runtime_error("Cannot split native address placeholders");
             memoryViews_.emplace_back(uint32_t(boundaries[i+1]), false);
         }
@@ -65,14 +101,14 @@ Memory::Memory() {
             if(address>=0xa0000000 && address<0xfffff000) {
                 const uint64_t backingOffset = address>=cAliasBegin && address<cAliasEnd ?
                     address-cAliasBegin : address==cAliasEnd ? 4096 : 0;
-                if (!map(backing,GetCurrentProcess(),base_+address,backingOffset,size,
+                if (!map(backing,GetCurrentProcess(),PPCGuestPointer(base_, uint32_t(address)),backingOffset,size,
                          MEM_REPLACE_PLACEHOLDER,PAGE_READWRITE,nullptr,0))
                     throw std::runtime_error("Cannot map native physical alias");
                 memoryViews_[i].second=true;
                 DWORD previous;
-                if(!VirtualProtect(base_+address,size,PAGE_NOACCESS,&previous))
+                if(!VirtualProtect(PPCGuestPointer(base_, uint32_t(address)),size,PAGE_NOACCESS,&previous))
                     throw std::runtime_error("Cannot guard unallocated physical memory");
-            } else if(!reserve(GetCurrentProcess(),base_+address,size,MEM_RESERVE|MEM_REPLACE_PLACEHOLDER,PAGE_NOACCESS,nullptr,0))
+            } else if(!reserve(GetCurrentProcess(),PPCGuestPointer(base_, uint32_t(address)),size,MEM_RESERVE|MEM_REPLACE_PLACEHOLDER,PAGE_NOACCESS,nullptr,0))
                 throw std::runtime_error("Cannot reserve native virtual memory");
         }
         CloseHandle(backing);backing=nullptr;
@@ -84,6 +120,7 @@ Memory::Memory() {
         if(backing)CloseHandle(backing);
         releaseAddressSpace();throw;
     }
+#endif
 }
 Memory::~Memory() {
     stopTimestamp();
@@ -91,19 +128,28 @@ Memory::~Memory() {
     releaseAddressSpace();
 }
 void Memory::releaseAddressSpace() {
+#if defined(__APPLE__)
+    if (base_) VirtualFree(base_, 0, MEM_RELEASE);
+#else
     for(const auto& [offset,mapped]:memoryViews_) {
-        if(mapped)UnmapViewOfFile(base_+offset);
-        else VirtualFree(base_+offset,0,MEM_RELEASE);
+        if(mapped)UnmapViewOfFile(PPCGuestPointer(base_, uint32_t(offset)));
+        else VirtualFree(PPCGuestPointer(base_, uint32_t(offset)),0,MEM_RELEASE);
     }
+#endif
     memoryViews_.clear();base_=nullptr;
 }
+
 uint32_t Memory::physicalAddress(uint32_t address) {
     return (address & 0x1fffffffu) + (address>=0xe0000000u?0x1000u:0u);
 }
 bool Memory::protectPhysical(uint32_t offset,uint32_t size,DWORD protection) {
     if(!size || uint64_t(offset)+size>0x20000000)return false;
     DWORD previous;
+    #if defined(__APPLE__)
+    for(uint32_t alias:{0xa0000000u,0xc0000000u}) {
+#else
     for(uint32_t alias:{0xa0000000u,0xc0000000u,0xe0000000u}) {
+#endif
         uint32_t first=offset,last=offset+size;
         if(alias==0xe0000000u)first=(std::max)(first,0x1000u);
         if(first>=last)continue;
@@ -111,7 +157,7 @@ bool Memory::protectPhysical(uint32_t offset,uint32_t size,DWORD protection) {
         const uint32_t end=address+(last-first);
         while(address<end) {
             const uint32_t next=alias==cAliasBegin ? (std::min)(end,cViewEnd(address)) : end;
-            if(!VirtualProtect(base_+address,next-address,protection,&previous))return false;
+            if(!VirtualProtect(PPCGuestPointer(base_, uint32_t(address)),next-address,protection,&previous))return false;
             address=next;
         }
     }
@@ -125,7 +171,7 @@ uint32_t Memory::millisSince(uint64_t startQpc, uint64_t frequency, uint64_t now
 }
 void Memory::writeTimestamp(uint32_t storage, uint32_t millis) {
     LONG swapped = LONG(_byteswap_ulong(millis));
-    InterlockedExchange(reinterpret_cast<volatile LONG*>(base_ + storage + 16), swapped);
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(PPCGuestPointer(base_, uint32_t(storage)) + 16), swapped);
 }
 void Memory::stopTimestampLocked() {
     timestampStop_.store(true, std::memory_order_relaxed);
@@ -171,7 +217,7 @@ bool Memory::commit(uint32_t address, uint32_t size) {
     if (!size || uint64_t(address) + size > PPC_MEMORY_SIZE || address < 0x10000) return false;
     if(address>=0xa0000000u && address<0xfffff000u)
         return protectPhysical(physicalAddress(address),size,PAGE_READWRITE);
-    return VirtualAlloc(base_ + address, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+    return VirtualAlloc(PPCGuestPointer(base_, uint32_t(address)), size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 uint32_t Memory::allocate(uint32_t size, uint32_t alignment, uint32_t regionBase, uint64_t regionEnd) {
     std::lock_guard lock(mutex_);
@@ -199,7 +245,7 @@ uint32_t Memory::allocate(uint32_t size, uint32_t alignment, uint32_t regionBase
         }
         start=alias+offset-bias;
         if(start+length>regionEnd || offset+length>0x20000000 || !commit(uint32_t(start),uint32_t(length)))return 0;
-        memset(base_+start,0,size_t(length));
+        memset(PPCGuestPointer(base_, uint32_t(start)),0,size_t(length));
         allocations_.emplace(uint32_t(start),uint32_t(length));
         return uint32_t(start);
     }
@@ -226,7 +272,7 @@ bool Memory::releaseContaining(uint32_t address) {
     if (uint64_t(address) >= uint64_t(it->first) + it->second) return false;
     uint32_t base = it->first;
     if (base>=0xa0000000u ? !protectPhysical(physicalAddress(base),it->second,PAGE_NOACCESS) :
-        !VirtualFree(base_ + base, it->second, MEM_DECOMMIT)) return false;
+        !VirtualFree(PPCGuestPointer(base_, uint32_t(base)), it->second, MEM_DECOMMIT)) return false;
     forgetThreadStorage(base, it->second);
     allocations_.erase(it);
     return true;
@@ -247,13 +293,13 @@ bool Memory::release(uint32_t address) {
     auto it = allocations_.find(address);
     if (it == allocations_.end())return false;
     if(address>=0xa0000000u ? !protectPhysical(physicalAddress(address),it->second,PAGE_NOACCESS) :
-       !VirtualFree(base_+address,it->second,MEM_DECOMMIT))return false;
+       !VirtualFree(PPCGuestPointer(base_, uint32_t(address)),it->second,MEM_DECOMMIT))return false;
     forgetThreadStorage(address, it->second);
     allocations_.erase(it);
     return true;
 }
-uint32_t Memory::read32(uint32_t address) const { return _byteswap_ulong(*reinterpret_cast<uint32_t*>(base_ + address)); }
-void Memory::write32(uint32_t address, uint32_t value) { *reinterpret_cast<uint32_t*>(base_ + address) = _byteswap_ulong(value); }
+uint32_t Memory::read32(uint32_t address) const { return _byteswap_ulong(*reinterpret_cast<uint32_t*>(PPCGuestPointer(base_, address))); }
+void Memory::write32(uint32_t address, uint32_t value) { *reinterpret_cast<uint32_t*>(PPCGuestPointer(base_, address)) = _byteswap_ulong(value); }
 namespace {
 constexpr uint32_t kXmaContexts = 320;
 constexpr uint32_t kXmaContextBytes = 64;
@@ -270,7 +316,7 @@ uint32_t Memory::xmaPoolBase() {
         xmaPool_ = allocate(kXmaContexts * kXmaContextBytes, 0x1000,
                             poolBegin, poolBegin + kXmaContexts * kXmaContextBytes);
         if (!xmaPool_) return 0;
-        memset(base_ + xmaPool_, 0, kXmaContexts * kXmaContextBytes);
+        memset(PPCGuestPointer(base_, uint32_t(xmaPool_)), 0, kXmaContexts * kXmaContextBytes);
         memset(xmaUsed_, 0, sizeof(xmaUsed_));
     }
     return xmaPool_;
@@ -283,7 +329,7 @@ uint32_t Memory::xmaCreate() {
         if (xmaUsed_[i]) continue;
         xmaUsed_[i] = true;
         uint32_t context = pool + i * kXmaContextBytes;
-        memset(base_ + context, 0, kXmaContextBytes);
+        memset(PPCGuestPointer(base_, uint32_t(context)), 0, kXmaContextBytes);
         if (xmaSourceProbeEnabled()) {
             if (!xmaSourceProbe_) xmaSourceProbe_.reset(new (std::nothrow) XmaSourceProbe);
             if (xmaSourceProbe_) xmaSourceProbe_->created(base_, i, context);
@@ -302,7 +348,7 @@ bool Memory::xmaFree(uint32_t context) {
     if (xmaSourceProbe_) xmaSourceProbe_->freed(slot, context);
     if (xmaBridge_) xmaBridge_->reset(slot);
     xmaUsed_[slot] = false;
-    memset(base_ + context, 0, kXmaContextBytes);
+    memset(PPCGuestPointer(base_, uint32_t(context)), 0, kXmaContextBytes);
     return true;
 }
 
@@ -378,12 +424,12 @@ void Memory::load(const std::filesystem::path& gameDir, const std::filesystem::p
     const auto& bytes = decoded.image;
     if (bytes.size() > PPC_IMAGE_SIZE || !commit(PPC_IMAGE_BASE, PPC_IMAGE_SIZE))
         throw std::runtime_error("Cannot map the game image");
-    memcpy(base_ + PPC_IMAGE_BASE, bytes.data(), bytes.size());
+    memcpy(PPCGuestPointer(base_, uint32_t(PPC_IMAGE_BASE)), bytes.data(), bytes.size());
     const auto& xex = decoded.header;
     headerSize_ = uint32_t(xex.size());
     if (headerSize_ > xex.size() || headerSize_ > 0x100000 || !commit(xexHeader, headerSize_))
         throw std::runtime_error("Invalid XEX header size");
-    memcpy(base_ + xexHeader, xex.data(), headerSize_);
+    memcpy(PPCGuestPointer(base_, uint32_t(xexHeader)), xex.data(), headerSize_);
     // Read achievement metadata from this verified dump's title resource.
     // Never embed the original game's strings or artwork in the port.
     std::span<const uint8_t> achievementData;
@@ -394,7 +440,7 @@ void Memory::load(const std::filesystem::path& gameDir, const std::filesystem::p
             uint64_t(resources) + tableBytes <= uint64_t(xexHeader) + headerSize_) {
             for (uint32_t offset = 4; offset < tableBytes; offset += 16) {
                 const uint32_t record = resources + offset;
-                if (std::memcmp(base_ + record, "545407EE", 8)) continue;
+                if (std::memcmp(PPCGuestPointer(base_, uint32_t(record)), "545407EE", 8)) continue;
                 const uint32_t address = read32(record + 8), size = read32(record + 12);
                 if (address >= PPC_IMAGE_BASE &&
                     uint64_t(address) + size <= uint64_t(PPC_IMAGE_BASE) + bytes.size())
@@ -413,7 +459,7 @@ void Memory::load(const std::filesystem::path& gameDir, const std::filesystem::p
         rawAddress < PPC_IMAGE_BASE || uint64_t(rawAddress) + rawSize > uint64_t(PPC_IMAGE_BASE) + PPC_IMAGE_SIZE)
         throw std::runtime_error("Invalid XEX static TLS template");
     tlsInitial_.resize(size);
-    memcpy(tlsInitial_.data(), base_ + rawAddress, rawSize);
+    memcpy(tlsInitial_.data(), PPCGuestPointer(base_, uint32_t(rawAddress)), rawSize);
     if (!commit(PPC_IMAGE_BASE + PPC_IMAGE_SIZE, uint32_t(PPC_CODE_SIZE * 2)))
         throw std::runtime_error("Cannot map native function dispatch table");
     size_t count = 0;
@@ -425,9 +471,16 @@ void Memory::load(const std::filesystem::path& gameDir, const std::filesystem::p
     }
     wchar_t executable[32768]{};
     const DWORD executableLength = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
-    if (executableLength && executableLength < std::size(executable))
-        nativeMenuAssets_ = prepareNativeMenuAssets(gameDir_, std::filesystem::path(executable).parent_path(),
+    if (executableLength && executableLength < std::size(executable)) {
+        auto bundledAssets = std::filesystem::path(executable).parent_path();
+#if defined(__APPLE__)
+        // Resource files belong outside the signed executable directory.
+        if (bundledAssets.filename() == "MacOS")
+            bundledAssets = bundledAssets.parent_path() / "Resources";
+#endif
+        nativeMenuAssets_ = prepareNativeMenuAssets(gameDir_, bundledAssets,
             russianNativeMenus(), userDataPaths_.isolated ? userDataPaths_.menuCache : std::filesystem::path{});
+    }
     if (const wchar_t* packDirectory = _wgetenv(L"DARK_VIDEO_MOD_DIR"); packDirectory && *packDirectory) {
         try {
             videoMods_ = VideoModPack::load(gameDir_, packDirectory);
@@ -453,14 +506,14 @@ uint32_t Memory::headerField(uint32_t key) const {
 }
 void Memory::enableDeveloperWeaponAssets(PPCContext& ctx, uint8_t* base) {
     if (base != base_) throw std::runtime_error("invalid weapon resource memory");
-    if (developerWeaponAssets_.load(std::memory_order_acquire)) return;
+    if (std::atomic_load_explicit(&developerWeaponAssets_, std::memory_order_acquire)) return;
     auto assets = std::make_shared<const DeveloperWeaponAssets>(
         prepareDeveloperWeaponAssets(ctx, base, gameDir_,
             userDataPaths_.isolated ? userDataPaths_.developerCache : std::filesystem::path{}));
-    developerWeaponAssets_.store(std::move(assets), std::memory_order_release);
+    std::atomic_store_explicit(&developerWeaponAssets_, std::move(assets), std::memory_order_release);
 }
 std::shared_ptr<const CachedWeaponFile> Memory::developerWeaponFile(const std::filesystem::path& path) const {
-    const auto assets = developerWeaponAssets_.load(std::memory_order_acquire);
+    const auto assets = std::atomic_load_explicit(&developerWeaponAssets_, std::memory_order_acquire);
     if (!assets) return {};
     auto relative = path.lexically_relative(gameDir_).string();
     for (char& c : relative) {
@@ -484,8 +537,8 @@ void Memory::initThread(PPCContext& ctx) {
 void Memory::initThreadStorage(uint32_t pcr, uint32_t stackLow, uint32_t stackSize, uint32_t id) {
     std::lock_guard lock(mutex_);
     uint32_t tls = pcr + 0xab0, thread = pcr + threadObjectOffset;
-    memset(base_ + pcr, 0, 0x1000);
-    memcpy(base_ + tls, tlsInitial_.data(), tlsInitial_.size());
+    memset(PPCGuestPointer(base_, uint32_t(pcr)), 0, 0x1000);
+    memcpy(PPCGuestPointer(base_, uint32_t(tls)), tlsInitial_.data(), tlsInitial_.size());
     write32(pcr, tls);
     write32(pcr + 0x100, thread);
     write32(thread + 0x5c, stackLow + stackSize);
@@ -535,6 +588,7 @@ LONG exceptionFilter(EXCEPTION_POINTERS* exception) {
                     info.State, info.Protect, info.Type);
         }
     }
+#if !defined(__APPLE__)
     if (exception->ContextRecord) {
         auto* rip = reinterpret_cast<const unsigned char*>(exception->ContextRecord->Rip);
         fprintf(stderr, " rip-bytes=%02X %02X %02X %02X %02X %02X %02X %02X",
@@ -569,6 +623,12 @@ LONG exceptionFilter(EXCEPTION_POINTERS* exception) {
                 fprintf(stderr, " host-stack[%d] %s+0x%llX\\n", i, symbol->Name, displacement);
         }
     }
+#else
+    fputc('\n', stderr);
+    if (currentContext) printContext(*currentContext);
+    void* frames[32]; const int count = backtrace(frames, 32);
+    backtrace_symbols_fd(frames, count, STDERR_FILENO);
+#endif
     _unlock_file(stderr);
     fflush(stderr);
     return EXCEPTION_EXECUTE_HANDLER;

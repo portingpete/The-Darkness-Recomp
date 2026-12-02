@@ -1,4 +1,9 @@
 #include "simple_mesh.h"
+#if defined(__APPLE__)
+#include "platform/macos/thread_diagnostics.h"
+#endif
+#include "video_provenance.h"
+#include "guest_read_macos.h"
 #include "display_gamma.h"
 #include "prompt_icons.h"
 #include "texture_mip_layout.h"
@@ -10,11 +15,16 @@
 #include "engine_palette.h"
 #include "engine_vertex_program.h"
 #include "world_mesh.h"
+#include "world_draw_capture.h"
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+#include "runtime/native/observer_cpu_diagnostic.h"
+#endif
 #include "frame_resource_set.h"
 #include "scene_work.h"
 #include "render_trace.h"
 #include "runtime/native/display_mode.h"
 #include "runtime/native/runtime.h"
+#include "runtime/native/render_witness_api_state.h"
 #include "runtime/native/stall_profiler.h"
 #include <windows.h>
 #include <algorithm>
@@ -26,7 +36,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -81,6 +93,63 @@ std::condition_variable frameConsumed,frameAvailable;
 bool frameBackpressure=false;
 bool streamLargeFrames=false,pendingFirst=true;
 PreviewFramePart readyPart;
+FrameLifecycleAccumulator pendingLifecycle;
+FrameLifecycleAccumulator pendingRenderSemanticLifecycle;
+RenderFrameWitness::Accumulator pendingRenderWitness;
+uint64_t previousRenderSemanticCompleted=0;
+uint64_t renderSemanticIdentityFirst=0,renderSemanticIdentityLast=0;
+bool renderSemanticIdentityExhausted=false;
+FrameIntegrityAccumulator pendingIntegrity;
+uint32_t pendingIntegrityPart = 0;
+FrameLifecycleDetail::NonwrappingGeneration pendingContentGeneration;
+size_t waitingPublishers = 0;
+// Admission and the final publication fence share the existing queue lock.
+// A requested close never stops a guest body or releases queue backpressure.
+PreviewCaptureCloseSnapshot captureClose;
+std::atomic<bool> captureAdmissionClosed{false};
+void admitCapture(uint64_t& count) noexcept {
+    if(count==UINT64_MAX)captureClose.failureReasons|=1;else ++count;
+}
+// All calls hold queueMutex. Never let reset/recycle produce an ABA match.
+void notePendingContentMutation() noexcept {
+    pendingContentGeneration.mutate();
+}
+void ensureFrameIntegrity() {
+    const auto epoch = integrityCollectionEpoch();
+    const auto frameId = frames.load(std::memory_order_relaxed) + 1;
+    const auto previous = pendingIntegrity.snapshot();
+    // Closing collection precedes releasing queue backpressure at shutdown.
+    // Preserve cancellation/outstanding evidence for that still-open frame.
+    if (!epoch && previous.epoch && !previous.sealed && previous.frameId == frameId) return;
+    if (previous.epoch != epoch || previous.frameId != frameId) {
+        notePendingContentMutation();
+        pendingIntegrity.begin(epoch, frameId);
+        pendingIntegrityPart = 0;
+    }
+    if(RenderFrameWitness::enabled()) {
+        const auto proof=pendingIntegrity.snapshot();
+        pendingRenderWitness.begin(proof.epoch,proof.frameId);
+    }
+}
+uint64_t previousFrameCompletedLifecycleSequence = 0;
+VideoProvenanceRegistry videoProvenance;
+void ensureFrameLifecycle() {
+    if (frameLifecycleSource().enabled() && !pendingLifecycle.started()) {
+        notePendingContentMutation();
+        pendingLifecycle.begin(frames.load(std::memory_order_relaxed) + 1, frameLifecycleSource().read(),
+                               previousFrameCompletedLifecycleSequence);
+    }
+}
+void ensureRenderSemanticLifecycle() {
+    if(RenderFrameWitness::enabled()&&frameLifecycleSource().enabled()&&!pendingRenderSemanticLifecycle.started()) {
+        const auto observation=frameLifecycleSource().read();
+        pendingRenderSemanticLifecycle.begin(frames.load(std::memory_order_relaxed)+1,
+            observation,previousRenderSemanticCompleted);
+        renderSemanticIdentityFirst=renderSemanticIdentityLast=observation.identityChangeGeneration;
+        renderSemanticIdentityExhausted=observation.identityChangeExhausted;
+        if(renderSemanticIdentityExhausted)pendingRenderSemanticLifecycle.noteIdentityChange();
+    }
+}
 // A live frame may contain many lighting passes. Bound the in-flight batch,
 // not the logical frame: producer, ready slot and consumer own at most one
 // batch each. Constants/commands are bounded by 512 entries; immutable world
@@ -129,6 +198,21 @@ struct CachedVideo {
 };
 std::unordered_map<uint32_t, CachedVideo> videos;
 std::vector<SimpleMesh> pending, ready, recycledFrame;
+void appendPreviewCommand(SimpleMesh&& command,PreviewCaptureScope& capture) {
+    notePendingContentMutation();
+    pending.push_back(std::move(command));
+    pending.back().renderWitness=capture.commandWitness();
+    if(RenderFrameWitness::enabled()) {
+        auto& queued=pending.back();using Kind=RenderFrameWitness::Kind;
+        const auto kind=queued.world?Kind::draw:queued.worldClear?Kind::clear:queued.worldResolve?Kind::resolve:
+            queued.worldPresent?Kind::present:queued.displayGamma?Kind::gamma:queued.worldQuery?Kind::query:Kind::legacyGui;
+        uint64_t issues=0;
+        if(queued.renderWitness.kind!=kind)issues|=RenderFrameWitness::invalidOrder;
+        if(queued.worldPresent&&queued.worldPresent->object!=RenderFrameWitness::terminal().frontbuffer)
+            issues|=RenderFrameWitness::badFrontbuffer;
+        queued.renderWitness.issues|=issues;pendingRenderWitness.invalidate(issues);
+    }
+}
 std::atomic<uint64_t> frameBufferReuses{};
 bool frameReady = false;
 size_t pendingVertices = 0, pendingWorldVertices=0;
@@ -146,9 +230,10 @@ struct QueueFrameCounts {
 QueueFrameCounts pendingCounts;
 std::atomic<size_t> queueHighWater{0}, oversizedFrames{0};
 unsigned queueFrameReports=0;
-void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last);
+void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last,PreviewCaptureBoundary* boundary=nullptr);
 bool liveStreaming() {return frameBackpressure && streamLargeFrames;}
 bool reservePreviewCommand(std::unique_lock<std::mutex>& lock) {
+    ensureFrameLifecycle();
     if(liveStreaming() && pending.size()>=livePartCommands)publishPreviewPart(lock,false);
     return pending.size()<4096;
 }
@@ -209,12 +294,14 @@ size_t textureBytes = 0;
 size_t pendingVideoBytes = 0;
 // Keep the faulting instructions inside a call covered by the SEH scope.
 // Clang may lower an intrinsic memcpy in __try to unprotected inline loads.
+#if !defined(__APPLE__)
 __declspec(noinline) void copyEngineBytes(void* output,const void* input,size_t size) {
     std::memcpy(output,input,size);
 }
 __declspec(noinline) bool equalEngineBytes(const void* expected,const void* input,size_t size) {
     return std::memcmp(expected,input,size)==0;
 }
+#endif
 }
 
 PromptRenderContext currentPromptRenderContext() noexcept { return promptRenderContext; }
@@ -340,12 +427,177 @@ bool queuedSubtitleContext(uint8_t* base, uint32_t manager, uint32_t draw, uint6
     return false;
 }
 
+PreviewCaptureScope::PreviewCaptureScope(bool enabled, FrameIntegrityReason unresolved,RenderFrameWitness::SourceSpec spec) : reason_(unresolved) {
+    if(captureAdmissionClosed.load(std::memory_order_acquire)){captureAllowed_=false;return;}
+    if(!enabled||!active)return;
+    const bool witness=RenderFrameWitness::enabled();
+    if(!witness) {
+#if defined(__APPLE__)
+        DarkRecomp::MacThreadDiagnostics::observeWorldCaptureProducer();
+#endif
+        if(!integrityCollectionEpoch())return;
+    }
+    std::optional<RenderFrameWitness::Detail::ApiState> preserve;
+    if(witness)preserve.emplace(); // Includes admission mutex and first observer TLS.
+    std::lock_guard lock(queueMutex);
+    // Recheck even when collection was disabled after a concurrent cut.
+    if(captureClose.closed){captureAllowed_=false;return;}
+#if defined(__APPLE__)
+    if(witness)DarkRecomp::MacThreadDiagnostics::observeWorldCaptureProducer();
+#endif
+    if(!integrityCollectionEpoch())return;
+    if(witness){admitCapture(captureClose.sourceScopes);admission_=true;}
+    const auto renderSource=witness?RenderFrameWitness::source(
+        spec.context?spec.context:currentContext,spec.base,spec.device,spec.kind):RenderFrameWitness::Source{};
+    ensureFrameIntegrity();
+    notePendingContentMutation();
+    if(witness) {
+        ensureRenderSemanticLifecycle();const auto proof=pendingIntegrity.snapshot();
+        pendingRenderWitness.start(renderIntent_,renderSource,proof.epoch,proof.frameId);
+    }
+    ticket_ = pendingIntegrity.start();
+}
+PreviewCaptureScope::~PreviewCaptureScope() noexcept { finish(); }
+void PreviewCaptureScope::accepted(bool equivalentFallback) noexcept {
+    if (terminalUnsafe_) return;
+    if (acceptedOutputs_++) { unknown(FrameIntegrityReason::invalidState); return; }
+    outcome_ = equivalentFallback ? FrameIntegrityOutcome::fallback : FrameIntegrityOutcome::accepted;
+    reason_ = FrameIntegrityReason::none;
+}
+void PreviewCaptureScope::empty() noexcept {
+    if (terminalUnsafe_) return;
+    if (acceptedOutputs_) { unknown(FrameIntegrityReason::invalidState); return; }
+    outcome_ = FrameIntegrityOutcome::safeEmpty; reason_ = FrameIntegrityReason::none;
+}
+void PreviewCaptureScope::rejected(FrameIntegrityReason reason) noexcept {
+    if (terminalUnsafe_) return;
+    terminalUnsafe_ = true;
+    outcome_ = FrameIntegrityOutcome::rejected; reason_ = reason;
+}
+void PreviewCaptureScope::unknown(FrameIntegrityReason reason) noexcept {
+    if (terminalUnsafe_) return;
+    terminalUnsafe_ = true;
+    outcome_ = FrameIntegrityOutcome::unknown; reason_ = reason;
+}
+void PreviewCaptureScope::finish() noexcept {
+    if (!ticket_&&!renderIntent_.active&&!admission_) return;
+    try {
+        std::optional<RenderFrameWitness::Detail::ApiState> preserve;
+        if(admission_)preserve.emplace();
+        std::lock_guard lock(queueMutex);
+        ensureFrameIntegrity();
+        notePendingContentMutation();
+        if(ticket_)pendingIntegrity.finish(ticket_, outcome_, reason_);
+        if(renderIntent_.active)pendingRenderWitness.finish(renderIntent_,outcome_);
+        if(admission_){--captureClose.sourceScopes;admission_=false;}
+    } catch (...) { std::terminate(); }
+}
+RenderFrameWitness::Command PreviewCaptureScope::commandWitness() noexcept {
+    if(!RenderFrameWitness::enabled())return {};
+    const auto& s=renderIntent_.source;
+    return pendingRenderWitness.command(renderIntent_,RenderFrameWitness::source(currentContext,
+        reinterpret_cast<const uint8_t*>(s.owner.base),s.owner.device,s.kind));
+}
+
+PreviewVideoCaptureScope::PreviewVideoCaptureScope(uint8_t* base) {
+    if(!RenderFrameWitness::enabled())return;
+    RenderFrameWitness::Detail::ApiState preserve;
+    std::lock_guard lock(queueMutex);
+    if(captureClose.closed){allowed_=false;return;}
+    admitCapture(captureClose.videoScopes);admitted_=true;
+    if(!frameLifecycleSource().enabled())return;
+    const auto source=RenderFrameWitness::source(currentContext,base,0,RenderFrameWitness::Kind::video);
+    ensureFrameIntegrity();notePendingContentMutation();
+    ensureRenderSemanticLifecycle();const auto proof=pendingIntegrity.snapshot();
+    pendingRenderWitness.start(intent_,source,proof.epoch,proof.frameId,true);
+}
+PreviewVideoCaptureScope::~PreviewVideoCaptureScope() noexcept {
+    if(!allowed_||(!frameLifecycleSource().enabled()&&!intent_.active&&!admitted_))return;
+    std::optional<RenderFrameWitness::Detail::ApiState> preserve;
+    if(admitted_)preserve.emplace();
+    std::lock_guard lock(queueMutex);
+    notePendingContentMutation();
+    if(frameLifecycleSource().enabled()){ensureFrameLifecycle();pendingLifecycle.noteVideo(known_);}
+    if(intent_.active) {
+        pendingRenderWitness.finish(intent_,FrameIntegrityOutcome::safeEmpty);
+        ensureRenderSemanticLifecycle();pendingRenderSemanticLifecycle.noteVideo(known_);
+    }
+    if(admitted_)--captureClose.videoScopes;
+}
+
+bool requestPreviewCaptureClose() noexcept {
+    if(!RenderFrameWitness::enabled()||!integrityCollectionEpoch()||!active)return false;
+    RenderFrameWitness::Detail::ApiState preserve;
+    std::lock_guard lock(queueMutex);
+    if(!captureClose.requested)notePendingContentMutation();
+    captureClose.supported=true;captureClose.requested=true;
+    return true;
+}
+PreviewCaptureCloseSnapshot previewCaptureCloseStatus() noexcept {
+    if(!RenderFrameWitness::enabled())return {};
+    RenderFrameWitness::Detail::ApiState preserve;
+    std::lock_guard lock(queueMutex);return captureClose;
+}
+PreviewCaptureBoundary::PreviewCaptureBoundary(PreviewCaptureBoundaryKind kind,bool collect) noexcept : kind_(kind) {
+    if(captureAdmissionClosed.load(std::memory_order_acquire)){captureAllowed_=false;return;}
+    if(!RenderFrameWitness::enabled()||!active||!collect)return;
+    RenderFrameWitness::Detail::ApiState preserve;
+    std::lock_guard lock(queueMutex);
+    if(captureClose.closed){captureAllowed_=false;return;}
+    if(!integrityCollectionEpoch())return;
+    admitCapture(captureClose.boundaryScopes);admitted_=true;
+}
+PreviewCaptureBoundary::~PreviewCaptureBoundary() noexcept {
+    if(admitted_)finish(nullptr,false,false);
+}
+void PreviewCaptureBoundary::returned(const RenderFrameWitness::BodyReceipt& body,bool published) noexcept {
+    finish(&body,published,true);
+}
+void PreviewCaptureBoundary::returned() noexcept {finish(nullptr,false,true);}
+void PreviewCaptureBoundary::finish(const RenderFrameWitness::BodyReceipt* body,bool published,bool normal) noexcept {
+    if(!admitted_)return;
+    RenderFrameWitness::Detail::ApiState preserve;
+    std::lock_guard lock(queueMutex);
+    admitted_=false;--captureClose.boundaryScopes;
+    // A published body is immutable BEFORE this lock can close admission.
+    // Deferral is not failure: a newer intent/body needs its own real boundary.
+    const bool sdk=kind_==PreviewCaptureBoundaryKind::originalSdk;
+    const bool bodyMatches=!sdk||(body&&published&&body->tailPublished&&body->normalReturn&&body->returnKnown&&
+        body->terminal.sourceEpoch==epoch_&&body->terminal.sourceFrameId==frame_&&
+        body->terminal.intervalOccurrence==part_.intervalOccurrence&&
+        body->terminal.swapOccurrence==part_.terminalSwapOccurrence&&
+        RenderFrameWitness::sameOwner(body->terminal.owner,part_.owner));
+    if(sdk&&normal&&tail_&&!published)captureClose.failureReasons|=2;
+    if(!captureClose.requested||captureClose.closed||!normal||!tail_||!bodyMatches||
+       captureClose.failureReasons||captureClose.sourceScopes||captureClose.videoScopes||captureClose.boundaryScopes||
+       !epoch_||epoch_!=integrityCollectionEpoch()||frame_!=frames.load(std::memory_order_relaxed)||
+       pendingContentGeneration.exhausted||generation_!=pendingContentGeneration.value||
+       !pending.empty()||!pendingFirst||pendingIntegrity.snapshot().counts.outstanding)return;
+    captureClose.closed=true;captureClose.boundaryKind=kind_;
+    captureClose.finalEpoch=epoch_;captureClose.finalFrameId=frame_;
+    captureClose.finalSwapOccurrence=part_.terminalSwapOccurrence;captureClose.finalBodyPublished=sdk&&published;
+    captureAdmissionClosed.store(true,std::memory_order_release);
+}
+struct PreviewCaptureBoundaryAccess {
+    static void bind(PreviewCaptureBoundary* boundary) noexcept {
+        if(!boundary||!boundary->admitted_)return;
+        boundary->tail_=true;boundary->epoch_=readyPart.integrity.proof.epoch;
+        boundary->frame_=readyPart.integrity.proof.frameId;
+        boundary->generation_=pendingContentGeneration.value;boundary->part_=readyPart.renderWitness;
+    }
+};
+
 bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size) {
     if (!base || !output || !address || address >= 0x100000000ull || size > 0x100000000ull-address) return false;
     // The AOT engine shares this process. Avoid a kernel transition for each
     // small draw-state read while still rejecting inaccessible/decommitted
     // ranges, including a decommit that races the copy. Callers publish only
     // complete snapshots and keep their existing source-stability checks.
+#if defined(__APPLE__)
+    const bool success=readGuestMac(base,address,output,size);
+    if(!success)renderMemoryFaults.fetch_add(1,std::memory_order_relaxed);
+    return success;
+#else
     __try {
         copyEngineBytes(output,base+address,size);
         return true;
@@ -355,15 +607,20 @@ bool copyRenderMemory(uint8_t* base, uint64_t address, void* output, size_t size
             std::fprintf(stderr,"[RenderMemoryFault] source=%08llX bytes=%zu\n",address,size);
         return false;
     }
+#endif
 }
 bool equalRenderMemory(uint8_t* base,uint64_t address,const void* expected,size_t size) {
     if(!base || !expected || !address || address>=0x100000000ull || size>0x100000000ull-address)return false;
+#if defined(__APPLE__)
+    return equalGuestMac(base,address,expected,size);
+#else
     __try {
         return equalEngineBytes(expected,base+address,size);
     } __except(GetExceptionCode()==EXCEPTION_ACCESS_VIOLATION || GetExceptionCode()==EXCEPTION_IN_PAGE_ERROR
                ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         renderMemoryFaults.fetch_add(1,std::memory_order_relaxed);return false;
     }
+#endif
 }
 void setPreviewTextureBudget(size_t bytes) {
     std::lock_guard lock(queueMutex);
@@ -474,7 +731,7 @@ const char* decodeAlphaImage(uint8_t* base, uint32_t image, AlphaImage& result) 
     return decodePlane(base, image, 0x40000, 1, result);
 }
 
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result);
+static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool retainOriginal=true);
 const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) {
     uint8_t header[48], stream[16];
     if (!copyRenderMemory(base, image, header, sizeof(header))) return "unreadable color CImage";
@@ -502,7 +759,7 @@ const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) 
     if (!copyRenderMemory(base, allocation + offset, blocks.data(), blocks.size())) return "unreadable compressed pixels";
     return decodeColorBlocks(blocks,width,height,codec,result);
 }
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result) {
+static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool retainOriginal) {
     const uint32_t blockSize=codec==0?8:16,blocksX=(width+3)/4,blocksY=(height+3)/4;
     if((codec!=0 && codec!=4) || blocks.size()!=uint64_t(blocksX)*blocksY*blockSize)return "invalid block image size";
     auto le32=[](const uint8_t* p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;};
@@ -563,6 +820,16 @@ static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t
     }
     return true;
     }))return "block image decode failed";
+#if defined(__APPLE__)
+    if(retainOriginal)try {
+        OriginalBCTextureBuilder original;
+        original.texture.format=codec==0?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
+        original.texture.width=width;original.texture.height=height;original.texture.levels.resize(1);
+        if(original.append(0,blocks))decoded.originalBC.value=original.finish();
+    } catch(...) { /* Optional original blocks never change RGBA acceptance. */ }
+#else
+    (void)retainOriginal;
+#endif
     result = std::move(decoded);
     return nullptr;
 }
@@ -579,6 +846,15 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
     if(firstMip>lastMip)return "resident mip range exceeds resource";
     ColorImage image;image.width=baseWidth;image.height=baseHeight;image.authoredMips=true;
     image.firstMip=firstMip;image.mips.resize(lastMip);
+    std::optional<OriginalBCTextureBuilder> original;
+#if defined(__APPLE__)
+    if((format==18||format==20)&&originalBCIdentitySelectors(swizzle))try {
+        original.emplace();original->texture.format=format==18?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
+        original->texture.width=baseWidth;original->texture.height=baseHeight;
+        original->texture.faces=((fetch[5]>>9)&3)==3?6:1;
+        original->texture.firstMip=firstMip;original->texture.levels.resize(lastMip+1);
+    } catch(...) {original.reset();}
+#endif
     for(unsigned mip=firstMip;mip<=lastMip;++mip) {
         TextureMipLayout layout;
         if(const auto error=getTextureMipLayout(fetch,0,mip,layout))return error;
@@ -633,6 +909,7 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
                     linear[(size_t(y)*bw+x)*bytes+lane]=input[swapped-alignedOffset];
                 }
             }
+            if(original&&!original->append(mip,linear))original.reset();
             ColorImage decoded;
             if(format==2) {
                 decoded.width=width;decoded.height=height;decoded.sourceCodec=2;decoded.pixels.resize(size_t(width)*height*4);
@@ -667,7 +944,7 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
                     }
                 }
             } else if(compressed) {
-                if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded))return error;
+                if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded,false))return error;
             } else {decoded.width=width;decoded.height=height;decoded.sourceCodec=format;decoded.pixels=linear;}
             // The original resource's component selectors include constants0/1.
             for(size_t i=0;i<decoded.pixels.size();i+=4) {
@@ -684,6 +961,7 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
         image.faces=faces;
         if(!mip)image.pixels=std::move(combined);else image.mips[mip-1]=std::move(combined);
     }
+    if(original)image.originalBC.value=original->finish();
     result=std::move(image);return nullptr;
 }
 
@@ -705,6 +983,10 @@ const char* decodeVideoFrame(uint8_t* base, uint32_t frame, VideoFrame& result) 
 
 void previewObserveVideo(uint8_t* base, uint32_t container, uint32_t localId) {
     if (!active || localId % 3 != 2) return;
+    // Every attempted original video selection contributes evidence, including
+    // decode failures/cache hits. Invalid owner state is explicitly unknown.
+    PreviewVideoCaptureScope evidence{base};
+    if(!evidence.captureAllowed())return;
     uint8_t header[64], array[28], video[136];
     if (!copyRenderMemory(base, container, header, sizeof(header))) return;
     // Retail WMV and Theora containers select the same owned Y/VU frame
@@ -722,8 +1004,11 @@ void previewObserveVideo(uint8_t* base, uint32_t container, uint32_t localId) {
     std::array<uint8_t, 8> timestamp;
     if (!frame || !u16(video + 126) || !u16(video + 128) ||
         !copyRenderMemory(base, frame, timestamp.data(), timestamp.size())) return;
+    evidence.known();
     {
         std::lock_guard lock(queueMutex);
+        if (frameLifecycleSource().enabled() && !videoProvenance.observe({owner, ownerType, key}))
+            evidence.known(false);
         if (auto it = videos.find(key); it != videos.end() && it->second.owner == owner &&
             it->second.frame == frame && it->second.ownerType == ownerType && it->second.timestamp == timestamp) return;
     }
@@ -739,7 +1024,7 @@ void previewObserveVideo(uint8_t* base, uint32_t container, uint32_t localId) {
 }
 
 void enableEnginePreview() { active = true; }
-bool enginePreviewEnabled() { return active.load(std::memory_order_relaxed); }
+bool enginePreviewEnabled() { return active.load(std::memory_order_relaxed)&&!captureAdmissionClosed.load(std::memory_order_acquire); }
 void previewPrepareTexture(uint32_t id) {
     if (!active || !id) return;
     std::lock_guard lock(queueMutex);
@@ -978,15 +1263,20 @@ const char* decodeUploadImage(uint8_t* base,uint32_t address,uint32_t pixels,Col
     }
     result=std::move(image);return nullptr;
 }
-static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles) {
+static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles, PreviewCaptureScope* source = nullptr) {
     if (!active || worldActive) return false;
+    PreviewCaptureScope ownSource(source == nullptr,FrameIntegrityReason::capture,{currentContext,base,0,RenderFrameWitness::Kind::legacyGui});
+    auto& capture = source ? *source : ownSource;
+    if(!capture.captureAllowed())return false;
     ++observed;
     // 65535 describes a list of child requests. Original recursion reaches
     // these wrappers again; the parent must not duplicate its child meshes.
-    if (triangles == 65535 || !triangles || !indices) return false;
+    if (triangles == 65535 || !triangles) { capture.empty(); return false; }
+    if (!indices) { capture.rejected(FrameIntegrityReason::missingInput); return false; }
     uint8_t attributes[160], projection[64], model[64], viewport[16];
     uint32_t matrixBase = 0, matrixIndex = 0, descriptor = 0, vbId = 0;
-    auto reject = [&](unsigned reason) { ++unsupported; ++rejectionReasons[reason]; return false; };
+    auto reject = [&](unsigned reason) { ++unsupported; ++rejectionReasons[reason];
+        capture.rejected(reason == 9 ? FrameIntegrityReason::budget : FrameIntegrityReason::capture); return false; };
     if (!copyRenderMemory(base, context + 16896, attributes, sizeof(attributes)) ||
         !copyRenderMemory(base, context + 17088, projection, sizeof(projection)) ||
         !copyRenderMemory(base, context + 17152, viewport, sizeof(viewport)) ||
@@ -1069,6 +1359,11 @@ static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles)
     mesh.opaque = opaqueMaterial;
     mesh.subtitle = currentSubtitleRenderContext();
     std::unique_lock lock(queueMutex);
+    ensureFrameLifecycle();
+    if (video && frameLifecycleSource().enabled()) {
+        notePendingContentMutation();pendingLifecycle.noteVideo();
+        if(RenderFrameWitness::enabled())pendingRenderSemanticLifecycle.noteVideo();
+    }
     const size_t videoBytes = video ? video->luma.size() + video->chroma.size() : 0;
     auto newColorBytes = colorTexture && std::none_of(pending.begin(), pending.end(),
         [&](const auto& queued) { return queued.colorTexture == colorTexture; }) ? colorTexture->bytes() : 0;
@@ -1080,27 +1375,51 @@ static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles)
     }
     if ((!liveStreaming() && pendingGuiDraws >= 512) || !reservePreviewCommand(lock) || pendingVertices + mesh.vertices.size() > 262144 ||
         pendingVideoBytes + videoBytes > 32 * 1024 * 1024 || pendingColorBytes + newColorBytes > 64 * 1024 * 1024) {
-        ++pendingCounts.guiDrops;return reject(9);
+        notePendingContentMutation();++pendingCounts.guiDrops;return reject(9);
     }
+    notePendingContentMutation();
     pendingVideoBytes += videoBytes;
     pendingColorBytes += newColorBytes;
     if (video) ++videoMeshes;
     if (colorTexture) ++colorMeshes;
-    ++pendingGuiDraws;pendingVertices += mesh.vertices.size();pending.push_back(std::move(mesh)); ++accepted;
+    ++pendingGuiDraws;pendingVertices += mesh.vertices.size();appendPreviewCommand(std::move(mesh),capture); ++accepted;
+    capture.accepted();
     return true;
 }
 void previewObserveTriangles(uint8_t* base, uint32_t indices, uint32_t triangles) {
     submitTriangles(base, indices, triangles);
 }
 template<class Geometry>
-static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry) {
+static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry,PreviewCaptureScope* source) {
+    PreviewCaptureScope ownSource(source == nullptr,FrameIntegrityReason::capture,{currentContext,base,0,RenderFrameWitness::Kind::draw});
+    auto& capture = source ? *source : ownSource;
+    if(!capture.captureAllowed())return;
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    ObserverCpu::Scope observerCpuScope;
+#endif
     EngineCpuScope profile(EnginePhase::snapshot);
     if (!active) return;
     worldActive=true;
     try {
-        auto draw=captureWorldDraw(base,std::forward<Geometry>(geometry));
-        if(!draw)return;
+        auto draw=captureWorldDrawForQueue(base,std::forward<Geometry>(geometry));
+        if(!draw) {capture.rejected(FrameIntegrityReason::capture);return;}
         std::unique_lock lock(queueMutex);
+        ensureFrameLifecycle();
+        if (frameLifecycleSource().enabled()) {
+            const auto evidence = videoProvenance.classify(draw->textureMask, draw->textureIds,
+                [&](const VideoOwnerProvenance& owner) {
+                    uint8_t current[136];
+                    return copyRenderMemory(base, owner.owner, current, sizeof(current)) &&
+                        u32(current) == owner.ownerType && u32(current + 126) == owner.texturePair &&
+                        u32(current + 80) != 0;
+                });
+            if (evidence != VideoDrawEvidence::none) {
+                notePendingContentMutation();
+                pendingLifecycle.noteVideo(evidence == VideoDrawEvidence::video);
+                if(RenderFrameWitness::enabled())pendingRenderSemanticLifecycle.noteVideo(evidence == VideoDrawEvidence::video);
+            }
+        }
+        notePendingContentMutation();
         ++pendingCounts.worldDraws;
         // Draws retain shared immutable buffers. Count each retained resource
         // once, not once per depth/light/fog/material pass. UI vertices are
@@ -1128,8 +1447,10 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry) {
         }
         if (!reservePreviewCommand(lock) || pendingWorldVertices+additionalVertices>4*1024*1024 ||
             pendingGeometryBytes+additionalBytes>worldGeometryByteLimit) {
+            notePendingContentMutation();
             if(pending.size()>=4096)++pendingCounts.commandDrops;else ++pendingCounts.vertexDrops;
             const auto dropped=pending.size()>=4096?++worldCommandBudgetDrops:++worldVertexBudgetDrops;
+            capture.rejected(FrameIntegrityReason::budget);
             if(dropped<=8)std::fprintf(stderr,"[EngineWorldQueueDrop] frame=%llu program=%s commands=%zu uniqueVertices=%zu uniqueGeometry=%zu uniqueBytes=%zu additionalVertices=%zu\n",
                 frames.load()+1,draw->fragmentName.c_str(),pending.size(),pendingWorldVertices,pendingGeometry.size(),pendingGeometryBytes,additionalVertices);
             return;
@@ -1145,7 +1466,7 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry) {
                it->second.image->faces!=texture.faces))continue;
             const auto required=(std::max)(texture.firstMip,sampler.lodValid?unsigned(sampler.minLevel):0u);
             if(it->second.image->firstMip>required)continue;
-            draw->textures[s]=it->second.image;it->second.used=++colorUse;
+            draw.attachTexture(s,it->second.image);it->second.used=++colorUse;
         }
         for (uint32_t slots=draw->textureMask;slots;slots&=slots-1) {
             const unsigned s=std::countr_zero(slots);
@@ -1153,13 +1474,13 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry) {
             if(!draw->textureObjects[s].object)continue;
             if(auto it=textures.find(draw->textureIds[s]);draw->textureIds[s] && it!=textures.end()) {
                 auto& cached=alphaColors[draw->textureIds[s]];
-                if(cached) {draw->textures[s]=cached;continue;}
+                if(cached) {draw.attachTexture(s,cached);continue;}
                 auto color=std::make_shared<ColorImage>();color->width=it->second->width;color->height=it->second->height;
                 color->sourceCodec=2;color->pixels.resize(it->second->pixels.size()*4);
                 for(size_t i=0;i<it->second->pixels.size();++i) {
                     color->pixels[i*4]=color->pixels[i*4+1]=color->pixels[i*4+2]=255;color->pixels[i*4+3]=it->second->pixels[i];
                 }
-                cached=color;draw->textures[s]=std::move(color);
+                cached=color;draw.attachTexture(s,std::move(color));
             }
             if(!draw->textures[s] && draw->textureObjects[s].object) {
                 traceMissingWorldTexture(base,draw->textureIds[s],draw->textureObjects[s].object,draw->textureObjects[s].storage);
@@ -1204,7 +1525,7 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry) {
                         if (makeColorCacheRoom(decoded->bytes())) {
                             colorBytes+=decoded->bytes();colorTextures[draw->textureIds[s]]={decoded,++colorUse,draw->textureObjects[s].object};
                         }
-                        draw->textures[s]=decoded;++colorImages;
+                        draw.attachTexture(s,decoded);++colorImages;
                         if (TextureUploadTraceEnabled())
                             std::fprintf(stderr,"[EngineStreamedTexture] owned id=%u size=%ux%u format=%u\n",draw->textureIds[s],decoded->width,decoded->height,draw->textureObjects[s].format);
                     }
@@ -1233,28 +1554,38 @@ static void previewObserveWorldInto(uint8_t* base,Geometry&& geometry) {
         }
         if(pendingWorldVertices+additionalVertices>4*1024*1024 ||
            pendingGeometryBytes+additionalBytes>worldGeometryByteLimit) {
-            ++pendingCounts.vertexDrops;++worldVertexBudgetDrops;return;
+            notePendingContentMutation();
+            ++pendingCounts.vertexDrops;++worldVertexBudgetDrops;capture.rejected(FrameIntegrityReason::budget);return;
         }
         if(pendingWorldImageBytes+additionalImageBytes>worldImageByteLimit) {
-            ++pendingCounts.imageDrops;++worldImageBudgetDrops;return;
+            notePendingContentMutation();
+            ++pendingCounts.imageDrops;++worldImageBudgetDrops;capture.rejected(FrameIntegrityReason::budget);return;
         }
+        notePendingContentMutation();
         for(const auto* resource:resources)if(pendingGeometry.insert(resource))pendingGeometryBytes+=resource->bytes();
         pendingWorldVertices+=additionalVertices;
         for(size_t i=0;i<imageCount;++i)pendingWorldImages.insert(images[i]);
         pendingWorldImageBytes+=additionalImageBytes;
         SimpleMesh command;command.promptContext=draw->promptContext;
-        command.world=std::move(draw);pending.push_back(std::move(command));
+        command.world=std::move(draw).publish();appendPreviewCommand(std::move(command),capture);
         ++worldQueued;
-    } catch (...) {}
+        capture.accepted();
+    } catch (...) {capture.rejected(FrameIntegrityReason::exception);}
 }
-void previewObserveWorld(uint8_t* base,const StoredDraw& geometry) {
-    previewObserveWorldInto(base,geometry);
+void previewObserveWorld(uint8_t* base,const StoredDraw& geometry,PreviewCaptureScope* source) {
+    previewObserveWorldInto(base,geometry,source);
 }
-void previewObserveWorld(uint8_t* base,StoredDraw&& geometry) {
-    previewObserveWorldInto(base,std::move(geometry));
+void previewObserveWorld(uint8_t* base,StoredDraw&& geometry,PreviewCaptureScope* source) {
+    previewObserveWorldInto(base,std::move(geometry),source);
 }
-void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t count) {
-    if (!active || !worldActive || !device || uint64_t(device)+12456>0x100000000ull) return;
+void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t count,PreviewCaptureScope* source) {
+    PreviewCaptureScope ownSource(source == nullptr && active && worldActive,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::draw});
+    auto& capture = source ? *source : ownSource;
+    if(!capture.captureAllowed())return;
+    if (!active || !worldActive || !device || uint64_t(device)+12456>0x100000000ull) {
+        capture.rejected(FrameIntegrityReason::invalidState); return;
+    }
+    if (!count) {capture.empty();return;}
     // Task-59 bounded pre-capture failure diagnostics. diagnose is read once;
     // when false the original path below runs with no extra guest reads,
     // logging, hashing or allocations. Failure collection never stops after
@@ -1270,6 +1601,7 @@ void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices
     uint32_t beFlags=0,id=0,boundVal=0,descriptor=0;
     bool haveAttr=false;
     auto fail=[&](unsigned category,const ImmediateCaptureReason* reason=nullptr) {
+        capture.rejected(category == 6 ? FrameIntegrityReason::exception : FrameIntegrityReason::capture);
         if(diagnose)reportImmediateCapture(category,smokeTex0,device,indices,count,
             beFlags,id,boundVal,descriptor,reason,haveAttr);
     };
@@ -1299,57 +1631,73 @@ void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices
                 frames.load(std::memory_order_relaxed),GetTickCount64(),smokeTex0,
                 device,indices,count,descriptor,id,
                 geometry.vertices?geometry.vertices->vertexCount:0u,geometry.indexCount,beFlags);
-        previewObserveWorld(base,std::move(geometry));
+        previewObserveWorld(base,std::move(geometry),&capture);
     } catch (...) { fail(6); }
 }
 void previewObserveClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,float depth,uint32_t stencil,const std::array<int32_t,4>& rectangle) {
     if (!active) return;
+    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::clear});
+    if(!capture.captureAllowed())return;
     try {
         auto clear=std::make_shared<WorldClear>();
-        if (!snapshotWorldClear(base,device,flags,color,depth,stencil,*clear)) return;
-        if(rectangle[2]<rectangle[0] || rectangle[3]<rectangle[1])return;
+        if (!snapshotWorldClear(base,device,flags,color,depth,stencil,*clear)) {capture.rejected(FrameIntegrityReason::capture);return;}
+        if(rectangle[2]<rectangle[0] || rectangle[3]<rectangle[1]) {capture.rejected(FrameIntegrityReason::invalidState);return;}
+        const bool emptyRectangle=rectangle[2]==rectangle[0] || rectangle[3]==rectangle[1];
         clear->rectangle=rectangle;
         std::unique_lock lock(queueMutex);
-        if (!reservePreviewCommand(lock)) {++pendingCounts.clearDrops;return;}
-        SimpleMesh command;command.worldClear=std::move(clear);pending.push_back(std::move(command));
-    } catch (...) {}
+        if (!reservePreviewCommand(lock)) {notePendingContentMutation();++pendingCounts.clearDrops;capture.rejected(FrameIntegrityReason::budget);return;}
+        SimpleMesh command;command.worldClear=std::move(clear);appendPreviewCommand(std::move(command),capture);
+        if(emptyRectangle)capture.empty();else capture.accepted();
+    } catch (...) {capture.rejected(FrameIntegrityReason::exception);}
 }
 void previewObserveDecodedTriangles(uint8_t* base, uint32_t indices, uint32_t capacity, uint32_t produced) {
     if (!active) return;
+    PreviewCaptureScope capture(!worldActive);
+    if(!capture.captureAllowed())return;
     ++decodedBatches;
     // Original 8225DE78 allocates at most 8192 BE16 indices per chunk and
     // passes the produced count directly to triangle-list DrawIndexed.
-    if (!capacity || capacity > 8192 || produced > capacity || produced % 3) { ++decodedInvalid; return; }
-    if (!produced) return;
+    if (!capacity || capacity > 8192 || produced > capacity || produced % 3) {
+        ++decodedInvalid;capture.rejected(FrameIntegrityReason::invalidState);return;
+    }
+    if (!produced) {capture.empty();return;}
     decodedIndices += produced;
-    if (submitTriangles(base, indices, produced / 3)) ++decodedAccepted;
+    if (submitTriangles(base, indices, produced / 3,&capture)) ++decodedAccepted;
 }
 bool previewWorldActive() {return worldActive;}
 void previewObserveResolve(uint8_t* base,uint32_t device,uint32_t flags,uint32_t rectangle,uint32_t destination,
                            uint32_t offset,uint32_t color,float depth,uint32_t stencil,uint32_t face,uint32_t mip) {
     if(!active || !worldActive) return;
+    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::resolve});
+    if(!capture.captureAllowed())return;
     try {
         auto resolve=std::make_shared<WorldResolve>();
-        if(!snapshotWorldResolve(base,device,flags,rectangle,destination,offset,color,depth,stencil,face,mip,*resolve)) return;
-        std::unique_lock lock(queueMutex);if(!reservePreviewCommand(lock)) {++pendingCounts.resolveDrops;return;}
-        SimpleMesh command;command.worldResolve=std::move(resolve);pending.push_back(std::move(command));
-    }catch(...){}
+        if(!snapshotWorldResolve(base,device,flags,rectangle,destination,offset,color,depth,stencil,face,mip,*resolve)) {capture.rejected(FrameIntegrityReason::capture);return;}
+        std::unique_lock lock(queueMutex);if(!reservePreviewCommand(lock)) {notePendingContentMutation();++pendingCounts.resolveDrops;capture.rejected(FrameIntegrityReason::budget);return;}
+        SimpleMesh command;command.worldResolve=std::move(resolve);appendPreviewCommand(std::move(command),capture);
+        capture.accepted();
+    }catch(...){capture.rejected(FrameIntegrityReason::exception);}
 }
-void previewObservePresent(uint8_t* base,uint32_t frontbuffer) {
+void previewObservePresent(uint8_t* base,uint32_t frontbuffer,uint32_t device) {
     if(!active || !worldActive) return;
+    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::present});
+    if(!capture.captureAllowed())return;
     try {
         auto texture=std::make_shared<WorldTexture>();
-        if(!snapshotWorldTexture(base,frontbuffer,*texture)) return;
+        if(!snapshotWorldTexture(base,frontbuffer,*texture)) {capture.rejected(FrameIntegrityReason::capture);return;}
         std::unique_lock lock(queueMutex);
-        if(liveStreaming())reservePreviewCommand(lock);
-        SimpleMesh command;command.worldPresent=std::move(texture);pending.push_back(std::move(command));
-    }catch(...){}
+        if(liveStreaming() && !reservePreviewCommand(lock)) {capture.rejected(FrameIntegrityReason::budget);return;}
+        SimpleMesh command;command.worldPresent=std::move(texture);appendPreviewCommand(std::move(command),capture);
+        capture.accepted();
+    }catch(...){capture.rejected(FrameIntegrityReason::exception);}
 }
-void previewObserveDisplayGamma(uint8_t* base,uint32_t ramp,bool piecewise) {
+void previewObserveDisplayGamma(uint8_t* base,uint32_t ramp,bool piecewise,uint32_t device) {
     if(!active)return;
+    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,{currentContext,base,device,RenderFrameWitness::Kind::gamma});
+    if(!capture.captureAllowed())return;
     try {
         std::array<uint8_t,1536> bytes{};
-        if(!copyRenderMemory(base,ramp,bytes.data(),bytes.size()))return;
+        if(!copyRenderMemory(base,ramp,bytes.data(),bytes.size())) {capture.rejected(FrameIntegrityReason::capture);return;}
         DisplayGamma gamma;gamma.piecewise=piecewise;
         for(unsigned channel=0;channel<3;++channel) {
             for(unsigned entry=0;entry<(piecewise?128u:256u);++entry) {
@@ -1360,31 +1708,46 @@ void previewObserveDisplayGamma(uint8_t* base,uint32_t ramp,bool piecewise) {
         }
         std::unique_lock lock(queueMutex);
         static std::shared_ptr<const DisplayGamma> previous;
-        if(previous && *previous==gamma)return;
-        if(liveStreaming())reservePreviewCommand(lock);
+        if(previous && *previous==gamma) {capture.empty();return;}
+        if(liveStreaming() && !reservePreviewCommand(lock)) {capture.rejected(FrameIntegrityReason::budget);return;}
         auto table=std::make_shared<DisplayGamma>(std::move(gamma));
-        SimpleMesh command;command.displayGamma=table;pending.push_back(std::move(command));
+        SimpleMesh command;command.displayGamma=table;appendPreviewCommand(std::move(command),capture);
         previous=std::move(table);
-    }catch(...){}
+        capture.accepted();
+    }catch(...){capture.rejected(FrameIntegrityReason::exception);}
 }
 void setPreviewFrameBackpressure(bool enabled,bool streaming) {
-    {std::lock_guard lock(queueMutex);frameBackpressure=enabled;streamLargeFrames=enabled && streaming;}
+    {std::lock_guard lock(queueMutex);
+        notePendingContentMutation();
+        if(!enabled && pendingIntegrity.snapshot().epoch) pendingIntegrity.cancel();
+        frameBackpressure=enabled;streamLargeFrames=enabled && streaming;}
     if(!enabled)frameConsumed.notify_all();
 }
-void previewBeginHistogram(unsigned bin) {
-    if(!active || !worldActive || bin>=histogramResults.size() || activeHistogram || activeFlare)return;
+PreviewLifecycleQueueDiagnostic previewLifecycleQueueDiagnostic() {
+    std::lock_guard lock(queueMutex);
+    return {pendingContentGeneration.value,waitingPublishers,pendingContentGeneration.exhausted};
+}
+void previewBeginHistogram(unsigned bin,RenderFrameWitness::SourceSpec source) {
+    if(!active || !worldActive)return;
+    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,source);
+    if(!capture.captureAllowed())return;
+    if(bin>=histogramResults.size() || activeHistogram || activeFlare) {capture.rejected(FrameIntegrityReason::invalidState);return;}
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
     auto& result=histogramResults[bin];if(!result)result=std::make_shared<WorldQueryResult>();
     activeHistogram=std::make_shared<WorldQuery>();activeHistogram->result=result;
     SimpleMesh command;command.worldQuery=activeHistogram;command.worldQueryBegin=true;
-    pending.push_back(std::move(command));
+    appendPreviewCommand(std::move(command),capture);
+    capture.accepted();
 }
-void previewEndHistogram() {
-    if(!activeHistogram)return;
+void previewEndHistogram(RenderFrameWitness::SourceSpec source) {
+    PreviewCaptureScope capture(active && worldActive,FrameIntegrityReason::capture,source);
+    if(!capture.captureAllowed())return;
+    if(!activeHistogram) {capture.rejected(FrameIntegrityReason::invalidState);return;}
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
-    SimpleMesh command;command.worldQuery=std::move(activeHistogram);pending.push_back(std::move(command));
+    SimpleMesh command;command.worldQuery=std::move(activeHistogram);appendPreviewCommand(std::move(command),capture);
+    capture.accepted();
 }
 bool previewReadHistogram(unsigned bin,uint64_t& samples) {
     std::lock_guard lock(queueMutex);
@@ -1393,8 +1756,11 @@ bool previewReadHistogram(unsigned bin,uint64_t& samples) {
     if(value==UINT64_MAX)return false;
     samples=value;return true;
 }
-void previewBeginFlare(unsigned id) {
-    if(!active || !worldActive || id>flareQueryMaximumId || activeHistogram || activeFlare)return;
+void previewBeginFlare(unsigned id,RenderFrameWitness::SourceSpec source) {
+    if(!active || !worldActive)return;
+    PreviewCaptureScope capture(true,FrameIntegrityReason::capture,source);
+    if(!capture.captureAllowed())return;
+    if(id>flareQueryMaximumId || activeHistogram || activeFlare) {capture.rejected(FrameIntegrityReason::invalidState);return;}
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
     // The u16 key bounds this lazy map to at most 65536 result owners. Keep
@@ -1402,13 +1768,17 @@ void previewBeginFlare(unsigned id) {
     auto& result=flareResults[id];if(!result)result=std::make_shared<WorldQueryResult>();
     activeFlare=std::make_shared<WorldQuery>();activeFlare->result=result;
     SimpleMesh command;command.worldQuery=activeFlare;command.worldQueryBegin=true;
-    pending.push_back(std::move(command));
+    appendPreviewCommand(std::move(command),capture);
+    capture.accepted();
 }
-void previewEndFlare() {
-    if(!activeFlare)return;
+void previewEndFlare(RenderFrameWitness::SourceSpec source) {
+    PreviewCaptureScope capture(active && worldActive,FrameIntegrityReason::capture,source);
+    if(!capture.captureAllowed())return;
+    if(!activeFlare) {capture.rejected(FrameIntegrityReason::invalidState);return;}
     std::unique_lock lock(queueMutex);
     if(liveStreaming())reservePreviewCommand(lock);
-    SimpleMesh command;command.worldQuery=std::move(activeFlare);pending.push_back(std::move(command));
+    SimpleMesh command;command.worldQuery=std::move(activeFlare);appendPreviewCommand(std::move(command),capture);
+    capture.accepted();
 }
 bool previewReadFlare(unsigned id,uint64_t& samples) {
     std::lock_guard lock(queueMutex);
@@ -1419,14 +1789,59 @@ bool previewReadFlare(unsigned id,uint64_t& samples) {
     samples=value;return true;
 }
 namespace {
-void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
+bool sameIntegrityProof(const FrameIntegrityProof& a,const FrameIntegrityProof& b) noexcept {
+    const auto& x=a.counts;const auto& y=b.counts;
+    return a.epoch==b.epoch && a.frameId==b.frameId && a.known==b.known && a.sealed==b.sealed &&
+        a.cancelled==b.cancelled && a.reasons==b.reasons && x.attempted==y.attempted &&
+        x.accepted==y.accepted && x.safeEmpty==y.safeEmpty && x.fallback==y.fallback &&
+        x.rejected==y.rejected && x.unknown==y.unknown && x.outstanding==y.outstanding;
+}
+void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last,PreviewCaptureBoundary* boundary) {
+    ensureFrameLifecycle();
+    ensureFrameIntegrity();
+    // Freeze only an observation candidate. Payload/proof/part publication keeps
+    // its original order after the wait, which releases queueMutex to producers.
+    const bool lifecycleEnabled=frameLifecycleSource().enabled();
+    auto candidate=pendingLifecycle;
+    std::optional<FrameLifecycleAccumulator> renderCandidate;
+    if(RenderFrameWitness::enabled())renderCandidate.emplace(pendingRenderSemanticLifecycle);
+    const auto observation=lifecycleEnabled?frameLifecycleSource().read():LifecycleObservation{};
+    if(lifecycleEnabled)candidate.observe(observation);
+    if(lifecycleEnabled&&renderCandidate&&renderCandidate->started())renderCandidate->observe(observation);
+    if(renderCandidate&&renderCandidate->started())RenderFrameWitness::observeSemanticIdentity(*renderCandidate,renderSemanticIdentityFirst,observation);
+    const auto generation=pendingContentGeneration.value,epoch=integrityCollectionEpoch();
+    const auto logicalFrame=frames.load(std::memory_order_relaxed);
+    const auto integrity=pendingIntegrity.snapshot();
+    const auto partIndex=pendingIntegrityPart;
+    const auto previousCompleted=previousFrameCompletedLifecycleSequence;
+    const bool first=pendingFirst,backpressure=frameBackpressure,streaming=streamLargeFrames;
     {
+        struct WaitingPublisher {
+            WaitingPublisher(){++waitingPublishers;}
+            ~WaitingPublisher(){--waitingPublishers;}
+        } waiting;
         const auto* ctx=currentContext;
         StallProfiler::Scope stallWait(StallProfiler::Section::Wait, "preview frame producer backpressure",
             ctx ? ctx->lastFunction : 0, ctx ? uint32_t(ctx->lr) : 0,
             reinterpret_cast<uint64_t>(&frameConsumed), "frameConsumed condition variable");
         frameConsumed.wait(lock,[]{return !frameBackpressure || !frameReady;});
     }
+    uint64_t fallbackReasons=0;
+    const auto reason=[&](PreviewLifecycleScopeFallback bit){fallbackReasons|=uint64_t(bit);};
+    if(pendingContentGeneration.exhausted)reason(PreviewLifecycleScopeFallback::generationExhausted);
+    if(generation!=pendingContentGeneration.value)reason(PreviewLifecycleScopeFallback::contentChanged);
+    if(integrity.frameId!=logicalFrame+1 || logicalFrame!=frames.load(std::memory_order_relaxed) || partIndex!=pendingIntegrityPart ||
+       first!=pendingFirst || previousCompleted!=previousFrameCompletedLifecycleSequence)
+        reason(PreviewLifecycleScopeFallback::identityChanged);
+    if(!sameIntegrityProof(integrity,pendingIntegrity.snapshot()))reason(PreviewLifecycleScopeFallback::proofChanged);
+    if(!epoch || integrity.epoch!=epoch || epoch!=integrityCollectionEpoch())reason(PreviewLifecycleScopeFallback::epochChanged);
+    const auto lifecycleConfiguration=frameLifecycleSource().configuration();
+    if(observation.configurationExhausted || lifecycleConfiguration.exhausted ||
+       observation.configurationGeneration!=lifecycleConfiguration.value ||
+       lifecycleEnabled!=frameLifecycleSource().enabled() || backpressure!=frameBackpressure || streaming!=streamLargeFrames)
+        reason(PreviewLifecycleScopeFallback::configurationChanged);
+    // No unlock is permitted between this revalidation and packet publication.
+    notePendingContentMutation();
     pendingCounts.commands+=pending.size();++pendingCounts.parts;
     for(const auto& command:pending)if(command.world)++pendingCounts.passes[size_t(command.world->material)];
     if(!last)++streamedParts;
@@ -1446,7 +1861,47 @@ void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
     }
     pendingCounts={};pendingGuiDraws=0;++frames;
     }
-    readyPart={pendingFirst,last};pendingFirst=last;
+    if (frameLifecycleSource().enabled()) {
+        if(!fallbackReasons) {
+            pendingLifecycle=std::move(candidate);
+            if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started()) {
+                pendingRenderSemanticLifecycle=std::move(*renderCandidate);
+                renderSemanticIdentityLast=observation.identityChangeGeneration;
+                renderSemanticIdentityExhausted|=observation.identityChangeExhausted;
+            }
+        } else {
+            const auto fallback=frameLifecycleSource().read(); // Original conservative fallback.
+            pendingLifecycle.observe(fallback);
+            if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started()) {
+                pendingRenderSemanticLifecycle.observe(fallback);
+                renderSemanticIdentityLast=fallback.identityChangeGeneration;
+                renderSemanticIdentityExhausted|=fallback.identityChangeExhausted;
+                RenderFrameWitness::observeSemanticIdentity(pendingRenderSemanticLifecycle,renderSemanticIdentityFirst,fallback);
+            }
+        }
+        pendingLifecycle.noteObservationScope(!fallbackReasons,fallbackReasons);
+        if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started())
+            pendingRenderSemanticLifecycle.noteObservationScope(!fallbackReasons,fallbackReasons);
+    } else if(RenderFrameWitness::enabled()&&pendingRenderSemanticLifecycle.started())
+        pendingRenderSemanticLifecycle.noteIdentityChange(); // Disabled/reset semantic source is never positive evidence.
+    readyPart={pendingFirst,last,pendingLifecycle.snapshot(),pendingIntegrity.part(pendingIntegrityPart++,last),{}};pendingFirst=last;
+    if(RenderFrameWitness::enabled()) {
+        readyPart.renderWitness=pendingRenderWitness.part(readyPart.integrity.partIndex,last,RenderFrameWitness::terminal());
+        readyPart.renderWitness.semanticSafety=pendingRenderSemanticLifecycle.snapshot();
+        readyPart.renderWitness.semanticIdentityFirst=renderSemanticIdentityFirst;
+        readyPart.renderWitness.semanticIdentityLast=renderSemanticIdentityLast;
+        readyPart.renderWitness.semanticIdentityExhausted=renderSemanticIdentityExhausted;
+        if(last)RenderFrameWitness::noteTailPublication(readyPart.renderWitness);
+    }
+    if(last) {
+        previousFrameCompletedLifecycleSequence = readyPart.lifecycle.completedSequence;
+        pendingLifecycle.reset();
+        if(RenderFrameWitness::enabled()) {
+            previousRenderSemanticCompleted=readyPart.renderWitness.semanticSafety.completedSequence;
+            pendingRenderSemanticLifecycle.reset();pendingRenderWitness.reset();
+            renderSemanticIdentityFirst=renderSemanticIdentityLast=0;renderSemanticIdentityExhausted=false;
+        }
+    }
     ready = std::move(pending); pending.clear();
     // The consumer returns only empty storage. Reuse capacity without moving
     // thousands of commands through the vector's growth stages every frame.
@@ -1455,22 +1910,26 @@ void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
     pendingVertices = pendingVideoBytes = pendingColorBytes = 0;
     pendingGeometry.clear();pendingGeometryBytes=pendingWorldVertices=0;
     pendingWorldImages.clear();pendingWorldImageBytes=0;frameReady = true;
+    if(last)PreviewCaptureBoundaryAccess::bind(boundary);
     lock.unlock();frameAvailable.notify_one();
     lock.lock();
 }
 }
-void previewEndFrame() {
+void previewEndFrame(PreviewCaptureBoundary* boundary) {
+    if(captureAdmissionClosed.load(std::memory_order_acquire))return;
     StallProfiler::Scope stallRender(StallProfiler::Section::Rendering, "previewEndFrame");
     EngineCpuScope profile(EnginePhase::handoff);
     recordEngineFrameProcessor();
     if (!active) return;
+    PreviewCaptureBoundary publication(PreviewCaptureBoundaryKind::none);
+    if(!publication.captureAllowed()||(boundary&&!boundary->captureAllowed()))return;
     std::unique_lock lock(queueMutex,std::defer_lock);
     {
         StallProfiler::Scope stallWait(StallProfiler::Section::Wait, "previewEndFrame queue mutex",
             0,0,reinterpret_cast<uint64_t>(&queueMutex),"preview queue mutex");
         lock.lock();
     }
-    publishPreviewPart(lock,true);
+    publishPreviewPart(lock,true,boundary);
 }
 bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,PreviewFramePart* part) {
     StallProfiler::Scope stallRender(StallProfiler::Section::Rendering, "takePreviewFrame");
@@ -1505,6 +1964,7 @@ void printPreviewCounters() {
     printPromptOriginCounters();
     printStoredGeometryCounters();
     printWorldCounters();
+    printWorldBankResetPerformance();
     std::fprintf(stderr,"[EngineWorldQueue] queued=%llu vertexBudgetDrops=%llu commandBudgetDrops=%llu\n",
         worldQueued.load(),worldVertexBudgetDrops.load(),worldCommandBudgetDrops.load());
     std::fprintf(stderr,"[EngineQueueFrames] highWater=%zu oversizedFrames=%zu\n",

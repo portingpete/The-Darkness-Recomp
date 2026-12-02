@@ -159,7 +159,7 @@ namespace {
 std::string_view byteString(uint8_t* base, uint32_t object) {
     const uint32_t data = PPC_LOAD_U32(object + 4);
     if (!data || (PPC_LOAD_U16(data) & 0x8000)) return {};
-    const char* text = reinterpret_cast<const char*>(base + data + 2);
+    const char* text = reinterpret_cast<const char*>(PPCGuestPointer(base, uint32_t(data)) + 2);
     const auto length = strnlen_s(text, 128);
     return length < 128 ? std::string_view(text, length) : std::string_view{};
 }
@@ -175,7 +175,7 @@ void replaceLabel(PPCContext& ctx, uint8_t* base, uint32_t window, const std::st
     auto call = ctx;
     call.r1.u64 -= 512;
     const uint32_t raw = call.r1.u32 + 80, str = call.r1.u32 + 384;
-    std::memcpy(base + raw, text.c_str(), text.size() + 1);
+    std::memcpy(PPCGuestPointer(base, uint32_t(raw)), text.c_str(), text.size() + 1);
     call.r3.u64 = str; call.r4.u64 = raw;
     sub_821F86A8(call, base);
     call.r3.u64 = window + 280; call.r4.u64 = str;

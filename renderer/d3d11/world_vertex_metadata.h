@@ -1,6 +1,13 @@
 #pragma once
 #include "renderer/engine/world_mesh.h"
+#if defined(__APPLE__)
+#ifndef SIMDE_ENABLE_NATIVE_ALIASES
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#endif
+#include <x86/sse2.h>
+#else
 #include <emmintrin.h>
+#endif
 #include <span>
 
 namespace DarkRecomp {
@@ -29,8 +36,8 @@ inline WorldVertexMetadata worldVertexMetadata(std::span<const Native::WorldVert
     auto secondMin=_mm_loadu_ps(first.indices2.data()),secondMax=secondMin;
     // Compare and select raw bits, as std::min/std::max do for these finite
     // values. This keeps prior signed-zero ties and subnormal operand bits
-    // even when the calling thread enables DAZ/FTZ. SSE2 is guaranteed by
-    // the Windows x64 target.
+    // even when the calling thread enables DAZ/FTZ. Apple Silicon uses
+    // SIMDe's native ARM backend; Windows x64 retains its SSE2 operations.
     auto include=[](const Native::EngineVector& values,__m128& minimum,__m128& maximum) {
         const auto value=_mm_loadu_ps(values.data());
         const auto lower=_mm_cmplt_ps(value,minimum),higher=_mm_cmpgt_ps(value,maximum);

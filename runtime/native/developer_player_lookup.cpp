@@ -48,7 +48,7 @@ void reportLookupFailure(const PlayerLookupProbe& probe, const char* stage) {
 bool mapped(uint8_t* base, uint32_t address, size_t bytes, bool writable = false) {
     if (!memory || base != memory->base() || !address || !bytes ||
         uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
-    auto* cursor = base + address;
+    auto* cursor = PPCGuestPointer(base, uint32_t(address));
     const auto* end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};

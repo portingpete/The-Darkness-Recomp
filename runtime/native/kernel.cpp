@@ -4,6 +4,7 @@
 #include "audio_driver.h"
 #include "audio_resampler_trace.h"
 #include "audio_refill_trace.h"
+#include "render_frame_witness.h"
 #include "input.h"
 #include "language_settings.h"
 #include "display_mode.h"
@@ -13,12 +14,20 @@
 #include "native_timed_wait.h"
 #include "renderer/engine/engine_performance.h"
 #include "renderer/engine/subtitle_font.h"
+#if !defined(__APPLE__)
 #include "renderer/d3d11/display_context_d3d11.h"
+#endif
 #include "objects.h"
 #include "storage.h"
 #include "ppc_image_metadata.h"
 #include "ppc_recomp_shared.h"
 #include <cstdio>
+#if defined(__APPLE__)
+#include "platform/macos/thread_diagnostics.h"
+#include "application_thread_qos.h"
+#include <codecvt>
+#include <locale>
+#endif
 #include <cstring>
 #include <cctype>
 #include <fstream>
@@ -34,6 +43,9 @@
 #include <bit>
 #include <cmath>
 #include <float.h>
+#if defined(__APPLE__)
+#include <intrin.h>
+#endif
 #include <list>
 #include <condition_variable>
 #include <bcrypt.h>
@@ -47,7 +59,7 @@ static DarkRecomp::CDisplayContextD3D11* nativeDisplay = nullptr;
 static bool guestBufferAccessible(uint32_t address, uint32_t bytes, bool writable = false) {
     if (!memory || !bytes || uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
     MEMORY_BASIC_INFORMATION info{};
-    auto* pointer = memory->base() + address;
+    auto* pointer = PPCGuestPointer(memory->base(), uint32_t(address));
     if (!engineProfileVirtualQuery(EnginePhase::queryKernel, pointer, &info, sizeof(info)) || info.State != MEM_COMMIT) return false;
     if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
     const DWORD protect = info.Protect & 0xffu;
@@ -62,10 +74,10 @@ static bool guestBufferAccessible(uint32_t address, uint32_t bytes, bool writabl
         // boundaries may be crossed, never a genuine protection/state split.
         if (cursor < Memory::cAliasBegin || cursor >= Memory::cAliasEnd) return false;
         const uint32_t next = Memory::cViewEnd(cursor);
-        if (next >= Memory::cAliasEnd || regionEnd != memory->base()+next ||
-            info.AllocationBase != memory->base()+(next-Memory::cViewBytes)) return false;
-        if (!engineProfileVirtualQuery(EnginePhase::queryKernel, memory->base()+next, &info, sizeof(info)) ||
-            info.AllocationBase != memory->base()+next || info.State != original.State ||
+        if (next >= Memory::cAliasEnd || regionEnd != PPCGuestPointer(memory->base(), uint32_t(next)) ||
+            info.AllocationBase != PPCGuestPointer(memory->base(), uint32_t((next-Memory::cViewBytes)))) return false;
+        if (!engineProfileVirtualQuery(EnginePhase::queryKernel, PPCGuestPointer(memory->base(), uint32_t(next)), &info, sizeof(info)) ||
+            info.AllocationBase != PPCGuestPointer(memory->base(), uint32_t(next)) || info.State != original.State ||
             info.Protect != original.Protect || info.Type != original.Type ||
             info.AllocationProtect != original.AllocationProtect) return false;
         cursor = next;
@@ -73,7 +85,7 @@ static bool guestBufferAccessible(uint32_t address, uint32_t bytes, bool writabl
 }
 static bool guestOutputAccessible(uint32_t address, uint32_t bytes) {
     if (!memory || !address || !bytes || uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
-    auto* cursor = memory->base() + address;
+    auto* cursor = PPCGuestPointer(memory->base(), uint32_t(address));
     auto* end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
@@ -157,10 +169,10 @@ uint32_t audioEvidenceHandle(uint32_t pool, uint32_t handle) {
     return (handle & ~3u) ? pool + handle : handle;
 }
 void audioEvidenceBuffer(uint8_t* destination, uint32_t pool, uint32_t voice) {
-    const uint32_t handle = (uint32_t(memory->base()[voice + 14]) << 8) | memory->base()[voice + 15];
+    const uint32_t handle = (uint32_t((*PPCGuestPointer(memory->base(), uint32_t(voice + 14)))) << 8) | (*PPCGuestPointer(memory->base(), uint32_t(voice + 15)));
     const uint32_t buffer = audioEvidenceHandle(pool, handle);
     if (buffer && guestBufferAccessible(buffer, 16))
-        std::memcpy(destination, memory->base() + buffer + 4, 8);
+        std::memcpy(destination, PPCGuestPointer(memory->base(), uint32_t(buffer)) + 4, 8);
 }
 void audioEvidenceEdges(AudioResamplerTrace::Record& row, uint32_t output,
                         uint32_t frames, uint32_t channels) {
@@ -189,7 +201,7 @@ PPC_FUNC(sub_8281E758) {
         if (guestBufferAccessible(0x82A695EC, 8) && guestBufferAccessible(parameters, 8) &&
             guestBufferAccessible(state, 4) && guestBufferAccessible(descriptor, 12)) {
             pool = memory->read32(0x82A695EC);
-            const uint32_t handle = (uint32_t(base[parameters]) << 8) | base[parameters + 1];
+            const uint32_t handle = (uint32_t((*PPCGuestPointer(base, uint32_t(parameters)))) << 8) | (*PPCGuestPointer(base, uint32_t(parameters + 1)));
             voice = audioEvidenceHandle(pool, handle);
             if (voice && guestBufferAccessible(voice, 80)) {
                 channels = (memory->read32(voice + 72) >> 22) & 31;
@@ -197,23 +209,23 @@ PPC_FUNC(sub_8281E758) {
                 output = memory->read32(descriptor + 8);
                 row->descriptor = voice;
                 row->result = (channels << 24) | frames;
-                std::memcpy(row->before, base + voice, 72);
+                std::memcpy(row->before, PPCGuestPointer(base, uint32_t(voice)), 72);
                 audioEvidenceBuffer(row->before + 72, pool, voice);
-                std::memcpy(row->before + 80, base + state, 4);
-                std::memcpy(row->before + 84, base + parameters + 4, 4);
-                const uint32_t masterHandle = (uint32_t(base[0x82A695F0]) << 8) | base[0x82A695F1];
+                std::memcpy(row->before + 80, PPCGuestPointer(base, uint32_t(state)), 4);
+                std::memcpy(row->before + 84, PPCGuestPointer(base, uint32_t(parameters)) + 4, 4);
+                const uint32_t masterHandle = (uint32_t((*PPCGuestPointer(base, uint32_t(0x82A695F0)))) << 8) | (*PPCGuestPointer(base, uint32_t(0x82A695F1)));
                 const uint32_t master = audioEvidenceHandle(pool, masterHandle);
                 if (master && guestBufferAccessible(master, 64))
-                    std::memcpy(row->after + 80, base + master + 60, 4);
+                    std::memcpy(row->after + 80, PPCGuestPointer(base, uint32_t(master)) + 60, 4);
                 audioEvidenceVoice = voice;
             } else row = nullptr;
         } else row = nullptr;
     }
     __imp__sub_8281E758(ctx, base);
     if (row) {
-        std::memcpy(row->after, base + voice, 72);
+        std::memcpy(row->after, PPCGuestPointer(base, uint32_t(voice)), 72);
         audioEvidenceBuffer(row->after + 72, pool, voice);
-        std::memcpy(row->after + 84, base + state, 4);
+        std::memcpy(row->after + 84, PPCGuestPointer(base, uint32_t(state)), 4);
         audioEvidenceEdges(*row, output, frames, channels);
     }
 }
@@ -236,24 +248,24 @@ PPC_FUNC(sub_828248D0) {
             if ((format & 0xFFFFFF) == 256 && channels && channels <= 8 &&
                 guestBufferAccessible(input, 256 * stride)) {
                 row->result = format;
-                std::memcpy(row->before, base + descriptor, 12);
-                std::memcpy(row->before + 12, base + parameters, 20);
-                std::memcpy(row->before + 32, base + state + 256, 24);
+                std::memcpy(row->before, PPCGuestPointer(base, uint32_t(descriptor)), 12);
+                std::memcpy(row->before + 12, PPCGuestPointer(base, uint32_t(parameters)), 20);
+                std::memcpy(row->before + 32, PPCGuestPointer(base, uint32_t(state)) + 256, 24);
                 constexpr uint32_t phases[] = {0, 127, 128, 255};
                 for (uint32_t i = 0; i < 4; ++i)
-                    std::memcpy(row->before + 56 + i * 8, base + input + phases[i] * stride,
+                    std::memcpy(row->before + 56 + i * 8, PPCGuestPointer(base, uint32_t(input)) + phases[i] * stride,
                                 (std::min)(channels, 2u) * 4);
             } else row = nullptr;
         } else row = nullptr;
     }
     __imp__sub_828248D0(ctx, base);
     if (row) {
-        std::memcpy(row->after, base + state + 256, 24);
+        std::memcpy(row->after, PPCGuestPointer(base, uint32_t(state)) + 256, 24);
         constexpr uint32_t phases[] = {0, 127, 128, 255};
         for (uint32_t i = 0; i < 4; ++i) {
-            std::memcpy(row->after + 24 + i * 8, base + input + phases[i] * stride,
+            std::memcpy(row->after + 24 + i * 8, PPCGuestPointer(base, uint32_t(input)) + phases[i] * stride,
                         (std::min)(channels, 2u) * 4);
-            std::memcpy(row->after + 56 + i * 8, base + state + i * 64,
+            std::memcpy(row->after + 56 + i * 8, PPCGuestPointer(base, uint32_t(state)) + i * 64,
                         (std::min)(channels, 2u) * 4);
         }
         audioEvidenceEdges(*row, input, 256, channels);
@@ -297,7 +309,7 @@ void traceVoiceSrc(PPCContext& ctx, uint8_t* base, uint32_t tag,
                         for (uint32_t c = 0; c < (std::min)(channels, 2u); ++c) {
                             const uint32_t address = uint32_t(start) + (n * channels + c) * size;
                             const float sample = floatInput ? std::bit_cast<float>(memory->read32(address)) :
-                                float(int16_t((uint16_t(base[address]) << 8) | base[address + 1]));
+                                float(int16_t((uint16_t((*PPCGuestPointer(base, uint32_t(address)))) << 8) | (*PPCGuestPointer(base, uint32_t(address + 1)))));
                             audioEvidenceFloat(row->before + 64 + n * 8 + c * 4, sample);
                         }
             }
@@ -313,7 +325,7 @@ void traceVoiceSrc(PPCContext& ctx, uint8_t* base, uint32_t tag,
         audioEvidenceEdges(*row, output, count, channels);
         if (count >= 8 && count <= 256 && guestBufferAccessible(output, count * 16))
             for (uint32_t n = 0; n < 8; ++n)
-                std::memcpy(row->after + 24 + n * 8, base + output + (count - 8 + n) * 16,
+                std::memcpy(row->after + 24 + n * 8, PPCGuestPointer(base, uint32_t(output)) + (count - 8 + n) * 16,
                             (std::min)(channels, 2u) * 4);
     }
     ctx.fpscr.setcsr(returnedCsr);
@@ -350,7 +362,7 @@ void traceAudioMixStage(PPCContext& ctx, uint8_t* base, uint32_t tag,
         if (!guestBufferAccessible(pointer, 256 * stride)) return false;
         constexpr uint32_t at[] = {0, 127, 128, 255};
         for (uint32_t i = 0; i < 4; ++i)
-            std::memcpy(destination + i * 8, base + pointer + at[i] * stride,
+            std::memcpy(destination + i * 8, PPCGuestPointer(base, uint32_t(pointer)) + at[i] * stride,
                         (std::min)(channels, 2u) * 4);
         return true;
     };
@@ -361,7 +373,7 @@ void traceAudioMixStage(PPCContext& ctx, uint8_t* base, uint32_t tag,
             row = nullptr;
         } else {
             row->result = memory->read32(descriptor);
-            std::memcpy(row->before, base + descriptor, 12);
+            std::memcpy(row->before, PPCGuestPointer(base, uint32_t(descriptor)), 12);
             audioEvidenceWord(row->before + 12, history);
             audioEvidenceWord(row->before + 16, parameters);
             audioEvidenceWord(row->before + 20, state);
@@ -370,7 +382,7 @@ void traceAudioMixStage(PPCContext& ctx, uint8_t* base, uint32_t tag,
             inputChannels = memory->read32(descriptor) >> 24;
             if (phases(row->before + 56, input, inputChannels)) valid |= 1;
             if (guestBufferAccessible(parameters, 24)) {
-                std::memcpy(row->before + 32, base + parameters, 24);
+                std::memcpy(row->before + 32, PPCGuestPointer(base, uint32_t(parameters)), 24);
                 valid |= 2;
             }
             if (master && guestBufferAccessible(parameters, 4)) {
@@ -387,7 +399,7 @@ void traceAudioMixStage(PPCContext& ctx, uint8_t* base, uint32_t tag,
     original(ctx, base);
     const uint32_t returnedCsr = ctx.fpscr.getcsr();
     if (row) {
-        std::memcpy(row->after, base + descriptor, 12);
+        std::memcpy(row->after, PPCGuestPointer(base, uint32_t(descriptor)), 12);
         if (!master) {
             output = inPlace ? input : memory->read32(descriptor + 8);
             outputChannels = memory->read32(descriptor) >> 24;
@@ -397,7 +409,7 @@ void traceAudioMixStage(PPCContext& ctx, uint8_t* base, uint32_t tag,
         audioEvidenceWord(row->after + 20, input);
         audioEvidenceWord(row->after + 24, inputChannels);
         if (guestBufferAccessible(state, 24)) {
-            std::memcpy(row->after + 32, base + state, 24);
+            std::memcpy(row->after + 32, PPCGuestPointer(base, uint32_t(state)), 24);
             valid |= 4;
         }
         if (phases(row->after + 56, output, outputChannels)) {
@@ -432,16 +444,16 @@ PPC_FUNC(sub_82828518) {
             stride = ((channels + 3) / 4) * 16;
             const uint32_t input = memory->read32(descriptor + 4);
             output = memory->read32(descriptor + 8);
-            std::memcpy(row->before, base + descriptor, 12);
-            std::memcpy(row->before + 12, base + history, 4);
-            std::memcpy(row->before + 16, base + parameters, 20);
-            std::memcpy(row->before + 36, base + state, 12);
+            std::memcpy(row->before, PPCGuestPointer(base, uint32_t(descriptor)), 12);
+            std::memcpy(row->before + 12, PPCGuestPointer(base, uint32_t(history)), 4);
+            std::memcpy(row->before + 16, PPCGuestPointer(base, uint32_t(parameters)), 20);
+            std::memcpy(row->before + 36, PPCGuestPointer(base, uint32_t(state)), 12);
             if ((format & 0xFFFFFF) == 256 && channels && channels <= 8 &&
                 guestBufferAccessible(input, 256 * stride) &&
                 guestBufferAccessible(output, 256 * stride)) {
                 constexpr uint32_t phases[] = {0, 127, 128, 255};
                 for (uint32_t i = 0; i < 4; ++i)
-                    std::memcpy(row->before + 48 + i * 8, base + input + phases[i] * stride,
+                    std::memcpy(row->before + 48 + i * 8, PPCGuestPointer(base, uint32_t(input)) + phases[i] * stride,
                                 (std::min)(channels, 2u) * 4);
             } else row = nullptr;
         } else row = nullptr;
@@ -449,12 +461,12 @@ PPC_FUNC(sub_82828518) {
     __imp__sub_82828518(ctx, base);
     if (row) {
         row->result = ctx.r3.u32;
-        std::memcpy(row->after, base + state, 12);
+        std::memcpy(row->after, PPCGuestPointer(base, uint32_t(state)), 12);
         constexpr uint32_t phases[] = {0, 127, 128, 255};
         for (uint32_t i = 0; i < 4; ++i)
-            std::memcpy(row->after + 12 + i * 8, base + output + phases[i] * stride,
+            std::memcpy(row->after + 12 + i * 8, PPCGuestPointer(base, uint32_t(output)) + phases[i] * stride,
                         (std::min)(channels, 2u) * 4);
-        std::memcpy(row->after + 44, base + descriptor, 12);
+        std::memcpy(row->after + 44, PPCGuestPointer(base, uint32_t(descriptor)), 12);
         for (uint32_t c = 0; c < (std::min)(channels, 6u); ++c) {
             row->first[c] = std::bit_cast<float>(memory->read32(output + 127 * stride + c * 4));
             row->last[c] = std::bit_cast<float>(memory->read32(output + 128 * stride + c * 4));
@@ -471,21 +483,21 @@ PPC_FUNC(sub_828C5060) {
         row->descriptor = descriptor;
         row->caller = uint32_t(ctx.lr);
         if (guestBufferAccessible(descriptor, 88))
-            std::memcpy(row->before, base + descriptor, 88);
+            std::memcpy(row->before, PPCGuestPointer(base, uint32_t(descriptor)), 88);
         else row = nullptr;
     }
     // Preserve the original dispatcher and selected kernel exactly once.
     __imp__sub_828C5060(ctx, base);
     if (row) {
         row->result = ctx.r3.u32;
-        std::memcpy(row->after, base + descriptor, 88);
+        std::memcpy(row->after, PPCGuestPointer(base, uint32_t(descriptor)), 88);
         uint32_t firstBits = 0;
         std::memcpy(&firstBits, row->before + 28, sizeof(firstBits));
         const uint32_t first = _byteswap_ulong(firstBits);
         const uint32_t end = memory->read32(descriptor + 28);
         const uint32_t capacity = memory->read32(descriptor + 24);
         const uint32_t output = memory->read32(descriptor + 20);
-        const uint32_t channels = base[descriptor + 13];
+        const uint32_t channels = (*PPCGuestPointer(base, uint32_t(descriptor + 13)));
         // Original PCM output planes always have a 256-frame stride. +24 is
         // the logical limit and can be smaller; it is not the plane stride.
         if (first < end && end <= capacity && capacity <= 256 && channels && channels <= 6 &&
@@ -605,7 +617,7 @@ PPC_FUNC(sub_820C60F8) {
             record.entry = uint32_t(address);
             if (!guestBufferAccessible(record.entry, 32)) continue;
             if (!snapshotU32at(record.entry, 0, record.vtable)) continue;
-            std::memcpy(record.raw, base + record.entry, sizeof(record.raw));
+            std::memcpy(record.raw, PPCGuestPointer(base, uint32_t(record.entry)), sizeof(record.raw));
             record.readable = true;
         }
     }
@@ -817,7 +829,7 @@ static void appendFormatGuestString(std::string& output, const uint8_t* base,
         appendFormatString(output, "(null)", 6, width, limit);
         return;
     }
-    const char* value = reinterpret_cast<const char*>(base + argument);
+    const char* value = reinterpret_cast<const char*>(PPCGuestPointer(base, uint32_t(argument)));
     size_t originalSize = output.size();
     __try {
         appendFormatString(output, value, strnlen(value, 4096), width, limit);
@@ -843,7 +855,7 @@ PPC_FUNC(__imp___vsnprintf) {
     uint32_t cursor = vaListAddress;
     std::string output;
     output.reserve(capacity);
-    const char* format = reinterpret_cast<const char*>(base + formatAddress);
+    const char* format = reinterpret_cast<const char*>(PPCGuestPointer(base, uint32_t(formatAddress)));
     auto nextArgument = [&]() {
         uint32_t value = uint32_t(PPC_LOAD_U64(cursor));
         cursor += 8;
@@ -903,7 +915,7 @@ PPC_FUNC(__imp___vsnprintf) {
         else output += rendered;
     }
     size_t written = (std::min)(output.size(), size_t(capacity - 1));
-    memcpy(base + destination, output.data(), written);
+    memcpy(PPCGuestPointer(base, uint32_t(destination)), output.data(), written);
     PPC_STORE_U8(destination + uint32_t(written), 0);
     ctx.r3.s64 = output.size() < capacity ? static_cast<int32_t>(output.size()) : -1;
 }
@@ -915,7 +927,7 @@ PPC_FUNC(__imp__sprintf) {
     uint32_t arguments[] = { ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32, ctx.r10.u32 };
     uint32_t argumentIndex = 0;
     std::string output;
-    const char* format = reinterpret_cast<const char*>(base + formatAddress);
+    const char* format = reinterpret_cast<const char*>(PPCGuestPointer(base, uint32_t(formatAddress)));
     for (size_t i = 0; format[i] && output.size() < 4095; ++i) {
         if (format[i] != '%') { output.push_back(format[i]); continue; }
         if (format[++i] == '%') { output.push_back('%'); continue; }
@@ -955,7 +967,7 @@ PPC_FUNC(__imp__sprintf) {
         if (number) appendFormatNumber(output, rendered, width, zeroPad, 4095);
         else output += rendered;
     }
-    memcpy(base + destination, output.data(), output.size());
+    memcpy(PPCGuestPointer(base, uint32_t(destination)), output.data(), output.size());
     PPC_STORE_U8(destination + uint32_t(output.size()), 0);
     ctx.r3.s64 = static_cast<int32_t>(output.size());
 }
@@ -963,7 +975,7 @@ PPC_FUNC(__imp__DbgPrint) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     uint32_t address = ctx.r3.u32;
     if (address) {
-        const char* message = reinterpret_cast<const char*>(base + address);
+        const char* message = reinterpret_cast<const char*>(PPCGuestPointer(base, uint32_t(address)));
         size_t length = strnlen(message, 4096);
         fprintf(stderr, "[Guest Output] %.*s\n", static_cast<int>(length), message);
     }
@@ -1010,7 +1022,7 @@ std::optional<std::string> readGuestCString(uint32_t ptr, size_t maxLen) {
         if (addr64 > UINT32_MAX) return std::nullopt;
         uint32_t addr = uint32_t(addr64);
         if (!guestBufferAccessible(addr, 1)) return std::nullopt;
-        char c = static_cast<char>(memory->base()[addr]);
+        char c = static_cast<char>((*PPCGuestPointer(memory->base(), uint32_t(addr))));
         if (c == '\0') return out;
         out.push_back(c);
     }
@@ -1026,13 +1038,13 @@ bool parseGuestContent(uint32_t ptr, Storage::ContentInfo& out) {
     out.contentType = type;
     out.displayName.clear();
     for (uint32_t i = 0; i < 128; ++i) {
-        uint16_t c = (uint16_t(memory->base()[ptr + 8 + i * 2]) << 8) |
-                     uint16_t(memory->base()[ptr + 8 + i * 2 + 1]);
+        uint16_t c = (uint16_t((*PPCGuestPointer(memory->base(), uint32_t(ptr + 8 + i * 2)))) << 8) |
+                     uint16_t((*PPCGuestPointer(memory->base(), uint32_t(ptr + 8 + i * 2 + 1))));
         if (c == 0) break;
         out.displayName.push_back(static_cast<char16_t>(c));
     }
     char raw[42]{};
-    memcpy(raw, memory->base() + ptr + 264, 42);
+    memcpy(raw, PPCGuestPointer(memory->base(), uint32_t(ptr)) + 264, 42);
     size_t len = strnlen(raw, 42);
     if (len == 0 || len > 42) return false;
     if (len < 42 && raw[len] != '\0') return false;
@@ -1041,16 +1053,16 @@ bool parseGuestContent(uint32_t ptr, Storage::ContentInfo& out) {
     return true;
 }
 void writeGuestContent(uint32_t ptr, const Storage::ContentInfo& content) {
-    memset(memory->base() + ptr, 0, kXContentDataSize);
+    memset(PPCGuestPointer(memory->base(), uint32_t(ptr)), 0, kXContentDataSize);
     memory->write32(ptr, content.deviceId);
     memory->write32(ptr + 4, content.contentType);
     size_t dlen = (std::min)(content.displayName.size(), size_t(127));
     for (size_t i = 0; i < dlen; ++i) {
         uint16_t c = static_cast<uint16_t>(content.displayName[i]);
-        memory->base()[ptr + 8 + i * 2] = uint8_t(c >> 8);
-        memory->base()[ptr + 8 + i * 2 + 1] = uint8_t(c);
+        (*PPCGuestPointer(memory->base(), uint32_t(ptr + 8 + i * 2))) = uint8_t(c >> 8);
+        (*PPCGuestPointer(memory->base(), uint32_t(ptr + 8 + i * 2 + 1))) = uint8_t(c);
     }
-    memcpy(memory->base() + ptr + 264, content.fileName.c_str(), content.fileName.size());
+    memcpy(PPCGuestPointer(memory->base(), uint32_t(ptr)) + 264, content.fileName.c_str(), content.fileName.size());
 }
 bool isStorageEvent(uint32_t id) {
     // Only true NtCreateEvent objects qualify. Semaphores, files, threads,
@@ -1105,6 +1117,11 @@ bool achievementSpansOverlap(uint32_t a, uint32_t aBytes, uint32_t b, uint32_t b
 }
 std::u16string achievementWide(std::string_view text) {
     if (text.empty()) return {};
+#if defined(__APPLE__)
+    std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> converter;
+    try { return converter.from_bytes(text.data(), text.data() + text.size()); }
+    catch (const std::range_error&) { return {}; }
+#else
     const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
                                          int(text.size()), nullptr, 0);
     if (!count) return {};
@@ -1112,6 +1129,7 @@ std::u16string achievementWide(std::string_view text) {
     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()),
                         reinterpret_cast<wchar_t*>(result.data()), count);
     return result;
+#endif
 }
 uint32_t achievementStringsSize(const Achievements::Entry& entry, uint32_t flags) {
     uint32_t result = 0;
@@ -1184,7 +1202,7 @@ void enumerateAchievements(PPCContext& ctx, const std::shared_ptr<KernelObject>&
         word(at + 28, uint32_t(item.unlockedAt));
         word(at + 32, item.unlockedAt ? item.flags | 0x20000u : item.flags & ~0x30000u);
     }
-    std::memcpy(memory->base() + buffer, output.data(), output.size());
+    std::memcpy(PPCGuestPointer(memory->base(), uint32_t(buffer)), output.data(), output.size());
     entry->enumCursor += fetch;
     if (countOut) memory->write32(countOut, fetch);
     ctx.r3.u64 = completeStorageOverlapped(ctx, overlapped, 0, fetch, 0);
@@ -1285,7 +1303,7 @@ PPC_FUNC(__imp__XamShowDeviceSelectorUI) {
     }
     memory->write32(deviceOut, Storage::kSaveDeviceId);
     std::fprintf(stderr, "[NativeStorage] Device selector: user=%u -> device 1 (%ls)\n", user,
-                 Storage::SaveRoot().c_str());
+                 Storage::SaveRoot().wstring().c_str());
     ctx.r3.u64 = completeStorageOverlapped(ctx, overlapped, 0, 4, 0);
 }
 PPC_FUNC(__imp__XamContentGetDeviceState) {
@@ -1818,11 +1836,11 @@ PPC_FUNC(__imp__XamUserReadProfileSettings) {
     for (uint32_t i = 0; i < count; ++i) {
         profileDefaultValue(ids[i], value);
         uint32_t record = buffer + 8 + i * kProfileRecordSize;
-        memset(base + record, 0, kProfileRecordSize);
+        memset(PPCGuestPointer(base, uint32_t(record)), 0, kProfileRecordSize);
         memory->write32(record, 1);
         memory->write32(record + 8, user);
         memory->write32(record + 16, ids[i]);
-        base[record + 24] = 1;
+        (*PPCGuestPointer(base, uint32_t(record + 24))) = 1;
         memory->write32(record + 32, value);
     }
     ctx.r3.u64 = completeStorageOverlapped(ctx, overlapped, 0, 0, 0);
@@ -1906,14 +1924,18 @@ PPC_FUNC(__imp__NetDll_XNetRandom) {
         ctx.r3.u64 = 10014; // WSAEFAULT
         return;
     }
-    if (length && BCryptGenRandom(nullptr, base + buffer, length, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+    if (length && BCryptGenRandom(nullptr, PPCGuestPointer(base, uint32_t(buffer)), length, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "Windows random number generation failed");
     ctx.r3.u64 = 0;
 }
 
 namespace DarkRecomp::Native {
 void DarkRecomp::Native::setNativeDisplayContext(DarkRecomp::CDisplayContextD3D11* display) { nativeDisplay = display; }
-void DarkRecomp::Native::nativeDisplayPresent() { if (nativeDisplay) nativeDisplay->Present(); }
+void DarkRecomp::Native::nativeDisplayPresent() {
+#if !defined(__APPLE__)
+    if (nativeDisplay) nativeDisplay->Present();
+#endif
+}
 
 void initializeKernel() {
     registerCurrentThread();
@@ -1932,7 +1954,7 @@ void initializeKernel() {
             memory->write32(storage, storage + 0x1000);
             memory->write32(storage + 0x1000 + 0x58, Memory::xexHeader);
         } else if (name == "ExLoadedCommandLine") {
-            memcpy(memory->base() + storage, "\"default.xex\"", 14);
+            memcpy(PPCGuestPointer(memory->base(), uint32_t(storage)), "\"default.xex\"", 14);
         } else if (name == "XboxKrnlVersion") {
             // Title SDK compatibility profile, stored as big-endian u16
             // major/minor/build/qfe, matching the packed query below.
@@ -1942,7 +1964,7 @@ void initializeKernel() {
                 uint8_t(kXboxVersionPacked >> 16), uint8_t(kXboxVersionPacked >> 8),
                 0, uint8_t(kXboxVersionPacked),
             };
-            memcpy(memory->base() + storage, version, sizeof(version));
+            memcpy(PPCGuestPointer(memory->base(), uint32_t(storage)), version, sizeof(version));
         } else if (name == "VdGpuClockInMHz") {
             memory->write32(storage, 500);
         } else if (name == "KeTimeStampBundle") {
@@ -1953,7 +1975,7 @@ void initializeKernel() {
             // continuous across reinitializations, and the current value is
             // published synchronously instead of after the first tick.
             memory->stopTimestamp();
-            memset(memory->base() + storage, 0, 24);
+            memset(PPCGuestPointer(memory->base(), uint32_t(storage)), 0, 24);
             memory->startTimestamp(storage);
         } else if (name == "VdHSIOCalibrationLock") {
             memory->write32(storage + 16, 0xffffffff);
@@ -2250,8 +2272,8 @@ PPC_FUNC(sub_82347838) {
     memory->write32(bars.r1.u32, input.r1.u32); // Borrowed frame backchain.
     const uint32_t clone = bars.r1.u32 + 128;
     const uint32_t rect = bars.r1.u32 + 816, color = bars.r1.u32 + 832;
-    std::memcpy(base + clone, base + drawContext, 684);
-    std::memcpy(base + rect, base + input.r5.u32, 16);
+    std::memcpy(PPCGuestPointer(base, uint32_t(clone)), PPCGuestPointer(base, uint32_t(drawContext)), 684);
+    std::memcpy(PPCGuestPointer(base, uint32_t(rect)), PPCGuestPointer(base, uint32_t(input.r5.u32)), 16);
     memory->write32(color, layout->matteColor);
     // These retained material pointers are borrowed, never owned by the clone.
     // The texture-zero selector does not release them; clear them explicitly.
@@ -2605,7 +2627,7 @@ PPC_FUNC(sub_8234C7E0) {
 
 static void writeVideoMode(uint8_t* base, uint32_t address) {
     if (!address) return;
-    memset(base + address, 0, 0x30);
+    memset(PPCGuestPointer(base, uint32_t(address)), 0, 0x30);
     const auto mode = DarkRecomp::Native::nativeVideoMode();
     memory->write32(address + 0x00, mode.width);
     memory->write32(address + 0x04, mode.height);
@@ -2695,7 +2717,7 @@ PPC_FUNC(__imp__XamLoaderGetLaunchData) {
     if (!launchDataPresent) { ctx.r3.u64 = ERROR_NOT_FOUND; return; }
     uint32_t count = (std::min)(ctx.r4.u32, uint32_t(launchData.size()));
     if (count && !ctx.r3.u32) { ctx.r3.u64 = ERROR_INVALID_PARAMETER; return; }
-    if (count) memcpy(base + ctx.r3.u32, launchData.data(), count);
+    if (count) memcpy(PPCGuestPointer(base, uint32_t(ctx.r3.u32)), launchData.data(), count);
     ctx.r3.u64 = ERROR_SUCCESS;
 }
 PPC_FUNC(__imp__XamLoaderSetLaunchData) {
@@ -2703,7 +2725,7 @@ PPC_FUNC(__imp__XamLoaderSetLaunchData) {
     auto lock = StallProfiler::lock(launchMutex, "kernel-launchMutex");
     if (!ctx.r3.u32) { launchData.clear(); launchDataPresent = false; ctx.r3.u64 = 0; return; }
     if (ctx.r4.u32 > 0x1000) { ctx.r3.u64 = ERROR_INVALID_PARAMETER; return; }
-    launchData.assign(base + ctx.r3.u32, base + ctx.r3.u32 + ctx.r4.u32);
+    launchData.assign(PPCGuestPointer(base, uint32_t(ctx.r3.u32)), PPCGuestPointer(base, uint32_t(ctx.r3.u32)) + ctx.r4.u32);
     launchDataPresent = true;
     ctx.r3.u64 = ERROR_SUCCESS;
 }
@@ -2712,7 +2734,7 @@ PPC_FUNC(__imp__ExGetXConfigSetting) {
     uint32_t category = ctx.r3.u16, setting = ctx.r4.u16;
     if (category != 3 || (setting != 9 && setting != 10 && setting != 12 && (setting < 1 || setting > 7)))
         PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "unsupported console configuration setting");
-    if (ctx.r7.u32) *reinterpret_cast<uint16_t*>(base + ctx.r7.u32) = _byteswap_ushort(4);
+    if (ctx.r7.u32) *reinterpret_cast<uint16_t*>(PPCGuestPointer(base, uint32_t(ctx.r7.u32))) = _byteswap_ushort(4);
     if (!ctx.r5.u32) { ctx.r3.u64 = ctx.r6.u16 ? 0xc00000f1 : 0; return; }
     if (ctx.r6.u16 < 4) { ctx.r3.u64 = 0xc0000023; return; }
     if (setting == 9) memory->write32(ctx.r5.u32, configuredConsoleLanguage());
@@ -2744,21 +2766,21 @@ PPC_FUNC(__imp__ExGetXConfigSetting) {
 }
 PPC_FUNC(__imp__RtlTimeFieldsToTime) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
-    auto field = [&](size_t index) { return _byteswap_ushort(*reinterpret_cast<uint16_t*>(base + ctx.r3.u32 + index * 2)); };
+    auto field = [&](size_t index) { return _byteswap_ushort(*reinterpret_cast<uint16_t*>(PPCGuestPointer(base, uint32_t(ctx.r3.u32)) + index * 2)); };
     SYSTEMTIME time{field(0), field(1), field(7), field(2), field(3), field(4), field(5), field(6)};
     FILETIME result{};
     bool valid = SystemTimeToFileTime(&time, &result);
-    if (valid) *reinterpret_cast<uint64_t*>(base + ctx.r4.u32) = _byteswap_uint64((uint64_t(result.dwHighDateTime) << 32) | result.dwLowDateTime);
+    if (valid) *reinterpret_cast<uint64_t*>(PPCGuestPointer(base, uint32_t(ctx.r4.u32))) = _byteswap_uint64((uint64_t(result.dwHighDateTime) << 32) | result.dwLowDateTime);
     ctx.r3.u64 = valid;
 }
 PPC_FUNC(__imp__RtlTimeToTimeFields) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
-    uint64_t value = _byteswap_uint64(*reinterpret_cast<uint64_t*>(base + ctx.r3.u32));
+    uint64_t value = _byteswap_uint64(*reinterpret_cast<uint64_t*>(PPCGuestPointer(base, uint32_t(ctx.r3.u32))));
     FILETIME input{DWORD(value), DWORD(value >> 32)};
     SYSTEMTIME time{};
     if (!FileTimeToSystemTime(&input, &time)) PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "invalid timestamp conversion");
     uint16_t fields[]{time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond, time.wMilliseconds, time.wDayOfWeek};
-    for (uint32_t i = 0; i < 8; ++i) *reinterpret_cast<uint16_t*>(base + ctx.r4.u32 + i * 2) = _byteswap_ushort(fields[i]);
+    for (uint32_t i = 0; i < 8; ++i) *reinterpret_cast<uint16_t*>(PPCGuestPointer(base, uint32_t(ctx.r4.u32)) + i * 2) = _byteswap_ushort(fields[i]);
 }
 
 PPC_FUNC(__imp__KeQueryPerformanceFrequency) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = kTimebaseFrequency; }
@@ -2770,7 +2792,7 @@ PPC_FUNC(__imp__RtlLowerChar) {
 PPC_FUNC(__imp__RtlInitAnsiString) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     uint32_t destination = ctx.r3.u32, source = ctx.r4.u32;
-    size_t length = source ? strnlen(reinterpret_cast<char*>(base + source), 0xfffe) : 0;
+    size_t length = source ? strnlen(reinterpret_cast<char*>(PPCGuestPointer(base, uint32_t(source))), 0xfffe) : 0;
     memory->write32(destination, (uint32_t(length) << 16) | (source ? uint32_t(length + 1) : 0));
     memory->write32(destination + 4, source);
 }
@@ -2784,11 +2806,11 @@ PPC_FUNC(__imp__FscSetCacheElementCount) {
 }
 PPC_FUNC(__imp__KeGetCurrentProcessType) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 1; }
 PPC_FUNC(__imp__KeQueryPerformanceCounter) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = PPCQueryTimebase(); }
-PPC_FUNC(__imp__VdSwap) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); }
+PPC_FUNC(__imp__VdSwap) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); DarkRecomp::Native::RenderFrameWitness::vdSwap(ctx,base); }
 PPC_FUNC(__imp__VdGetSystemCommandBuffer) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__KeRaiseIrqlToDpcLevel) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 static void acquireGuestSpinLock(uint8_t* base, uint32_t address, uint32_t owner) {
-    auto* lock = reinterpret_cast<volatile LONG*>(base + address);
+    auto* lock = reinterpret_cast<volatile LONG*>(PPCGuestPointer(base, uint32_t(address)));
     LONG expected = 0;
     LONG desired = static_cast<LONG>(_byteswap_ulong(owner));
     while (InterlockedCompareExchange(lock, desired, 0) != 0) {
@@ -2796,7 +2818,7 @@ static void acquireGuestSpinLock(uint8_t* base, uint32_t address, uint32_t owner
     }
 }
 static void releaseGuestSpinLock(uint8_t* base, uint32_t address) {
-    InterlockedExchange(reinterpret_cast<volatile LONG*>(base + address), 0);
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(PPCGuestPointer(base, uint32_t(address))), 0);
 }
 PPC_FUNC(__imp__KfAcquireSpinLock) { StallProfiler::Scope stallProfile(StallProfiler::Section::Wait, __func__, ctx.lastFunction, uint32_t(ctx.lr), ctx.r3.u32, "guest-spinlock"); acquireGuestSpinLock(base, ctx.r3.u32, ctx.r13.u32); }
 PPC_FUNC(__imp__KfReleaseSpinLock) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); releaseGuestSpinLock(base, ctx.r3.u32); }
@@ -2815,7 +2837,7 @@ PPC_FUNC(__imp__KeQuerySystemTime) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     FILETIME now; GetSystemTimeAsFileTime(&now);
     uint64_t value = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
-    *reinterpret_cast<uint64_t*>(base + ctx.r3.u32) = _byteswap_uint64(value);
+    *reinterpret_cast<uint64_t*>(PPCGuestPointer(base, uint32_t(ctx.r3.u32))) = _byteswap_uint64(value);
 }
 
 static uint64_t tlsBitmap = 0;
@@ -2877,7 +2899,7 @@ PPC_FUNC(__imp__RtlInitializeCriticalSection) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     critical(ctx, true);
     // XRTL_CRITICAL_SECTION: dispatcher header then lock/recursion/owner.
-    memset(base + ctx.r3.u32, 0, 28);
+    memset(PPCGuestPointer(base, uint32_t(ctx.r3.u32)), 0, 28);
     memory->write32(ctx.r3.u32, 0x01000400);
     memory->write32(ctx.r3.u32 + 8, ctx.r3.u32 + 8);
     memory->write32(ctx.r3.u32 + 12, ctx.r3.u32 + 8);
@@ -3106,8 +3128,8 @@ static void CALLBACK deliverGuestApc(ULONG_PTR value) {
     pendingApcs.erase(it);
     struct Restore {
         PPCContext* context = currentContext;
-        uint32_t csr = simde_mm_getcsr();
-        ~Restore() { currentContext = context; simde_mm_setcsr(csr); }
+        uint32_t csr = _mm_getcsr();
+        ~Restore() { currentContext = context; _mm_setcsr(csr); }
     } restore;
     PPCContext callback = *currentContext;
     callback.r1.u64 = (callback.r1.u32 - 0x200) & ~15u;
@@ -3148,7 +3170,7 @@ void queueGuestXamApc(PPCContext& ctx, uint32_t routine, uint32_t error, uint32_
 }
 static DWORD timeoutMilliseconds(uint8_t* base, uint32_t pointer) {
     if (!pointer) return INFINITE;
-    int64_t ticks = int64_t(_byteswap_uint64(*reinterpret_cast<uint64_t*>(base + pointer)));
+    int64_t ticks = int64_t(_byteswap_uint64(*reinterpret_cast<uint64_t*>(PPCGuestPointer(base, uint32_t(pointer)))));
     uint64_t relative;
     if (ticks <= 0) relative = uint64_t(-(ticks + 1)) + 1;
     else {
@@ -3268,11 +3290,18 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
     if (!ctx.r5.u32) { ctx.r3.u64 = 0xc000000d; return; }
     const int64_t ticks = int64_t(PPC_LOAD_U64(ctx.r5.u32));
     const BOOL alertable = ctx.r4.u32 != 0;
+#if defined(__APPLE__)
+    DarkRecomp::MacThreadDiagnostics::DelayScope delayDiagnostics(ticks, alertable);
+#endif
     if (ticks == 0) {
         // The original SDK also uses a zero interval as a scheduler yield.
         StallProfiler::Scope wait(StallProfiler::Section::Wait, "SleepEx(yield)",
             ctx.lastFunction, uint32_t(ctx.lr));
         ctx.r3.u64 = SleepEx(0, alertable) == WAIT_IO_COMPLETION ? 0xc0 : 0;
+#if defined(__APPLE__)
+        delayDiagnostics.finish(ctx.r3.u64 == 0xc0 ? DarkRecomp::MacThreadDiagnostics::Completion::apc
+                                                  : DarkRecomp::MacThreadDiagnostics::Completion::ordinary);
+#endif
         return;
     }
     struct Timer {
@@ -3303,6 +3332,9 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
     due.QuadPart = ticks;
     DWORD result;
     if (lease.handle && SetWaitableTimer(lease.handle, &due, 0, nullptr, nullptr, FALSE)) {
+#if defined(__APPLE__)
+        delayDiagnostics.timerPath(lease.cached, true);
+#endif
         // Keep the original signed 100 ns interval: negative is relative,
         // positive is an absolute UTC deadline. Do not round up to milliseconds.
         {
@@ -3310,9 +3342,16 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
                 ctx.lastFunction, uint32_t(ctx.lr), reinterpret_cast<uintptr_t>(lease.handle), "host-delay-timer");
             result = WaitForSingleObjectEx(lease.handle, INFINITE, alertable);
         }
-        if (result == WAIT_FAILED)
+        if (result == WAIT_FAILED) {
+#if defined(__APPLE__)
+            delayDiagnostics.finish(DarkRecomp::MacThreadDiagnostics::Completion::failed);
+#endif
             PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "Native delay timer wait failed");
+        }
     } else {
+#if defined(__APPLE__)
+        delayDiagnostics.timerPath(lease.cached, false);
+#endif
         // Older Windows versions lack high-resolution timers. Preserve the
         // existing wait behavior there, including interruptible SDK INFINITE.
         const DWORD timeout = ticks == INT64_MIN ? INFINITE : timeoutMilliseconds(base, ctx.r5.u32);
@@ -3321,6 +3360,10 @@ PPC_FUNC(__imp__KeDelayExecutionThread) {
         result = SleepEx(timeout, alertable);
     }
     ctx.r3.u64 = result == WAIT_IO_COMPLETION ? 0xc0 : 0;
+#if defined(__APPLE__)
+    delayDiagnostics.finish(result == WAIT_IO_COMPLETION ? DarkRecomp::MacThreadDiagnostics::Completion::apc
+                                                        : DarkRecomp::MacThreadDiagnostics::Completion::ordinary);
+#endif
 }
 
 struct ThreadExit { uint32_t code; };
@@ -3361,6 +3404,9 @@ static DWORD WINAPI guestThreadMain(void* raw) {
         result = callGuestThread(start.get());
     }
     catch (const ThreadExit& exit) { result = exit.code; }
+#if defined(__APPLE__)
+    DarkRecomp::MacThreadDiagnostics::flushCurrentThread("guest_thread_exit");
+#endif
     if (start->object && start->object->guestAddress) {
         // Join poller sub_828A7F50 reports 259 while the low byte at +4 is
         // zero, otherwise the code at +320. Publish the code first so the
@@ -3383,11 +3429,11 @@ static HostSchedulingRole classifyHostSchedulingRole(uint8_t* base, uint32_t ent
     // then guard the read against a concurrent protection change.
     if (!guestBufferAccessible(argument, 4)) return HostSchedulingRole::HardAffinity;
     __try {
-        const auto vtable = _byteswap_ulong(*reinterpret_cast<const uint32_t*>(base + argument));
+        const auto vtable = _byteswap_ulong(*reinterpret_cast<const uint32_t*>(PPCGuestPointer(base, uint32_t(argument))));
         if (vtable != resourcePoolThreadVtable && vtable != applicationSystemThreadVtable)
             return HostSchedulingRole::HardAffinity;
         if (!guestBufferAccessible(vtable + 48, 4)) return HostSchedulingRole::HardAffinity;
-        const auto callback = _byteswap_ulong(*reinterpret_cast<const uint32_t*>(base + vtable + 48));
+        const auto callback = _byteswap_ulong(*reinterpret_cast<const uint32_t*>(PPCGuestPointer(base, uint32_t(vtable)) + 48));
         if (resourcePoolThreadRole(entry, vtable, callback)) return HostSchedulingRole::ResourcePool;
         if (applicationSystemThreadRole(entry, vtable, callback)) return HostSchedulingRole::ApplicationSystem;
         return HostSchedulingRole::HardAffinity;
@@ -3415,9 +3461,9 @@ PPC_FUNC(__imp__ExCreateThread) {
     memory->initThreadStorage(allocation, allocation + 0x2000, stackSize, 0);
     // The SDK encodes its six logical processor choices in flags[24:29].
     // Original mixer barriers index per-processor slots using PCR.Number.
-    base[allocation + 0x10c] = processor;
+    (*PPCGuestPointer(base, uint32_t(allocation + 0x10c))) = processor;
     DWORD oldProtection;
-    if (!VirtualProtect(base + allocation + 0x1000, 0x1000, PAGE_NOACCESS, &oldProtection)) {
+    if (!VirtualProtect(PPCGuestPointer(base, uint32_t(allocation)) + 0x1000, 0x1000, PAGE_NOACCESS, &oldProtection)) {
         memory->release(allocation); ctx.r3.u64 = 0xc0000017; return;
     }
     const auto schedulingRole = classifyHostSchedulingRole(base, entry, argument);
@@ -3562,9 +3608,25 @@ PPC_FUNC(__imp__KeSetBasePriorityThread) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     auto thread = referencedThread(ctx.r3.u32);
     if (!thread) PPC_RECOMP_FAILURE(ctx, ctx.r3.u32, "unknown thread object in priority change");
+#if defined(__APPLE__)
+    std::optional<ApplicationThreadQos::PriorityLock> priorityLock;
+    if (ApplicationThreadQos::enabled() && thread->applicationSystemWorker)
+        priorityLock.emplace();
+#endif
     int32_t previous = thread->priority;
     int32_t priority = ctx.r4.s32;
-    if (!SetThreadPriority(thread->handle, std::clamp(priority, -2, 2)))
+    bool preservedNormalPriority = false;
+#if defined(__APPLE__)
+    if (priorityLock) {
+        const bool nonSelf = priorityLock->knownNonSelf(thread.get(), [](const void* target) noexcept {
+            return ApplicationThreadQos::Detail::canonicalNonSelf(currentThread.get(), target);
+        });
+        preservedNormalPriority = ApplicationThreadQos::preserveNormalPriority(
+            true, nonSelf, thread->threadEntry, thread->threadArgument, thread->guestAddress,
+            ctx.lr, previous, priority);
+    }
+#endif
+    if (!preservedNormalPriority && !SetThreadPriority(thread->handle, std::clamp(priority, -2, 2)))
         PPC_RECOMP_FAILURE(ctx, ctx.r3.u32, "Windows thread priority change failed");
     thread->priority = priority;
     ctx.r3.s64 = previous;
@@ -3588,7 +3650,7 @@ PPC_FUNC(__imp__KeSetAffinityThread) {
     thread->affinity = ctx.r4.u32;
     uint8_t processor = 0;
     while (!(ctx.r4.u32 & (1u << processor))) ++processor;
-    InterlockedExchange8(reinterpret_cast<volatile CHAR*>(base + thread->guestAddress - Memory::threadObjectOffset + 0x10c), CHAR(processor));
+    InterlockedExchange8(reinterpret_cast<volatile CHAR*>(PPCGuestPointer(base, uint32_t(thread->guestAddress)) - Memory::threadObjectOffset + 0x10c), CHAR(processor));
     static std::atomic<unsigned> reports{};
     if(reports.fetch_add(1,std::memory_order_relaxed)<32)
         std::fprintf(stderr,"[Scheduling] guestMask=%02X nativeMask=%llX group=%u guestProcessor=%u resourcePool=%u applicationSystem=%u\n",
@@ -3658,7 +3720,7 @@ PPC_FUNC(__imp__MmQueryStatistics) {
     constexpr uint32_t stackPages = 0x1000000 / 4096;
     constexpr uint32_t physicalPages = 512 * 1024 * 1024 / 4096;
     uint32_t usedPages = heapBytes / 4096 + imagePages + stackPages;
-    memset(base + address, 0, 104);
+    memset(PPCGuestPointer(base, uint32_t(address)), 0, 104);
     memory->write32(address, 104);
     memory->write32(address + 4, physicalPages);
     memory->write32(address + 12, physicalPages - usedPages);

@@ -33,6 +33,9 @@ struct StoredDraw {
     std::optional<EngineTransformSnapshot> transforms;
     std::optional<EngineVertexBindingSnapshot> vertexBindings;
     explicit operator bool() const { return vertices && indices; }
+    // Match member-wise move assignment while touching snapshot payloads
+    // only when engaged. Empty optionals need no copy of their storage.
+    void replaceWith(StoredDraw&& source) noexcept;
 };
 struct StoredGeometryStats {
     uint64_t started = 0, published = 0, rejectedUploads = 0, evicted = 0;
@@ -101,5 +104,10 @@ struct StoredDrawRequest {
     StoredDraw resolve(StoredGeometryCache& cache, uint8_t* base, uint32_t returnAddress,
                        uint32_t primitive, uint32_t baseVertex, uint32_t first, uint32_t count,
                        uint32_t boundVertexId, uint32_t boundIndexBuffer) const noexcept;
+    // Same checks and output as output=resolve(...), including clearing a
+    // previous output on failure. Captured binding payloads are filled later.
+    bool resolveInto(StoredGeometryCache& cache, uint8_t* base, uint32_t returnAddress,
+                     uint32_t primitive, uint32_t baseVertex, uint32_t first, uint32_t count,
+                     uint32_t boundVertexId, uint32_t boundIndexBuffer, StoredDraw& output) const noexcept;
 };
 }

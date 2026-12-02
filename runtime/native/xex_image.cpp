@@ -1,5 +1,5 @@
 #include "xex_image.h"
-#include <Windows.h>
+#include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
 #include <array>

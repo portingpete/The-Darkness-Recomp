@@ -4,7 +4,7 @@
 #include "simple_mesh.h"
 #include "render_trace.h"
 #include "ppc_recomp_shared.h"
-#include <Windows.h>
+#include <windows.h>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -180,6 +180,11 @@ static bool snapshotEngineVertexBindingsInto(uint8_t* base, EngineVertexBindingS
     ++bindingAttempts;
     if (!preparedBinding || preparedBinding->base != base) return false;
     const auto& prepared = *preparedBinding;
+#if defined(__APPLE__)
+    // Reuse only mapping/protection ownership for this bounded snapshot. All
+    // source checks, the owned constant copy and its full reread stay intact.
+    DarkMacGuestMemoryReadLease readLease(DarkMacBatchGuestReadsEnabled(), DarkMacGuestReadSpanCacheEnabled());
+#endif
     auto current = [&] {
         EngineVertexProgramSource source;
         std::array<uint8_t,4> device, record, binding;
@@ -221,26 +226,34 @@ void retainCompletedVertexBinding(uint8_t* base,uint32_t stack) noexcept {
     std::array<uint8_t,80> descriptor{};
     std::array<uint8_t,4> device{},selected{},active{};
     std::array<uint8_t,48> record{},again{};
-    if(!initializedModes(base) || !readSource(base,prepared.source) ||
-       !buildEngineVertexProgramKey(prepared.source.input,binding.key) ||
-       !copy(base,stack-224,key.data(),key.size()) || !copy(base,stack-192,descriptor.data(),descriptor.size()) ||
-       !copy(base,context+15748,device.data(),4) || !copy(base,context+17188,selected.data(),4))return;
-    binding.deviceAddress=be32(device.data());binding.recordAddress=be32(selected.data());
-    if(!binding.deviceAddress || (binding.deviceAddress&15) || !binding.recordAddress || (binding.recordAddress&3) ||
-       !copy(base,binding.recordAddress,record.data(),record.size()) ||
-       !copy(base,uint64_t(binding.deviceAddress)+12688,active.data(),4))return;
-    for(unsigned i=0;i<6;++i)
-        if(be32(key.data()+i*4)!=binding.key[i] || be32(record.data()+16+i*4)!=binding.key[i])return;
-    for(unsigned i=0;i<5;++i)if(be32(descriptor.data()+i*4)!=binding.key[i+1])return;
-    binding.bindingAddress=be32(record.data()+8);
-    if(!binding.bindingAddress && be32(record.data())) {
-        const auto storage=be32(record.data()+4);
-        if(storage>0xFFFFFFFBu)return;
-        if(storage)binding.bindingAddress=storage+4;
+    {
+#if defined(__APPLE__)
+        // The original preparation already returned. Keep this lease around the
+        // bounded metadata proof only, ending before publishing the TLS binding.
+        DarkMacGuestMemoryReadLease readLease(DarkMacExtraMetadataLeasesEnabled(),
+                                             DarkMacGuestReadSpanCacheEnabled());
+#endif
+        if(!initializedModes(base) || !readSource(base,prepared.source) ||
+           !buildEngineVertexProgramKey(prepared.source.input,binding.key) ||
+           !copy(base,stack-224,key.data(),key.size()) || !copy(base,stack-192,descriptor.data(),descriptor.size()) ||
+           !copy(base,context+15748,device.data(),4) || !copy(base,context+17188,selected.data(),4))return;
+        binding.deviceAddress=be32(device.data());binding.recordAddress=be32(selected.data());
+        if(!binding.deviceAddress || (binding.deviceAddress&15) || !binding.recordAddress || (binding.recordAddress&3) ||
+           !copy(base,binding.recordAddress,record.data(),record.size()) ||
+           !copy(base,uint64_t(binding.deviceAddress)+12688,active.data(),4))return;
+        for(unsigned i=0;i<6;++i)
+            if(be32(key.data()+i*4)!=binding.key[i] || be32(record.data()+16+i*4)!=binding.key[i])return;
+        for(unsigned i=0;i<5;++i)if(be32(descriptor.data()+i*4)!=binding.key[i+1])return;
+        binding.bindingAddress=be32(record.data()+8);
+        if(!binding.bindingAddress && be32(record.data())) {
+            const auto storage=be32(record.data()+4);
+            if(storage>0xFFFFFFFBu)return;
+            if(storage)binding.bindingAddress=storage+4;
+        }
+        if(!binding.bindingAddress || binding.bindingAddress!=be32(active.data()) ||
+           !readSource(base,after) || after!=prepared.source ||
+           !copy(base,binding.recordAddress,again.data(),again.size()) || again!=record)return;
     }
-    if(!binding.bindingAddress || binding.bindingAddress!=be32(active.data()) ||
-       !readSource(base,after) || after!=prepared.source ||
-       !copy(base,binding.recordAddress,again.data(),again.size()) || again!=record)return;
     binding.descriptor=decodeEngineVertexDescriptor(descriptor);
     binding.descriptorAddress=stack-192;binding.matrixAddress=prepared.source.matrixAddress;
     preparedBinding=std::move(prepared);++descriptorsRetained;

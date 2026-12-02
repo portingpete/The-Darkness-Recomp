@@ -1,4 +1,5 @@
 #include "render_trace.h"
+#include "guest_read_macos.h"
 #include "runtime/native/stall_profiler.h"
 #include "engine_performance.h"
 #include "prompt_origin.h"
@@ -29,7 +30,18 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+namespace RenderWitness = DarkRecomp::Native::RenderFrameWitness;
+#if defined(__APPLE__)
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <x86/sse.h>
+#include "platform/macos/floating_point.h"
+#undef _mm_getcsr
+#undef _mm_setcsr
+#define _mm_getcsr DarkMacGetMxcsr
+#define _mm_setcsr DarkMacSetMxcsr
+#else
 #include <xmmintrin.h>
+#endif
 
 // Bounded read-only input diagnostics for the original axis conversion path.
 extern "C" PPC_FUNC(__imp__sub_82793C48);
@@ -1138,11 +1150,16 @@ namespace {
 // Observe the exact queue record already selected by the original guest,
 // without a kernel query, permanent permission cache, or guest write. Keep
 // memcpy out of the SEH function so optimized loads remain under its handler.
+#if !defined(__APPLE__)
 __declspec(noinline) void copyJobBytes(void* output, const void* input, size_t size) {
     std::memcpy(output, input, size);
 }
+#endif
 bool jobBytes(uint8_t* base, uint64_t address, void* output, size_t size) {
     if (!base || !address || address >= 0x100000000ull || size > 0x100000000ull - address) return false;
+#if defined(__APPLE__)
+    return DarkRecomp::Native::readGuestMac(base,address,output,size);
+#else
     __try {
         copyJobBytes(output, base + address, size);
         return true;
@@ -1150,6 +1167,7 @@ bool jobBytes(uint8_t* base, uint64_t address, void* output, size_t size) {
                 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return false;
     }
+#endif
 }
 struct ResourceJobSnapshot {
     uint32_t type = 0, busyByte = 0;
@@ -1536,24 +1554,33 @@ extern "C" PPC_FUNC(__imp__sub_82868FE8);
 PPC_FUNC(sub_82868FE8) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_82868FE8", 0x82868FE8, uint32_t(ctx.lr));
     DarkRecomp::Native::EngineCpuScope profile(DarkRecomp::Native::EnginePhase::indexed);
+    const bool storedShape = drawingGeometry && drawingGeometry->matches(uint32_t(ctx.lr),
+        ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32);
+    // Count the real SDK draw intent before any native geometry/binding
+    // snapshot. Unknown call shapes cannot disappear from completeness proof.
+    DarkRecomp::Native::PreviewCaptureScope source(DarkRecomp::Native::enginePreviewEnabled() &&
+        (DarkRecomp::Native::previewWorldActive() || storedShape),
+        DarkRecomp::Native::FrameIntegrityReason::unsupported,{&ctx,base,ctx.r3.u32,RenderWitness::Kind::draw});
+    if(!source.captureAllowed()){__imp__sub_82868FE8(ctx,base);return;}
+    if (!ctx.r7.u32) source.empty();
     captureWorldBoundary(0x82868FE8,ctx,base);
-    if (uint32_t(ctx.lr)==0x8225DD38 && ctx.r4.u32==4 && !ctx.r5.u32) {
+    if (ctx.r7.u32 && uint32_t(ctx.lr)==0x8225DD38 && ctx.r4.u32==4 && !ctx.r5.u32) {
         const auto mode=_mm_getcsr();
-        DarkRecomp::Native::previewObserveImmediateWorld(base,ctx.r3.u32,ctx.r30.u32,ctx.r7.u32);
+        DarkRecomp::Native::previewObserveImmediateWorld(base,ctx.r3.u32,ctx.r30.u32,ctx.r7.u32,&source);
         _mm_setcsr(mode);
     }
-    if(drawingDecodedGeometry && uint32_t(ctx.lr)==0x8225E200) {
+    if(ctx.r7.u32 && drawingDecodedGeometry && uint32_t(ctx.lr)==0x8225E200) {
         const auto indices=drawingDecodedGeometry->consume(uint32_t(ctx.lr),ctx.r4.u32,
             ctx.r5.u32,ctx.r6.u32,ctx.r7.u32);
         if(indices) {
             const auto mode=_mm_getcsr();
-            DarkRecomp::Native::previewObserveImmediateWorld(base,ctx.r3.u32,indices,ctx.r7.u32);
+            DarkRecomp::Native::previewObserveImmediateWorld(base,ctx.r3.u32,indices,ctx.r7.u32,&source);
             _mm_setcsr(mode);
         }
     }
     // Observe the engine's actual indexed call, after its early-out checks
     // and buffer binding. This does not interpret the Xbox command stream.
-    if (drawingGeometry && drawingGeometry->matches(uint32_t(ctx.lr),ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32)) {
+    if (ctx.r7.u32 && storedShape) {
         DarkRecomp::Native::StoredDraw owned;
         const uint32_t device = ctx.r3.u32;
         if (DarkRecomp::Native::enginePreviewEnabled() && !word(base, renderContext + 16512) &&
@@ -1561,8 +1588,16 @@ PPC_FUNC(sub_82868FE8) {
             word(base, renderContext + 15748) == device && uint64_t(device) + 12432 <= 0x100000000ull) {
             // 82868FE8 consumes the buffer bound at device+12428. Match
             // that object as well as the resource ID preserved at entry.
-            try { owned = drawingGeometry->resolve(DarkRecomp::Native::storedGeometryCache(),base,uint32_t(ctx.lr),
-                ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428)); } catch (...) {}
+            try {
+#if defined(__APPLE__)
+                if (DarkMacStoredDrawIntoEnabled())
+                    drawingGeometry->resolveInto(DarkRecomp::Native::storedGeometryCache(),base,uint32_t(ctx.lr),
+                        ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428),owned);
+                else
+#endif
+                    owned = drawingGeometry->resolve(DarkRecomp::Native::storedGeometryCache(),base,uint32_t(ctx.lr),
+                        ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,word(base,renderContext+16532),word(base,device+12428));
+            } catch (...) {}
             if (owned) {
                 DarkRecomp::Native::EngineTransformSnapshot transform;
                 if (enabled && DarkRecomp::Native::snapshotEngineTransforms(base, transform)) owned.transforms = transform;
@@ -1576,9 +1611,9 @@ PPC_FUNC(sub_82868FE8) {
         }
         if (owned) {
             const auto floatingPointMode=_mm_getcsr();
-            DarkRecomp::Native::previewObserveWorld(base,std::move(owned));
+            DarkRecomp::Native::previewObserveWorld(base,std::move(owned),&source);
             _mm_setcsr(floatingPointMode);
-        }
+        } else source.rejected(DarkRecomp::Native::FrameIntegrityReason::capture);
     }
     // Task-59 bounded alternate-call evidence (profile-only). An indexed call
     // carrying a smoke tex0 (slot 0 id 1477/1371) that matches NEITHER the
@@ -1624,6 +1659,10 @@ PPC_FUNC(sub_82868FE8) {
         }
         _mm_setcsr(mode);
     }
+    // Finish before returning to guest execution, which can reach a frame
+    // boundary. No successful draw remains outstanding at part.last.
+    if (!ctx.r7.u32) source.empty();
+    source.finish();
     __imp__sub_82868FE8(ctx, base);
 }
 extern "C" PPC_FUNC(__imp__sub_828630D8);
@@ -1634,6 +1673,14 @@ PPC_FUNC(sub_828630D8) {
     // and rejects empty regions. Capture at its completed clipping boundary.
     const bool observe=DarkRecomp::Native::enginePreviewEnabled() &&
         (uint32_t(ctx.lr)==0x822419E8 || uint32_t(ctx.lr)==0x82239A00);
+    // The two proved callers publish only their completed nonempty clear at
+    // the mid-hook. A new caller must not silently bypass source accounting.
+    {
+        DarkRecomp::Native::PreviewCaptureScope unknownClear(
+            DarkRecomp::Native::enginePreviewEnabled() && DarkRecomp::Native::previewWorldActive() && !observe,
+            DarkRecomp::Native::FrameIntegrityReason::capture,{&ctx,base,ctx.r3.u32,RenderWitness::Kind::clear});
+        unknownClear.unknown(DarkRecomp::Native::FrameIntegrityReason::unsupported);
+    }
     ScopedPointer<uint8_t> scope(clearingBase,observe?base:nullptr);
     __imp__sub_828630D8(ctx,base);
 }
@@ -1649,10 +1696,17 @@ extern "C" PPC_FUNC(__imp__sub_82865FD0);
 PPC_FUNC(sub_82865FD0) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_82865FD0", 0x82865FD0, uint32_t(ctx.lr));
     captureWorldBoundary(0x82865FD0,ctx,base);
-    const auto mxcsr=_mm_getcsr();
-    DarkRecomp::Native::previewObserveResolve(base,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,
-        ctx.r10.u32,float(ctx.f1.f64),word(base,ctx.r1.u32+92),ctx.r9.u32,0);
-    _mm_setcsr(mxcsr);
+    {
+        // The stack argument is a capture read too; reserve observation before
+        // evaluating it, without extending the lease across original code.
+        DarkRecomp::Native::PreviewCaptureBoundary capture(DarkRecomp::Native::PreviewCaptureBoundaryKind::none);
+        if(capture.captureAllowed()) {
+            const auto mxcsr=_mm_getcsr();
+            DarkRecomp::Native::previewObserveResolve(base,ctx.r3.u32,ctx.r4.u32,ctx.r5.u32,ctx.r6.u32,ctx.r7.u32,
+                ctx.r10.u32,float(ctx.f1.f64),word(base,ctx.r1.u32+92),ctx.r9.u32,0);
+            _mm_setcsr(mxcsr);
+        }
+    }
     __imp__sub_82865FD0(ctx,base);
 }
 extern "C" PPC_FUNC(__imp__sub_82867620);
@@ -1661,28 +1715,34 @@ extern "C" PPC_FUNC(__imp__sub_82867620);
 extern "C" PPC_FUNC(__imp__sub_828709C0);
 PPC_FUNC(sub_828709C0) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_828709C0", 0x828709C0, uint32_t(ctx.lr));
-    DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,true);
+    DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,true,ctx.r3.u32);
     __imp__sub_828709C0(ctx,base);
 }
 extern "C" PPC_FUNC(__imp__sub_828708E0);
 PPC_FUNC(sub_828708E0) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_828708E0", 0x828708E0, uint32_t(ctx.lr));
-    DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,false);
+    DarkRecomp::Native::previewObserveDisplayGamma(base,ctx.r4.u32,false,ctx.r3.u32);
     __imp__sub_828708E0(ctx,base);
 }
 PPC_FUNC(sub_82867620) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_82867620", 0x82867620, uint32_t(ctx.lr));
-    captureWorldBoundary(0x82867620,ctx,base);
+    DarkRecomp::Native::PreviewCaptureBoundary boundary(DarkRecomp::Native::PreviewCaptureBoundaryKind::originalSdk);
+    RenderWitness::SwapScope swap(ctx,base,ctx.r3.u32,ctx.r4.u32,ctx.lr,boundary.captureAllowed());
+    if(boundary.captureAllowed())captureWorldBoundary(0x82867620,ctx,base);
     const auto mxcsr=_mm_getcsr();
-    if(DarkRecomp::Native::previewWorldActive()) {
-        DarkRecomp::Native::previewObservePresent(base,ctx.r4.u32);
-        DarkRecomp::Native::previewEndFrame();
+    if(boundary.captureAllowed()&&DarkRecomp::Native::previewWorldActive()) {
+        DarkRecomp::Native::previewObservePresent(base,ctx.r4.u32,ctx.r3.u32);
+        DarkRecomp::Native::previewEndFrame(&boundary);
+        swap.tailPublished();
         // World frames finish at the original SDK swap entry. Count this
         // producer stream separately from host presentation/queue retries.
         DarkRecomp::Native::StallProfiler::frameBoundary("guest");
     }
     _mm_setcsr(mxcsr);
     __imp__sub_82867620(ctx,base);
+    bool published=false;
+    const auto receipt=swap.finishNormal(ctx.r3.u64,published);
+    boundary.returned(receipt,published);
 }
 extern "C" PPC_FUNC(__imp__sub_82241A68);
 PPC_FUNC(sub_82241A68) {
@@ -1692,11 +1752,14 @@ PPC_FUNC(sub_82241A68) {
     // Before world submission takes over, the outer engine pageflip entry is
     // the existing frame terminator. This path also runs with preview disabled.
     // Boundaries are entry-to-entry: original pageflip/SDK waits remain counted.
-    if(!DarkRecomp::Native::previewWorldActive()) {
-        DarkRecomp::Native::previewEndFrame();
+    const bool outerTerminator=!DarkRecomp::Native::previewWorldActive();
+    DarkRecomp::Native::PreviewCaptureBoundary boundary(DarkRecomp::Native::PreviewCaptureBoundaryKind::outerPageFlip,outerTerminator);
+    if(boundary.captureAllowed()&&outerTerminator) {
+        DarkRecomp::Native::previewEndFrame(&boundary);
         DarkRecomp::Native::StallProfiler::frameBoundary("guest");
     }
     __imp__sub_82241A68(ctx, base);
+    boundary.returned();
 }
 TRACE_ORIGINAL(82241940)
 TRACE_ORIGINAL(82247FE8)
@@ -2177,13 +2240,13 @@ PPC_FUNC(sub_825DD940) {
     const auto mode=_mm_getcsr();const auto id=word(base,ctx.r6.u32);
     _mm_setcsr(mode);__imp__sub_825DD940(ctx,base);
     const auto returnedMode=_mm_getcsr();
-    DarkRecomp::Native::previewBeginHistogram(id-0x80000000u);
+    DarkRecomp::Native::previewBeginHistogram(id-0x80000000u,{&ctx,base,0,RenderWitness::Kind::query});
     _mm_setcsr(returnedMode);
 }
 PPC_FUNC(sub_825DD948) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_825DD948", 0x825DD948, uint32_t(ctx.lr));
     __imp__sub_825DD948(ctx,base);const auto mode=_mm_getcsr();
-    DarkRecomp::Native::previewEndHistogram();_mm_setcsr(mode);
+    DarkRecomp::Native::previewEndHistogram({&ctx,base,0,RenderWitness::Kind::query});_mm_setcsr(mode);
 }
 PPC_FUNC(sub_825DD950) {
     DarkRecomp::Native::StallProfiler::Scope stallCall(DarkRecomp::Native::StallProfiler::Section::Guest, "sub_825DD950", 0x825DD950, uint32_t(ctx.lr));
@@ -2216,10 +2279,10 @@ extern "C" PPC_FUNC(__imp__sub_827646F0);
 PPC_FUNC(sub_827646F0) {
     const uint32_t id=ctx.r4.u32;
     const auto originalMode=_mm_getcsr();
-    DarkRecomp::Native::previewBeginFlare(id);_mm_setcsr(originalMode);
+    DarkRecomp::Native::previewBeginFlare(id,{&ctx,base,0,RenderWitness::Kind::query});_mm_setcsr(originalMode);
     __imp__sub_827646F0(ctx,base);
     const auto returnedMode=_mm_getcsr();
-    DarkRecomp::Native::previewEndFlare();
+    DarkRecomp::Native::previewEndFlare({&ctx,base,0,RenderWitness::Kind::query});
     uint64_t samples=0;
     const bool measured=DarkRecomp::Native::previewReadFlare(id,samples);
     if(measured)ctx.f1.f64=double(float(samples));

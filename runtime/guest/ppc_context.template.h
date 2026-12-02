@@ -91,6 +91,19 @@ inline bool PPCIsDynamicMmio(uint32_t address) {
 inline bool PPCIsInvalidGuestAddress(uint32_t address) {
     return address < 0x10000u;
 }
+inline uint8_t* PPCGuestPointer(uint8_t* base, uint32_t address) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Xenon's E physical alias starts 4 KiB into the backing store. Apple's
+    // 16 KiB VM pages cannot express that alias with a direct mapping, so use
+    // its byte-identical A view for guest memory operations instead.
+    if (address >= 0xe0000000u && address < 0xfffff000u)
+        address = 0xa0001000u + (address - 0xe0000000u);
+#endif
+    return base + address;
+}
+inline const uint8_t* PPCGuestPointer(const uint8_t* base, uint32_t address) {
+    return PPCGuestPointer(const_cast<uint8_t*>(base), address);
+}
 inline void PPCTraceInvalidGuestLoad(uint32_t address, unsigned width) {
     static std::atomic<uint32_t> count{};
     if (count.fetch_add(1, std::memory_order_relaxed) < 32)
@@ -98,19 +111,19 @@ inline void PPCTraceInvalidGuestLoad(uint32_t address, unsigned width) {
 }
 inline uint8_t PPCLoadU8(uint8_t* base, uint32_t address) {
     if (PPCIsInvalidGuestAddress(address)) { PPCTraceInvalidGuestLoad(address, 1); return 0; }
-    return PPCIsDynamicMmio(address) ? uint8_t(0) : *(volatile uint8_t*)(base + address);
+    return PPCIsDynamicMmio(address) ? uint8_t(0) : *(volatile uint8_t*)PPCGuestPointer(base, address);
 }
 inline uint16_t PPCLoadU16(uint8_t* base, uint32_t address) {
     if (PPCIsInvalidGuestAddress(address)) { PPCTraceInvalidGuestLoad(address, 2); return 0; }
-    return PPCIsDynamicMmio(address) ? uint16_t(0) : __builtin_bswap16(*(volatile uint16_t*)(base + address));
+    return PPCIsDynamicMmio(address) ? uint16_t(0) : __builtin_bswap16(*(volatile uint16_t*)PPCGuestPointer(base, address));
 }
 inline uint32_t PPCLoadU32(uint8_t* base, uint32_t address) {
     if (PPCIsInvalidGuestAddress(address)) { PPCTraceInvalidGuestLoad(address, 4); return 0; }
-    return PPCIsDynamicMmio(address) ? 0u : __builtin_bswap32(*(volatile uint32_t*)(base + address));
+    return PPCIsDynamicMmio(address) ? 0u : __builtin_bswap32(*(volatile uint32_t*)PPCGuestPointer(base, address));
 }
 inline uint64_t PPCLoadU64(uint8_t* base, uint32_t address) {
     if (PPCIsInvalidGuestAddress(address)) { PPCTraceInvalidGuestLoad(address, 8); return 0; }
-    return PPCIsDynamicMmio(address) ? 0ull : __builtin_bswap64(*(volatile uint64_t*)(base + address));
+    return PPCIsDynamicMmio(address) ? 0ull : __builtin_bswap64(*(volatile uint64_t*)PPCGuestPointer(base, address));
 }
 #ifndef PPC_LOAD_U8
 #define PPC_LOAD_U8(x) PPCLoadU8(base, uint32_t(x))
@@ -127,11 +140,11 @@ inline uint64_t PPCLoadU64(uint8_t* base, uint32_t address) {
 
 inline void PPCStoreU32(uint8_t* base, uint32_t address, uint32_t value) {
     if (!PPCIsInvalidGuestAddress(address) && !PPCIsDynamicMmio(address))
-        *(volatile uint32_t*)(base + address) = __builtin_bswap32(value);
+        *(volatile uint32_t*)PPCGuestPointer(base, address) = __builtin_bswap32(value);
 }
 inline void PPCStoreU64(uint8_t* base, uint32_t address, uint64_t value) {
     if (!PPCIsInvalidGuestAddress(address) && !PPCIsDynamicMmio(address))
-        *(volatile uint64_t*)(base + address) = __builtin_bswap64(value);
+        *(volatile uint64_t*)PPCGuestPointer(base, address) = __builtin_bswap64(value);
 }
 #ifndef PPC_STORE_U32
 #define PPC_STORE_U32(x, y) PPCStoreU32(base, uint32_t(x), uint32_t(y))
@@ -159,11 +172,11 @@ inline void PPCStoreU64(uint8_t* base, uint32_t address, uint64_t value) {
 #endif
 
 #ifndef PPC_STORE_U8
-#define PPC_STORE_U8(x, y) do { if (!PPCIsDynamicMmio(uint32_t(x))) *(volatile uint8_t*)(base + (x)) = (y); } while (0)
+#define PPC_STORE_U8(x, y) do { if (!PPCIsDynamicMmio(uint32_t(x))) *(volatile uint8_t*)PPCGuestPointer(base, uint32_t(x)) = (y); } while (0)
 #endif
 
 #ifndef PPC_STORE_U16
-#define PPC_STORE_U16(x, y) do { if (!PPCIsDynamicMmio(uint32_t(x))) *(volatile uint16_t*)(base + (x)) = __builtin_bswap16(y); } while (0)
+#define PPC_STORE_U16(x, y) do { if (!PPCIsDynamicMmio(uint32_t(x))) *(volatile uint16_t*)PPCGuestPointer(base, uint32_t(x)) = __builtin_bswap16(y); } while (0)
 #endif
 
 #ifndef PPC_STORE_U32
@@ -202,7 +215,14 @@ inline void PPCStoreU64(uint8_t* base, uint32_t address, uint64_t value) {
 #ifndef PPC_CALL_INDIRECT_FUNC
 // A missing target is a translation/runtime failure, never a successful call.
 inline void PPCSafeIndirect(struct PPCContext& __restrict ctx, uint8_t* base, uint32_t guest);
+#if defined(DARK_MAC_GUEST_THREAD_TRACE_HOOK) && DARK_MAC_GUEST_THREAD_TRACE_HOOK && defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+extern "C" bool DarkMacGuestThreadDispatchTraceEnabled;
+extern "C" void DarkMacTraceGuestThreadDispatch(const struct PPCContext*, uint32_t) noexcept;
+inline void PPCSafeIndirectGuestTrace(struct PPCContext& __restrict ctx, uint8_t* base, uint32_t guest);
+#define PPC_CALL_INDIRECT_FUNC(x) PPCSafeIndirectGuestTrace(ctx, base, (uint32_t)(x))
+#else
 #define PPC_CALL_INDIRECT_FUNC(x) PPCSafeIndirect(ctx, base, (uint32_t)(x))
+#endif
 #endif
 
 [[noreturn]] void PPCRecompFailure(const struct PPCContext& ctx, uint32_t address, const char* reason);
@@ -313,10 +333,9 @@ struct PPCFPSCRRegister
 {
     uint32_t csr;
 
-    static constexpr size_t HostToGuest[] = { PPC_ROUND_NEAREST, PPC_ROUND_DOWN, PPC_ROUND_UP, PPC_ROUND_TOWARD_ZERO };
-
     // simde does not handle denormal flags, so we need to implement per-arch.
 #if defined(__x86_64__) || defined(_M_X64)
+    static constexpr size_t HostToGuest[] = { PPC_ROUND_NEAREST, PPC_ROUND_DOWN, PPC_ROUND_UP, PPC_ROUND_TOWARD_ZERO };
     static constexpr size_t RoundShift = 13;
     static constexpr size_t RoundMask = SIMDE_MM_ROUND_MASK;
     static constexpr size_t FlushMask = SIMDE_MM_FLUSH_ZERO_MASK | _MM_DENORMALS_ZERO_MASK;
@@ -332,12 +351,14 @@ struct PPCFPSCRRegister
         simde_mm_setcsr(csr);
     }
 #elif defined(__aarch64__) || defined(_M_ARM64)
+    // ARM encodes +infinity before -infinity; MXCSR uses the reverse order.
+    static constexpr size_t HostToGuest[] = { PPC_ROUND_NEAREST, PPC_ROUND_UP, PPC_ROUND_DOWN, PPC_ROUND_TOWARD_ZERO };
     // RMode
     static constexpr size_t RoundShift = 22;
     static constexpr size_t RoundMask = 3 << RoundShift;
     // FZ and FZ16
     static constexpr size_t FlushMask = (1 << 19) | (1 << 24);
-    // Nearest, Zero, -Infinity, -Infinity
+    // Nearest, Zero, +Infinity, -Infinity
     static constexpr size_t GuestToHost[] = { 0 << RoundShift, 3 << RoundShift, 1 << RoundShift, 2 << RoundShift };
 
     inline uint32_t getcsr() noexcept
@@ -349,7 +370,7 @@ struct PPCFPSCRRegister
 
     inline void setcsr(uint32_t csr) noexcept
     {
-        __asm__ __volatile__("msr fpcr, %0" : : "r"(csr));
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(uint64_t(csr)));
     }
 #else
 #   error "Missing implementation for FPSCR."
@@ -655,6 +676,24 @@ inline void PPCSafeIndirect(struct PPCContext& __restrict ctx, uint8_t* base, ui
     }
     PPC_RECOMP_FAILURE(ctx, guest, "missing or invalid indirect function target");
 }
+
+#if defined(DARK_MAC_GUEST_THREAD_TRACE_HOOK) && DARK_MAC_GUEST_THREAD_TRACE_HOOK && defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+// A separate name avoids changing the shared external inline definition above
+// when the private diagnostic compile definition is absent in native/tests.
+inline void PPCSafeIndirectGuestTrace(struct PPCContext& __restrict ctx, uint8_t* base, uint32_t guest) {
+    if ((guest & 3) == 0 && guest >= PPC_CODE_BASE && guest < (PPC_CODE_BASE + PPC_CODE_SIZE)) {
+        PPCFunc* f = PPC_LOOKUP_FUNC(base, guest);
+        if (f) {
+            if (DarkMacGuestThreadDispatchTraceEnabled &&
+                (ctx.lr == 0x821FBB58 || ctx.lr == 0x821FBB6C || ctx.lr == 0x821FBB80))
+                DarkMacTraceGuestThreadDispatch(&ctx, guest);
+            f(ctx, base);
+            return;
+        }
+    }
+    PPC_RECOMP_FAILURE(ctx, guest, "missing or invalid indirect function target");
+}
+#endif
 
 inline uint8_t VectorMaskL[] =
 {

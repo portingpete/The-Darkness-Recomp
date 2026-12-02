@@ -95,7 +95,7 @@ const Destination* destinationFor(std::string_view id) {
 bool mapped(uint8_t* base, uint32_t address, size_t bytes, bool writable = false) {
     if (!memory || base != memory->base() || !address || !bytes ||
         uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
-    auto* cursor = base + address;
+    auto* cursor = PPCGuestPointer(base, uint32_t(address));
     const auto* end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
@@ -228,7 +228,7 @@ bool loadDeveloperMission(PPCContext& ctx, uint8_t* base, uint32_t client,
         ~ReleaseReference() { call.r3.u64 = reference; sub_820C1100(call, base); }
     } release{call, base, reference};
     if (!console) { status = "The original campaign console is unavailable."; return false; }
-    std::memcpy(base + raw, script.c_str(), script.size() + 1);
+    std::memcpy(PPCGuestPointer(base, uint32_t(raw)), script.c_str(), script.size() + 1);
     call.r3.u64 = string; call.r4.u64 = raw;
     sub_821F86A8(call, base); // Original CStr owns its allocated backing.
     struct ReleaseString {

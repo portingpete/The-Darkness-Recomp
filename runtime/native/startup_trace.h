@@ -1,5 +1,5 @@
 #pragma once
-#include <Windows.h>
+#include <windows.h>
 #include <cstdio>
 
 namespace DarkRecomp::Native::StartupTrace {

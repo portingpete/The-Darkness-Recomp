@@ -12,6 +12,9 @@
 #include <thread>
 #include <vector>
 #include "ppc_context.h"
+#if defined(__APPLE__)
+#include <intrin.h>
+#endif
 #include "native_menu_assets.h"
 #include "developer_weapon_assets.h"
 #include "user_data_paths.h"
@@ -94,7 +97,7 @@ private:
     UserDataPaths userDataPaths_;
     NativeMenuAssets nativeMenuAssets_;
     std::shared_ptr<const VideoModPack> videoMods_;
-    std::atomic<std::shared_ptr<const DeveloperWeaponAssets>> developerWeaponAssets_;
+    std::shared_ptr<const DeveloperWeaponAssets> developerWeaponAssets_;
     uint32_t headerSize_ = 0;
     std::vector<uint8_t> tlsInitial_;
     std::map<uint32_t, uint32_t> allocations_;

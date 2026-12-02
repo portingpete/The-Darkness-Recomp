@@ -29,7 +29,7 @@ constexpr std::array<uint32_t, 2> kAncientNames{0x82062D00, 0x82062D14};
 bool mapped(uint8_t* base, uint32_t address, size_t bytes, bool writable) {
     if (!memory || base != memory->base() || !address || !bytes ||
         uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
-    auto* cursor = base + address;
+    auto* cursor = PPCGuestPointer(base, uint32_t(address));
     const auto* end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};

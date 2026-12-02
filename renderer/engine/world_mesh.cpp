@@ -1,4 +1,5 @@
 #include "world_mesh.h"
+#include "world_draw_capture.h"
 #include "engine_performance.h"
 #include "scene_work.h"
 #include "engine_world_fragment_bindings.generated.h"
@@ -6,13 +7,22 @@
 #include <atomic>
 #include <bit>
 #include <cfloat>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#if !defined(__APPLE__)
 #include <intrin.h>
+#endif
+#if defined(__APPLE__)
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <x86/ssse3.h>
+#else
 #include <tmmintrin.h>
+#endif
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -25,6 +35,68 @@ std::atomic<uint64_t> observed{}, captured{}, rejected{}, submitted[5]{};
 std::atomic<uint64_t> immediateCanonicalRecovered{}, immediateCanonicalRefused{};
 std::atomic<uint64_t> immediateCanonicalRecoveredTex1371{}, immediateCanonicalRecoveredTex1477{};
 std::atomic<unsigned> immediateCanonicalLog1371{}, immediateCanonicalLog1477{};
+std::atomic<uint64_t> immediateCacheHits{}, immediateCacheMisses{}, immediateCacheCollisions{}, immediateCacheOversize{};
+bool sparseWorldBankResetEnabled() noexcept {
+#if defined(__APPLE__)
+    static const bool enabled=[] {
+        const auto* value=std::getenv("DARK_MAC_SPARSE_WORLD_BANK_RESET");
+        return value && std::strcmp(value,"1")==0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+bool worldControlBlockCacheEnabled() noexcept {
+#if defined(__APPLE__)
+    static const bool enabled=[] {
+        const auto* value=std::getenv("DARK_MAC_WORLD_CONTROL_BLOCK_CACHE");
+        return value && std::strcmp(value,"1")==0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+bool missingTextureTraceEnabled() noexcept {
+#if defined(__APPLE__)
+    static const bool enabled=[] {
+        const auto* value=std::getenv("DARK_MAC_TRACE_MISSING_TEXTURE");
+        return value && std::strcmp(value,"1")==0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+WorldControlBlock::Cache* processWorldControlBlockCache() noexcept {
+    // Allocate before taking ownership of a raw pooled draw. Workers and weak
+    // owners may outlive their originating threads and ordinary teardown.
+    static auto* cache=new(std::nothrow) WorldControlBlock::Cache;
+    return cache;
+}
+struct WorldBankWrites {
+    std::array<uint64_t,4> vertex{};
+    unsigned fragmentPrefix=0;
+    bool publicMutable=false;
+    void markVertex(unsigned first,unsigned count) noexcept {
+        // Call only after the same overflow-safe bounds used by the copy.
+        while(count) {
+            const unsigned bit=first%64,n=(std::min)(count,64-bit);
+            vertex[first/64]|=n==64?UINT64_MAX:((uint64_t(1)<<n)-1)<<bit;
+            first+=n;count-=n;
+        }
+    }
+    void markAll() noexcept {vertex.fill(UINT64_MAX);fragmentPrefix=64;}
+};
+// Every pool entry has this exact allocation type. Aliasing shared_ptrs expose
+// its member without a downcast or recovering the owner from a member address.
+struct PooledWorldDraw {WorldDraw draw;WorldBankWrites writes;};
+WorldBankResetPerformance& bankResetThreadCounters() noexcept {
+    // Invoked only under the enabled policy. No cross-thread counter reads.
+    static thread_local WorldBankResetPerformance counters{true};
+    return counters;
+}
 uint32_t word(const uint8_t* p) { return uint32_t(p[0])<<24 | uint32_t(p[1])<<16 | uint32_t(p[2])<<8 | p[3]; }
 uint16_t half(const uint8_t* p) { return uint16_t(uint16_t(p[0])<<8 | p[1]); }
 unsigned worldDescriptorKeyMismatch(const EngineVertexBindingSnapshot& binding) noexcept {
@@ -41,7 +113,7 @@ unsigned worldDescriptorKeyMismatch(const EngineVertexBindingSnapshot& binding) 
 // Large immediate index lists are already owned before conversion. Keep this
 // work outside the tiny capture path, using only SSE2 integer operations.
 // Return the first invalid position, or count when every index is in range.
-__declspec(noinline) uint32_t convertImmediateIndices(uint16_t* indices,uint32_t count,uint32_t vertexCount) {
+__attribute__((noinline)) uint32_t convertImmediateIndices(uint16_t* indices,uint32_t count,uint32_t vertexCount) {
     auto* bytes=reinterpret_cast<uint8_t*>(indices);
     if(!vertexCount) {indices[0]=half(bytes);return 0;}
     const auto sign=_mm_set1_epi16(-32768);
@@ -65,7 +137,10 @@ __declspec(noinline) uint32_t convertImmediateIndices(uint16_t* indices,uint32_t
 }
 bool finite(const EngineVector& v) { return std::all_of(v.begin(),v.end(),[](float x){return std::isfinite(x);}); }
 bool supportedMode(uint8_t m) { return m==0 || m==1 || m==4 || m==7 || m==8 || m==9 || m==10 || m==11 || m==13 || m==16 || m==17 || m==18 || m==20 || m==22 || m==23 || m==24; }
-__attribute__((target("ssse3"))) bool copyFiniteVectorsSimd(const uint8_t* source,EngineVector* output,unsigned count) {
+#if !defined(__APPLE__)
+__attribute__((target("ssse3")))
+#endif
+bool copyFiniteVectorsSimd(const uint8_t* source,EngineVector* output,unsigned count) {
     const auto endian=_mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
     const auto absolute=_mm_set1_epi32(0x7FFFFFFF),maximum=_mm_set1_epi32(0x7F7FFFFF);
     for(unsigned i=0;i<count;++i) {
@@ -76,7 +151,11 @@ __attribute__((target("ssse3"))) bool copyFiniteVectorsSimd(const uint8_t* sourc
     return true;
 }
 bool copyFiniteVectors(const uint8_t* source,EngineVector* output,unsigned count) {
+#if defined(__APPLE__)
+    constexpr bool ssse3=true; // SIMDe maps byte shuffles to native ARM NEON.
+#else
     static const bool ssse3=[] {int cpu[4]{};__cpuid(cpu,1);return (cpu[2]&(1<<9))!=0;}();
+#endif
     if(ssse3)return copyFiniteVectorsSimd(source,output,count);
     for(unsigned i=0;i<count;++i) {
         for(unsigned lane=0;lane<4;++lane)output[i][lane]=std::bit_cast<float>(word(source+i*16+lane*4));
@@ -90,14 +169,14 @@ bool copyFiniteVectors(const uint8_t* source,EngineVector* output,unsigned count
 // Resource references and partial banks are cleared before recycling. The
 // releasing thread prepares the next capture without extending engine work.
 struct alignas(64) LocalWorldDrawPool {
-    std::array<WorldDraw*,32> draws{};
+    std::array<PooledWorldDraw*,32> draws{};
     size_t size=0;
-    WorldDraw* take();
-    void put(WorldDraw* draw);
+    PooledWorldDraw* take();
+    void put(PooledWorldDraw* draw);
 };
 struct WorldDrawPool {
     std::mutex mutex;
-    std::array<WorldDraw*,4096> draws{};
+    std::array<PooledWorldDraw*,4096> draws{};
     size_t size=0;
     // A fixed process-wide bound, including after short-lived threads exit.
     // The first eight threads each own one reserve permanently; additional
@@ -111,7 +190,7 @@ WorldDrawPool& sharedWorldDrawPool() {
     static auto* pool=new WorldDrawPool;
     return *pool;
 }
-WorldDraw* LocalWorldDrawPool::take() {
+PooledWorldDraw* LocalWorldDrawPool::take() {
     if(!size) {
         auto& shared=sharedWorldDrawPool();
         std::lock_guard lock(shared.mutex);
@@ -119,10 +198,10 @@ WorldDraw* LocalWorldDrawPool::take() {
     }
     return size?draws[--size]:nullptr;
 }
-void LocalWorldDrawPool::put(WorldDraw* draw) {
+void LocalWorldDrawPool::put(PooledWorldDraw* draw) {
     if(size==draws.size()) {
         auto& shared=sharedWorldDrawPool();
-        std::array<WorldDraw*,32> excess{};size_t excessSize=0;
+        std::array<PooledWorldDraw*,32> excess{};size_t excessSize=0;
         {
             std::lock_guard lock(shared.mutex);
             while(size) {
@@ -148,13 +227,42 @@ LocalWorldDrawPool* localWorldDrawPool() {
     }();
     return reserve;
 }
-void resetPartialWorldDraw(WorldDraw* raw) noexcept {
+void resetPartialWorldDraw(PooledWorldDraw* owner,bool retiring) noexcept {
+    auto* raw=&owner->draw;
+    raw->textureCaptureTrace.reset();
     // Fully overwritten fields need no clearing. Reset partial banks before
     // publishing an empty object to the pool, after its last owner retires.
     // Normal queued draws retire on the rendering thread; rejected captures
     // follow the same reset path on their producer.
-    std::memset(raw->constants.vectors.data(), 0, sizeof(raw->constants.vectors));
-    std::memset(raw->fragmentConstants.data(), 0, sizeof(raw->fragmentConstants));
+    if(sparseWorldBankResetEnabled()) {
+        unsigned rows=0,runFirst=0,runEnd=0;
+        auto flush=[&] {
+            if(runFirst!=runEnd)std::memset(raw->constants.vectors.data()+runFirst,0,(runEnd-runFirst)*sizeof(EngineVector));
+        };
+        for(unsigned word=0;word<4;++word) {
+            auto bits=owner->writes.vertex[word];
+            while(bits) {
+                const unsigned first=std::countr_zero(bits),count=std::countr_one(bits>>first);
+                const unsigned row=word*64+first;
+                if(row!=runEnd) {flush();runFirst=row;}
+                runEnd=row+count;rows+=count;
+                bits&=count==64?0:~(((uint64_t(1)<<count)-1)<<first);
+            }
+        }
+        flush();
+        const unsigned fragment=owner->writes.fragmentPrefix;
+        if(fragment)std::memset(raw->fragmentConstants.data(),0,fragment*sizeof(EngineVector));
+        if(retiring) {
+            auto& counters=bankResetThreadCounters();
+            ++(rows==256 && fragment==64?counters.fullResets:counters.sparseResets);
+            counters.vertexRowsCleared+=rows;counters.fragmentRowsCleared+=fragment;
+            if(owner->writes.publicMutable)++counters.publicMutableFallbacks;
+        }
+        owner->writes={};
+    } else {
+        std::memset(raw->constants.vectors.data(), 0, sizeof(raw->constants.vectors));
+        std::memset(raw->fragmentConstants.data(), 0, sizeof(raw->fragmentConstants));
+    }
     std::memset(raw->textureObjects.data(), 0, sizeof(raw->textureObjects));
     raw->textureIds.fill(0);
     raw->samplers.fill(WorldSampler{});
@@ -163,8 +271,9 @@ void resetPartialWorldDraw(WorldDraw* raw) noexcept {
     raw->promptContext = PromptRenderContext::Menu;
     raw->subtitle = false;
 }
-void recycleWorldDraw(WorldDraw* raw) noexcept {
-    if(!raw) return;
+void recycleWorldDraw(PooledWorldDraw* owner) noexcept {
+    if(!owner) return;
+    auto* raw=&owner->draw;
     try {
         // Release shared ownership promptly so textures/geometry can evict.
         // String clear retains capacity for the next fragment name.
@@ -172,16 +281,18 @@ void recycleWorldDraw(WorldDraw* raw) noexcept {
         raw->geometry.vertices.reset();
         raw->geometry.indices.reset();
         for(auto& texture : raw->textures) texture.reset();
-        resetPartialWorldDraw(raw);
-        if(auto* local=localWorldDrawPool()) {local->put(raw);return;}
+        resetPartialWorldDraw(owner,true);
+        if(auto* local=localWorldDrawPool()) {local->put(owner);return;}
         auto& shared=sharedWorldDrawPool();
         std::lock_guard lock(shared.mutex);
-        if(shared.size<shared.draws.size()) {shared.draws[shared.size++]=raw;return;}
+        if(shared.size<shared.draws.size()) {shared.draws[shared.size++]=owner;return;}
     } catch (...) {}
-    delete raw;
+    delete owner;
 }
-std::shared_ptr<WorldDraw> acquireWorldDraw() {
-    WorldDraw* raw = nullptr;
+std::shared_ptr<PooledWorldDraw> acquireWorldDraw() {
+    // A failed cache initialization preserves the original allocator path.
+    auto* controlCache=worldControlBlockCacheEnabled()?processWorldControlBlockCache():nullptr;
+    PooledWorldDraw* raw = nullptr;
     if(auto* local=localWorldDrawPool())raw=local->take();
     else {
         auto& shared=sharedWorldDrawPool();
@@ -189,10 +300,13 @@ std::shared_ptr<WorldDraw> acquireWorldDraw() {
         if(shared.size)raw=shared.draws[--shared.size];
     }
     if(!raw) {
-        raw = new WorldDraw();
-        resetPartialWorldDraw(raw);
+        raw = new PooledWorldDraw();
+        resetPartialWorldDraw(raw,false);
     }
-    return std::shared_ptr<WorldDraw>(raw, recycleWorldDraw);
+    if(controlCache)
+        return std::shared_ptr<PooledWorldDraw>(raw,recycleWorldDraw,
+            WorldControlBlock::Allocator<PooledWorldDraw>{controlCache});
+    return std::shared_ptr<PooledWorldDraw>(raw, recycleWorldDraw);
 }
 // Task-59 private failure detail: mirror decodeWorldVertices' format walk to
 // locate the first nonfinite lane without changing the decoder itself. Only
@@ -283,11 +397,23 @@ std::shared_ptr<const StoredGeometry> retainImmediate(std::shared_ptr<StoredGeom
         bytes(&value->vertexCount,sizeof(value->vertexCount));bytes(&value->stride,sizeof(value->stride));
         bytes(value->formats.data(),value->formats.size());
         bytes(value->vertices.data(),value->vertices.size());bytes(value->indices.data(),value->indices.size()*2);
+        // Avalanche before selecting the low nine bucket bits. The wordwise
+        // xor/multiply above cannot move upper-byte differences down into
+        // those bits; big-endian float mantissas otherwise collide constantly.
+        hash^=hash>>33;hash*=0xff51afd7ed558ccdull;
+        hash^=hash>>33;hash*=0xc4ceb9fe1a85ec53ull;
+        hash^=hash>>33;
         slot=&cache[hash%cache.size()];
         if(*slot && (*slot)->vertexCount==value->vertexCount && (*slot)->stride==value->stride &&
-           (*slot)->formats==value->formats && (*slot)->vertices==value->vertices && (*slot)->indices==value->indices)
+           (*slot)->formats==value->formats && (*slot)->vertices==value->vertices && (*slot)->indices==value->indices) {
+            immediateCacheHits.fetch_add(1,std::memory_order_relaxed);
             return *slot;
+        }
+        if(*slot)immediateCacheCollisions.fetch_add(1,std::memory_order_relaxed);
+    } else {
+        immediateCacheOversize.fetch_add(1,std::memory_order_relaxed);
     }
+    immediateCacheMisses.fetch_add(1,std::memory_order_relaxed);
     if(value->vertexCount) {
         if(!validateWorldVertices(*value)) {
             if(reason) {
@@ -310,6 +436,17 @@ std::shared_ptr<const StoredGeometry> retainImmediate(std::shared_ptr<StoredGeom
     if(slot)*slot=value;
     return value;
 }
+}
+
+ImmediateGeometryCachePerformance immediateGeometryCachePerformance() noexcept {
+    return {immediateCacheHits.load(std::memory_order_relaxed),immediateCacheMisses.load(std::memory_order_relaxed),
+            immediateCacheCollisions.load(std::memory_order_relaxed),immediateCacheOversize.load(std::memory_order_relaxed)};
+}
+void printImmediateGeometryCachePerformance() {
+    const auto s=immediateGeometryCachePerformance();
+    std::fprintf(stderr,"[ImmediateGeometryCache] hits=%llu misses=%llu collisions=%llu oversize=%llu\n",
+        static_cast<unsigned long long>(s.hits),static_cast<unsigned long long>(s.misses),
+        static_cast<unsigned long long>(s.collisions),static_cast<unsigned long long>(s.oversize));
 }
 
 namespace {
@@ -620,7 +757,7 @@ WorldVertexOptions worldVertexOptions(const EngineVertexDescriptor& d) noexcept 
 // Internal callers own a fresh, unpublished result, so fill it directly.
 // The public wrapper below still leaves caller output unchanged on failure.
 static bool prepareWorldVertexProgramInto(const EngineVertexBindingSnapshot& b, WorldVertexOptions& o,
-                                          WorldVertexConstants& c) noexcept {
+                                          WorldVertexConstants& c,WorldBankWrites* writes=nullptr) noexcept {
     const auto& d=b.descriptor;
     auto reject=[&](const char* reason,unsigned first,unsigned count,unsigned vector=UINT32_MAX,unsigned lane=0,uint32_t bits=0) {
         static std::atomic<unsigned> reports{};
@@ -636,6 +773,8 @@ static bool prepareWorldVertexProgramInto(const EngineVertexBindingSnapshot& b, 
     c.references[0]={d.palette,d.positionConversion,d.color,0};
     auto take=[&](unsigned first,unsigned count) {
         if (first>=256 || count>256-first) return reject("constant-range",first,count);
+        // A rejected finite copy may already have stored earlier vectors.
+        if(writes)writes->markVertex(first,count);
         if(copyFiniteVectors(b.constantBytes.data()+first*16,c.vectors.data()+first,count))return true;
         // Only inspect individual lanes after an existing validation failure.
         // Successful draws retain the same conversion and validation work.
@@ -919,7 +1058,10 @@ static bool snapshotWorldTargets(uint8_t* base,uint32_t device,WorldSurfaceTarge
     }
     output=result;return true;
 }
-static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,WorldDraw& result) noexcept {
+static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,WorldDraw& result,
+                                  WorldBankWrites* writes=nullptr) noexcept {
+    result.textureCaptureTrace.reset();
+    result.capturedUnsupportedSamplerMask=0;
     result.promptContext = currentPromptRenderContext();
     result.subtitle = currentSubtitleRenderContext();
     ++observed;
@@ -934,7 +1076,7 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
     try {
         if (!geometry || !geometry.vertexBindings || !geometry.vertexBindings->deviceAddress ||
             uint64_t(geometry.vertexBindings->deviceAddress)+12600>0x100000000ull) return fail(1);
-        if (!prepareWorldVertexProgramInto(*geometry.vertexBindings,result.options,result.constants)) {
+        if (!prepareWorldVertexProgramInto(*geometry.vertexBindings,result.options,result.constants,writes)) {
             // Strict full-palette validation failed. Retry once with a
             // geometry-aware proof that only proven-unread rows may be
             // sanitized; publish only when every actual read is finite.
@@ -951,8 +1093,15 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
                 }
                 return fail(2);
             }
+            if(writes)writes->markVertex(0,256); // The fallback assigns the complete bank, including holes.
             result.options=fallbackOptions;result.constants=fallbackConstants;
         }
+#if defined(__APPLE__)
+        // Vertex preparation used owned data above. Keep this lease confined
+        // to the bounded guest-state snapshot, before any queue publication.
+        // Per-read protection/alias validation and stability rereads remain.
+        DarkMacGuestMemoryReadLease readLease(DarkMacBatchGuestReadsEnabled(), DarkMacGuestReadSpanCacheEnabled());
+#endif
         std::array<uint8_t,20> program; std::array<uint8_t,24> viewport;
         if (!copyRenderMemory(base,context+16896,result.attributes.data(),160) ||
             !copyRenderMemory(base,context+17152,viewport.data(),24) ||
@@ -980,6 +1129,7 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
             // copy, not the GUI's mutable program parameter allocation.
             // Exactly the copied count vectors are consumed; count0 reads none.
             if (count && !copyRenderMemory(base,geometry.vertexBindings->deviceAddress+6016,env.data(),count*16)) return fail(7);
+            if(writes)writes->fragmentPrefix=(std::max)(writes->fragmentPrefix,count);
             for (unsigned v=0;v<count;++v) {
                 for (unsigned l=0;l<4;++l) result.fragmentConstants[v][l]=std::bit_cast<float>(word(env.data()+v*16+l*4));
                 // These are shader data, not host indices or extents. The
@@ -1004,10 +1154,19 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
             result.fragmentName=programs[stages];
             std::array<uint8_t,16> env{};
             if(stages && !copyRenderMemory(base,geometry.vertexBindings->deviceAddress+6016,env.data(),16)) return fail(10);
+            if(writes)writes->fragmentPrefix=(std::max)(writes->fragmentPrefix,1u);
             for(unsigned lane=0;lane<4;++lane)result.fragmentConstants[0][lane]=std::bit_cast<float>(word(env.data()+lane*4));
             if(!finite(result.fragmentConstants[0])) return fail(10);
         }
         result.textureMask=result.material==WorldMaterial::depth?0:worldFragmentTextureMask(result.fragmentName,result.fragmentFlags);
+        std::shared_ptr<WorldTextureCaptureTrace> textureTrace;
+        if(missingTextureTraceEnabled() && result.fragmentName=="XREngine_ShadowProj") {
+            // Tracing allocation failure cannot reject or alter the captured
+            // draw. Only this existing failing shader needs producer history.
+            const int savedError=errno;
+            try {textureTrace=std::make_shared<WorldTextureCaptureTrace>();} catch(...) {}
+            errno=savedError;
+        }
         // Depth/motion and texture-free fragments cannot consume a sampler or
         // image. Other passes retain every source-declared slot, even if D3D
         // subsequently optimizes an unused fetch out of this permutation.
@@ -1032,11 +1191,23 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
                 for(unsigned w=0;w<6;++w)state[w]=word(samplerBytes.data()+s*24+w*4);
                 auto& sampler=result.samplers[s];sampler=decodeWorldSampler(state);
                 const auto object=word(boundObjects.data()+s*4);
+                auto trace=[&](WorldTextureCaptureStatus status,const WorldTexture* descriptor=nullptr) noexcept {
+                    if(!textureTrace)return;
+                    auto& out=textureTrace->slots[s];out.status=status;out.completedBoundObject=object;
+                    if(descriptor) {
+                        out.descriptorKnown=true;
+                        out.object=descriptor->object;out.storage=descriptor->storage;
+                        out.width=descriptor->width;out.height=descriptor->height;out.format=descriptor->format;
+                        out.faces=descriptor->faces;out.mipLevels=descriptor->mipLevels;
+                        out.firstMip=descriptor->firstMip;out.exponent=descriptor->exponent;
+                    }
+                };
                 // Unbinding deliberately leaves the old fetch words in the
                 // original device. A null object must never revive that image.
-                if(!object)continue;
+                if(!object) {trace(WorldTextureCaptureStatus::boundObjectNull);continue;}
+                if(!sampler.valid)result.capturedUnsupportedSamplerMask|=uint16_t(1u<<s);
                 WorldTexture texture;
-                if(!snapshotWorldTexture(base,object,texture))continue;
+                if(!snapshotWorldTexture(base,object,texture)) {trace(WorldTextureCaptureStatus::snapshotFailed);continue;}
                 static const bool probe=[] {
                     const auto* value=std::getenv("DARK_OW_PROBE");
                     return value && std::strcmp(value,"1")==0;
@@ -1083,7 +1254,8 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
                     if(requested==object && (flags&0x10000000)) {
                         const float fade=std::bit_cast<float>(word(resource.data()+176));
                         const int32_t pending=int32_t(word(resource.data()+180));
-                        if(!std::isfinite(fade) || (fade>0 && (pending<0 || uint32_t(pending)>=texture.mipLevels)))continue;
+                        if(!std::isfinite(fade) || (fade>0 && (pending<0 || uint32_t(pending)>=texture.mipLevels)))
+                            {trace(WorldTextureCaptureStatus::uploadPrefixInvalid,&texture);continue;}
                         // 82257450 publishes the skipped prefix. 82257010
                         // clears the integer when complete, even during fade.
                         texture.firstMip=fade>0?uint32_t(pending):0;
@@ -1093,7 +1265,8 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
                            !copyRenderMemory(base,table+(id+1)*4,currentPointer.data(),4) || currentPointer!=pointer ||
                            word(after.data()+selected)!=word(resource.data()+selected) ||
                            word(after.data()+selected+76)!=external ||
-                           std::memcmp(after.data()+172,resource.data()+172,12))continue;
+                           std::memcmp(after.data()+172,resource.data()+172,12))
+                            {trace(WorldTextureCaptureStatus::uploadPrefixUnstable,&texture);continue;}
                     } else if(requested!=object) {
                         // Keep evidence available during late gameplay without
                         // printing every material pass or exhausting a boot quota.
@@ -1107,15 +1280,18 @@ static bool snapshotWorldDrawInto(uint8_t* base,const StoredDraw& geometry,World
                         }
                     }
                 }
-                if(texture.firstMip>=texture.mipLevels)continue;
+                if(texture.firstMip>=texture.mipLevels) {trace(WorldTextureCaptureStatus::firstMipInvalid,&texture);continue;}
                 std::array<uint8_t,4> currentObject;std::array<uint8_t,24> currentSampler;
                 if(!copyRenderMemory(base,device+12536+s*4,currentObject.data(),currentObject.size()) ||
                    word(currentObject.data())!=object ||
                    !copyRenderMemory(base,device+1152+s*24,currentSampler.data(),currentSampler.size()) ||
-                   std::memcmp(currentSampler.data(),samplerBytes.data()+s*24,currentSampler.size()))continue;
+                   std::memcmp(currentSampler.data(),samplerBytes.data()+s*24,currentSampler.size()))
+                    {trace(WorldTextureCaptureStatus::bindingUnstable,&texture);continue;}
                 result.textureObjects[s]=texture;
+                trace(WorldTextureCaptureStatus::published,&texture);
             }
         }
+        result.textureCaptureTrace=std::move(textureTrace);
         ++captured;return true;
     } catch (...) {return fail(12);}
 }
@@ -1127,26 +1303,96 @@ bool snapshotWorldDraw(uint8_t* base,const StoredDraw& geometry,WorldDraw& outpu
 }
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,const StoredDraw& geometry) noexcept {
     try {
-        auto result=acquireWorldDraw();
-        if(snapshotWorldDrawInto(base,geometry,*result)) {
-            result->geometry={geometry.vertices,geometry.indices,geometry.firstIndex,geometry.indexCount};
-            return result;
+        auto owner=acquireWorldDraw();
+        if(snapshotWorldDrawInto(base,geometry,owner->draw,sparseWorldBankResetEnabled()?&owner->writes:nullptr)) {
+            owner->draw.geometry={geometry.vertices,geometry.indices,geometry.firstIndex,geometry.indexCount};
+            // The public API deliberately permits arbitrary later mutation.
+            // Its last owner must clear every byte, including untracked poison.
+            if(sparseWorldBankResetEnabled()) {owner->writes.markAll();owner->writes.publicMutable=true;}
+            auto* draw=&owner->draw;
+            return std::shared_ptr<WorldDraw>(std::move(owner),draw);
         }
     }catch(...){}
     return {};
 }
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,StoredDraw&& geometry) noexcept {
     try {
-        auto result=acquireWorldDraw();
-        if(snapshotWorldDrawInto(base,geometry,*result)) {
+        auto owner=acquireWorldDraw();
+        if(snapshotWorldDrawInto(base,geometry,owner->draw,sparseWorldBankResetEnabled()?&owner->writes:nullptr)) {
             // Guest validation is complete. Failed captures retain the caller's
             // references; successful captures transfer their ownership once.
-            result->geometry={std::move(geometry.vertices),std::move(geometry.indices),
+            owner->draw.geometry={std::move(geometry.vertices),std::move(geometry.indices),
                               geometry.firstIndex,geometry.indexCount};
-            return result;
+            if(sparseWorldBankResetEnabled()) {owner->writes.markAll();owner->writes.publicMutable=true;}
+            auto* draw=&owner->draw;
+            return std::shared_ptr<WorldDraw>(std::move(owner),draw);
         }
     }catch(...){}
     return {};
+}
+CapturedWorldDraw captureWorldDrawForQueue(uint8_t* base,const StoredDraw& geometry) noexcept {
+    try {
+        auto owner=acquireWorldDraw();
+        if(snapshotWorldDrawInto(base,geometry,owner->draw,sparseWorldBankResetEnabled()?&owner->writes:nullptr)) {
+            owner->draw.geometry={geometry.vertices,geometry.indices,geometry.firstIndex,geometry.indexCount};
+            auto* draw=&owner->draw;
+            return CapturedWorldDraw(std::shared_ptr<WorldDraw>(std::move(owner),draw));
+        }
+    } catch(...) {}
+    return {};
+}
+CapturedWorldDraw captureWorldDrawForQueue(uint8_t* base,StoredDraw&& geometry) noexcept {
+    try {
+        auto owner=acquireWorldDraw();
+        if(snapshotWorldDrawInto(base,geometry,owner->draw,sparseWorldBankResetEnabled()?&owner->writes:nullptr)) {
+            owner->draw.geometry={std::move(geometry.vertices),std::move(geometry.indices),
+                                  geometry.firstIndex,geometry.indexCount};
+            auto* draw=&owner->draw;
+            return CapturedWorldDraw(std::shared_ptr<WorldDraw>(std::move(owner),draw));
+        }
+    } catch(...) {}
+    return {};
+}
+WorldBankResetPerformance worldBankResetPerformance() noexcept {
+    return sparseWorldBankResetEnabled()?bankResetThreadCounters():WorldBankResetPerformance{};
+}
+void printWorldBankResetPerformance() {
+    if(!sparseWorldBankResetEnabled())return;
+    const auto s=worldBankResetPerformance();
+    const auto resets=s.fullResets+s.sparseResets;
+    std::fprintf(stderr,"[WorldBankResetPerformance] scope=currentRetiringThread fullResets=%llu sparseResets=%llu "
+        "publicMutableFallbacks=%llu vertexRowsCleared=%llu fragmentRowsCleared=%llu referenceBytes=%llu actualClearedBytes=%llu\n",
+        static_cast<unsigned long long>(s.fullResets),static_cast<unsigned long long>(s.sparseResets),
+        static_cast<unsigned long long>(s.publicMutableFallbacks),static_cast<unsigned long long>(s.vertexRowsCleared),
+        static_cast<unsigned long long>(s.fragmentRowsCleared),static_cast<unsigned long long>(resets*5120),
+        static_cast<unsigned long long>((s.vertexRowsCleared+s.fragmentRowsCleared)*sizeof(EngineVector)));
+}
+WorldControlBlockCachePerformance worldControlBlockCachePerformance() noexcept {
+    WorldControlBlockCachePerformance result;
+    result.requested=worldControlBlockCacheEnabled();
+    if(!result.requested)return result;
+    auto* cache=processWorldControlBlockCache();
+    result.configured=cache!=nullptr;
+    if(cache)result.stats=cache->snapshot();
+    return result;
+}
+void printWorldControlBlockCachePerformance() {
+    const auto performance=worldControlBlockCachePerformance();
+    if(!performance.requested)return;
+    const auto& s=performance.stats;
+    const auto u=[](uint64_t value){return static_cast<unsigned long long>(value);};
+    std::fprintf(stderr,"[WorldControlBlockCachePerformance] scope=process requested=1 configured=%u known=%u "
+        "allocations=%llu hits=%llu misses=%llu upstreamAllocations=%llu upstreamFailures=%llu upstreamInFlight=%llu "
+        "deallocations=%llu returns=%llu overflowReturns=%llu unsupportedAllocations=%llu unsupportedDeallocations=%llu "
+        "liveBlocks=%llu peakLiveBlocks=%llu liveRequestedBytes=%llu cachedBlocks=%llu cachedRequestedBytes=%llu "
+        "peakCachedRequestedBytes=%llu registeredBlockBytes=%llu registeredBlockAlignment=%llu "
+        "capacityBlocks=%llu budgetRequestedBytes=%llu maxBlockBytes=%llu maxAlignment=%llu bookkeepingFailures=%llu\n",
+        unsigned(performance.configured),unsigned(s.snapshotKnown),u(s.allocations),u(s.hits),u(s.misses),
+        u(s.upstreamAllocations),u(s.upstreamFailures),u(s.upstreamInFlight),u(s.deallocations),u(s.returns),u(s.overflowReturns),
+        u(s.unsupportedAllocations),u(s.unsupportedDeallocations),u(s.liveBlocks),u(s.peakLiveBlocks),
+        u(s.liveRequestedBytes),u(s.cachedBlocks),u(s.cachedRequestedBytes),u(s.peakCachedRequestedBytes),
+        u(s.registeredBlockBytes),u(s.registeredBlockAlignment),u(s.capacityBlocks),u(s.budgetRequestedBytes),
+        u(s.maxBlockBytes),u(s.maxAlignment),u(s.bookkeepingFailures));
 }
 WorldSampler decodeWorldSampler(const std::array<uint32_t,6>& words) noexcept {
     WorldSampler result;
@@ -1235,5 +1481,6 @@ void printWorldCounters() {
     std::fprintf(stderr,"[EngineImmediate] canonicalRecovered=%llu canonicalRefused=%llu recovered1371=%llu recovered1477=%llu\n",
         immediateCanonicalRecovered.load(),immediateCanonicalRefused.load(),
         immediateCanonicalRecoveredTex1371.load(),immediateCanonicalRecoveredTex1477.load());
+    printWorldControlBlockCachePerformance();
 }
 }

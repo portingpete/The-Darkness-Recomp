@@ -14,6 +14,7 @@ COMMIT = "c5bfd90d87f2ed0db8cff5c19ea3aff0e161e527"
 PATCHES = (
     ROOT / "tools/patches/xenonrecomp-darkness.patch",
     ROOT / "tools/patches/xenonrecomp-corrections.patch",
+    ROOT / "tools/patches/xenonrecomp-portable-addressing.patch",
 )
 
 

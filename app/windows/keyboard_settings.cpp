@@ -11,7 +11,7 @@ std::wstring settingName(size_t action, size_t slot) {
 }
 std::optional<unsigned> readKey(const std::filesystem::path& path, const wchar_t* key) {
     wchar_t text[32]{};
-    const auto length = GetPrivateProfileStringW(L"Keyboard", key, L"", text, 32, path.c_str());
+    const auto length = GetPrivateProfileStringW(L"Keyboard", key, L"", text, 32, path.wstring().c_str());
     if (!length || length >= 31) return {};
     unsigned value = 0;
     for (DWORD i = 0; i < length; ++i) {
@@ -41,7 +41,7 @@ KeyboardBindings loadKeyboardBindings(const std::filesystem::path& path) noexcep
         // always active outside that configuration. Restore them into vacant
         // slots without displacing custom keys. Versioned files can explicitly
         // clear or reassign mouse buttons and must keep that choice.
-        if (GetPrivateProfileIntW(L"Keyboard", L"BindingsVersion", 0, path.c_str()) < 2) {
+        if (GetPrivateProfileIntW(L"Keyboard", L"BindingsVersion", 0, path.wstring().c_str()) < 2) {
             constexpr std::array<std::pair<KeyboardAction, uint16_t>, 3> mouseDefaults{{
                 {KeyboardAction::FireRight, VK_LBUTTON},
                 {KeyboardAction::FireLeft, VK_RBUTTON},
@@ -60,7 +60,7 @@ KeyboardBindings loadKeyboardBindings(const std::filesystem::path& path) noexcep
         }
         // Wheel cycling was fixed before version 3. Preserve it in a vacant
         // slot when upgrading, without displacing a custom or wheel binding.
-        if (GetPrivateProfileIntW(L"Keyboard", L"BindingsVersion", 0, path.c_str()) < 3) {
+        if (GetPrivateProfileIntW(L"Keyboard", L"BindingsVersion", 0, path.wstring().c_str()) < 3) {
             constexpr std::array<std::pair<KeyboardAction, uint16_t>, 2> wheelDefaults{{
                 {KeyboardAction::PreviousWeapon, kMouseWheelDown},
                 {KeyboardAction::NextWeapon, kMouseWheelUp}
@@ -83,10 +83,10 @@ bool saveKeyboardBindings(const std::filesystem::path& path, const KeyboardBindi
     if (!validKeyboardBindings(bindings)) return false;
     try {
         wchar_t temporary[MAX_PATH]{};
-        if (!GetTempFileNameW(path.parent_path().c_str(), L"dks", 0, temporary)) return false;
+        if (!GetTempFileNameW(path.parent_path().wstring().c_str(), L"dks", 0, temporary)) return false;
         struct Cleanup { const wchar_t* path; ~Cleanup() { DeleteFileW(path); } } cleanup{temporary};
-        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            if (!CopyFileW(path.c_str(), temporary, FALSE)) return false;
+        if (GetFileAttributesW(path.wstring().c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!CopyFileW(path.wstring().c_str(), temporary, FALSE)) return false;
         } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
         if (!WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", L"3", temporary)) return false;
         for (size_t action = 0; action < kKeyboardActionCount; ++action)
@@ -96,7 +96,7 @@ bool saveKeyboardBindings(const std::filesystem::path& path, const KeyboardBindi
                                                 text.c_str(), temporary)) return false;
             }
         WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary);
-        return MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        return MoveFileExW(temporary, path.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
     } catch (...) { return false; }
 }
 }

@@ -1,7 +1,12 @@
 #include "subtitle_font.h"
-#include <Windows.h>
+#include <windows.h>
+#if defined(__APPLE__)
+#include <CoreText/CoreText.h>
+#include <CoreGraphics/CoreGraphics.h>
+#else
 #include <dwrite_1.h>
 #include <wrl/client.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -39,7 +44,9 @@ std::optional<uint32_t> russianSubtitleCodepoint(uint16_t slot) noexcept {
     return {};
 }
 namespace {
+#if !defined(__APPLE__)
 template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+#endif
 struct Cell {
     uint32_t codepoint; unsigned left, top, right, bottom;
     bool operator==(const Cell&) const = default;
@@ -190,6 +197,49 @@ std::shared_ptr<Definition> snapshot(uint8_t* base,uint32_t font,const char*& re
     }
     reason="metadata-valid";return result;
 }
+#if defined(__APPLE__)
+struct Rasterizer {
+    CTFontRef font=nullptr;
+    bool target=false;
+    Rasterizer() {
+        ++rasterizerAttempts;
+        if(forceRasterizerUnavailableForTest)return;
+        font=CTFontCreateWithName(CFSTR("Arial"),128,nullptr);
+        target=font!=nullptr;
+    }
+    ~Rasterizer(){if(font)CFRelease(font);}
+    bool glyph(uint32_t codepoint,unsigned width,unsigned height,std::vector<uint8_t>& output) {
+        if(!target || !width || !height || width>480 || height>480 || codepoint>0x10ffff)return false;
+        UniChar chars[2];CFIndex count=1;
+        if(codepoint<0x10000)chars[0]=UniChar(codepoint);
+        else {const auto c=codepoint-0x10000;chars[0]=0xd800+(c>>10);chars[1]=0xdc00+(c&1023);count=2;}
+        CFStringRef string=CFStringCreateWithCharacters(nullptr,chars,count);
+        CTFontRef selected=CTFontCreateForString(font,string,CFRangeMake(0,count));
+        CFRelease(string);
+        if(!selected)return false;
+        CGGlyph glyphs[2]{};
+        if(!CTFontGetGlyphsForCharacters(selected,chars,glyphs,count) || !glyphs[0]){CFRelease(selected);return false;}
+        const CGRect bounds=CTFontGetBoundingRectsForGlyphs(selected,kCTFontOrientationDefault,glyphs,nullptr,1);
+        if(bounds.size.width<=0 || bounds.size.height<=0){CFRelease(selected);return false;}
+        std::vector<uint8_t> bitmap(size_t(width)*height);
+        CGColorSpaceRef space=CGColorSpaceCreateDeviceGray();
+        CGContextRef context=CGBitmapContextCreate(bitmap.data(),width,height,8,width,space,kCGImageAlphaNone);
+        CGColorSpaceRelease(space);
+        if(!context){CFRelease(selected);return false;}
+        CGContextSetGrayFillColor(context,1,1);
+        CGContextSetShouldAntialias(context,true);
+        CGContextScaleCTM(context,width/bounds.size.width,height/bounds.size.height);
+        CGContextTranslateCTM(context,-bounds.origin.x,-bounds.origin.y);
+        const CGPoint origin=CGPointZero;
+        CTFontDrawGlyphs(selected,glyphs,&origin,1,context);
+        CGContextRelease(context);CFRelease(selected);
+        output.resize(bitmap.size());
+        // Core Graphics has a bottom-left origin; atlases use top-left rows.
+        for(unsigned y=0;y<height;++y)std::memcpy(output.data()+size_t(y)*width,bitmap.data()+size_t(height-y-1)*width,width);
+        return std::any_of(output.begin(),output.end(),[](auto value){return value!=0;});
+    }
+};
+#else
 struct Rasterizer {
     Ptr<IDWriteFactory> factory;
     Ptr<IDWriteFontFace> face, fallback;
@@ -251,6 +301,8 @@ struct Rasterizer {
         return visible;
     }
 };
+#endif
+
 uint8_t scaledAlpha(const ColorImage& source,unsigned x,unsigned y,unsigned factor) {
     const double sx=(double(x)+0.5)/factor-0.5,sy=(double(y)+0.5)/factor-0.5;
     const int ix=int(std::floor(sx)),iy=int(std::floor(sy));const double fx=sx-ix,fy=sy-iy;

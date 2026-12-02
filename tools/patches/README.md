@@ -17,6 +17,15 @@ negative multiply-add, unsigned multiply-high record flags, and lost analysis
 diagnostics. Reciprocal-square-root and negative-multiply-add record forms fail the semantic gate until
 their FPSCR-to-CR1 behavior is implemented.
 
+`xenonrecomp-portable-addressing.patch` follows the correction patch. All
+generated host pointers, including vector, reservation, cache-zero and jump
+buffer accesses, pass through `PPCGuestPointer`. On Apple Silicon this maps
+Xenon's 4 KiB-biased E physical alias to the identical A backing view; macOS's
+16 KiB memory pages cannot directly represent that alias. Other hosts retain
+direct guest addressing. Scalar accesses use the same helper in the context
+template. The template also handles ARM FPCR rounding encodings separately
+from x86 MXCSR.
+
 `tools/build.ps1` runs `tools/setup_generator.py` before compiling. Setup builds
 the patch series in a temporary directory and recognizes the pinned original and
 every shipped intermediate version. It upgrades old installs, preserves unchanged

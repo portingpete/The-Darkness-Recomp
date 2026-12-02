@@ -1,5 +1,9 @@
 # The Darkness Recomp
 
+An experimental native Apple Silicon macOS port is available from source, using
+ARM64 game code, Metal graphics, Cocoa, and native audio. See [macOS build and
+validation notes](MACOS.md). The downloadable releases below remain Windows builds.
+
 A native Windows x64 port of **The Darkness (Xbox 360)**. The original executable
 is translated to C++ ahead of time and built into `DarkRecomp.exe` with a D3D11
 renderer. The Windows build can also run through Proton on Linux.

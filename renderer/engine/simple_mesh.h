@@ -1,4 +1,8 @@
 #pragma once
+#include "original_bc_texture.h"
+#include "runtime/native/frame_lifecycle.h"
+#include "runtime/native/frame_integrity.h"
+#include "runtime/native/render_frame_witness.h"
 #include <array>
 #include <algorithm>
 #include <bit>
@@ -9,6 +13,43 @@
 
 namespace DarkRecomp {
 namespace Native {
+// One source intent, created before capture. Intermediate fallback attempts
+// share this scope; only the final queue/safe-empty/lost outcome is counted.
+class PreviewCaptureScope {
+    FrameIntegrityTicket ticket_;
+    FrameIntegrityOutcome outcome_ = FrameIntegrityOutcome::unknown;
+    FrameIntegrityReason reason_ = FrameIntegrityReason::capture;
+    unsigned acceptedOutputs_ = 0;
+    bool terminalUnsafe_ = false;
+    bool captureAllowed_ = true, admission_ = false;
+    RenderFrameWitness::Intent renderIntent_;
+public:
+    explicit PreviewCaptureScope(bool enabled = true, FrameIntegrityReason unresolved = FrameIntegrityReason::capture,
+                                 RenderFrameWitness::SourceSpec source = {});
+    ~PreviewCaptureScope() noexcept;
+    PreviewCaptureScope(const PreviewCaptureScope&) = delete;
+    PreviewCaptureScope& operator=(const PreviewCaptureScope&) = delete;
+    void accepted(bool equivalentFallback = false) noexcept;
+    void empty() noexcept;
+    void rejected(FrameIntegrityReason reason) noexcept;
+    void unknown(FrameIntegrityReason reason) noexcept;
+    void finish() noexcept;
+    RenderFrameWitness::Command commandWitness() noexcept; // Existing queue lock held.
+    bool captureAllowed() const noexcept { return captureAllowed_; }
+};
+// The real video-only evidence lease, also usable by queue contract tests.
+// It owns no decoded pixels or guest resources.
+class PreviewVideoCaptureScope {
+    bool known_=false, allowed_=true, admitted_=false;
+    RenderFrameWitness::Intent intent_;
+public:
+    explicit PreviewVideoCaptureScope(uint8_t* base);
+    ~PreviewVideoCaptureScope() noexcept;
+    PreviewVideoCaptureScope(const PreviewVideoCaptureScope&)=delete;
+    PreviewVideoCaptureScope& operator=(const PreviewVideoCaptureScope&)=delete;
+    bool captureAllowed() const noexcept { return allowed_; }
+    void known(bool value=true) noexcept { known_=value; }
+};
 struct WorldDraw;struct WorldClear;struct WorldResolve;struct WorldTexture;struct StoredDraw;struct WorldQuery;struct DisplayGamma;
 enum class PromptRenderContext : uint8_t { Menu = 0, Gameplay = 1 };
 // Original UI owners scope the producer; queued draws retain their own copy.
@@ -80,6 +121,11 @@ struct ColorImage {
     // Original resource-relative index of the first uploaded level. Missing
     // leading levels stay empty; dimensions and mip indices are never rebased.
     unsigned firstMip = 0;
+    // Optional exact source blocks, independently budgeted. Copying this
+    // image drops the proof; moving/sharing unchanged ownership retains it.
+    // In-place pixel transforms must reset it before editing. Existing RGBA
+    // validation and bytes() accounting intentionally remain unchanged.
+    OriginalBCTextureCache originalBC;
     bool valid() const {
         if(!width || !height || width>(generatedSubtitleFont?4096u:2048u) || height>2048 ||
            (generatedSubtitleFont && faces!=1) || (faces!=1 && faces!=6) ||
@@ -105,6 +151,7 @@ struct VideoFrame {
     double timestampSeconds = 0;
 };
 struct SimpleMesh {
+    Native::RenderFrameWitness::Command renderWitness;
     std::shared_ptr<const Native::DisplayGamma> displayGamma;
     std::shared_ptr<Native::WorldQuery> worldQuery;
     bool worldQueryBegin=false;
@@ -194,14 +241,52 @@ void printPromptOriginCounters();
 uint64_t promptOriginAttempts();
 uint64_t promptOriginClassified();
 void previewObserveTriangles(uint8_t* base, uint32_t indices, uint32_t triangles);
-void previewObserveWorld(uint8_t* base,const StoredDraw&);
-void previewObserveWorld(uint8_t* base,StoredDraw&&);
-void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t indexCount);
+void previewObserveWorld(uint8_t* base,const StoredDraw&,PreviewCaptureScope* = nullptr);
+void previewObserveWorld(uint8_t* base,StoredDraw&&,PreviewCaptureScope* = nullptr);
+void previewObserveImmediateWorld(uint8_t* base,uint32_t device,uint32_t indices,uint32_t indexCount,PreviewCaptureScope* = nullptr);
 void previewObserveClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,float depth,uint32_t stencil,const std::array<int32_t,4>& rectangle);
 // Output of original 8225F320 at the triangle draw call site in 8225DE78.
 // Counts are indices, not packet words or triangles.
 void previewObserveDecodedTriangles(uint8_t* base, uint32_t indices, uint32_t capacity, uint32_t produced);
-void previewEndFrame();
+enum class PreviewCaptureBoundaryKind : uint32_t { none=0, originalSdk=1, outerPageFlip=2 };
+struct PreviewCaptureCloseSnapshot {
+    bool requested=false, supported=false, closed=false, finalBodyPublished=false;
+    PreviewCaptureBoundaryKind boundaryKind=PreviewCaptureBoundaryKind::none;
+    uint64_t finalEpoch=0, finalFrameId=0, finalSwapOccurrence=0;
+    uint64_t sourceScopes=0, videoScopes=0, boundaryScopes=0, failureReasons=0;
+};
+// Main requests closure while continuing to consume/render every real part.
+// Closure is acknowledged only after the actual boundary body has returned.
+bool requestPreviewCaptureClose() noexcept;
+PreviewCaptureCloseSnapshot previewCaptureCloseStatus() noexcept;
+class PreviewCaptureBoundary {
+    friend struct PreviewCaptureBoundaryAccess;
+    PreviewCaptureBoundaryKind kind_;
+    bool admitted_=false, captureAllowed_=true, tail_=false;
+    uint64_t epoch_=0, frame_=0, generation_=0;
+    RenderFrameWitness::Part part_;
+    void finish(const RenderFrameWitness::BodyReceipt*,bool published,bool normal) noexcept;
+public:
+    explicit PreviewCaptureBoundary(PreviewCaptureBoundaryKind,bool collect=true) noexcept;
+    ~PreviewCaptureBoundary() noexcept;
+    PreviewCaptureBoundary(const PreviewCaptureBoundary&)=delete;
+    PreviewCaptureBoundary& operator=(const PreviewCaptureBoundary&)=delete;
+    bool captureAllowed() const noexcept { return captureAllowed_; }
+    void returned(const RenderFrameWitness::BodyReceipt&,bool published) noexcept;
+    void returned() noexcept; // Actual normal outer-pageflip return; no SDK receipt.
+};
+void previewEndFrame(PreviewCaptureBoundary* boundary=nullptr);
+enum class PreviewLifecycleScopeFallback : uint64_t {
+    contentChanged = 1, identityChanged = 2, proofChanged = 4,
+    epochChanged = 8, generationExhausted = 16, configurationChanged = 32
+};
+// Read-only diagnostic/test witness for the real queue wait; no mutable escape.
+struct PreviewLifecycleQueueDiagnostic {
+    uint64_t contentGeneration = 0;
+    size_t waitingPublishers = 0;
+    bool generationExhausted = false;
+};
+PreviewLifecycleQueueDiagnostic previewLifecycleQueueDiagnostic();
 // The live renderer must consume every frame: resolves can feed later frames.
 // Disable before stopping the consumer to release a waiting producer.
 // Streaming bounds the live handoff without dropping the tail of a large
@@ -210,21 +295,26 @@ void setPreviewFrameBackpressure(bool enabled,bool streamLargeFrames=false);
 bool previewWorldActive();
 void previewObserveResolve(uint8_t*,uint32_t device,uint32_t flags,uint32_t rectangle,uint32_t destination,
                            uint32_t offset,uint32_t color,float depth,uint32_t stencil,uint32_t face,uint32_t mip);
-void previewObservePresent(uint8_t*,uint32_t frontbuffer);
+void previewObservePresent(uint8_t*,uint32_t frontbuffer,uint32_t device=0);
 // Observe the original completed display table at its PM4 emission boundary.
-void previewObserveDisplayGamma(uint8_t*,uint32_t ramp,bool piecewise);
+void previewObserveDisplayGamma(uint8_t*,uint32_t ramp,bool piecewise,uint32_t device=0);
 // Original histogram callbacks bracket draws and consume prior completed bins.
-void previewBeginHistogram(unsigned bin);
-void previewEndHistogram();
+void previewBeginHistogram(unsigned bin,RenderFrameWitness::SourceSpec source={});
+void previewEndHistogram(RenderFrameWitness::SourceSpec source={});
 bool previewReadHistogram(unsigned bin,uint64_t& samples);
 // Original flare visibility callbacks use u16 IDs independently of exposure
 // bins and read the latest completed logical-pixel count without blocking.
-void previewBeginFlare(unsigned id);
-void previewEndFlare();
+void previewBeginFlare(unsigned id,RenderFrameWitness::SourceSpec source={});
+void previewEndFlare(RenderFrameWitness::SourceSpec source={});
 bool previewReadFlare(unsigned id,uint64_t& samples);
 // A bounded wait lets the window consume a late frame immediately instead of
 // adding another display-period delay. Zero retains nonblocking behavior.
-struct PreviewFramePart {bool first=true,last=true;};
+struct PreviewFramePart {
+    bool first=true,last=true;
+    FrameLifecycle lifecycle;
+    FrameIntegrityPart integrity;
+    RenderFrameWitness::Part renderWitness;
+};
 bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds=0,PreviewFramePart* part=nullptr);
 void printPreviewCounters();
 void recordPreviewRender(size_t meshCount);

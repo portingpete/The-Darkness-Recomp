@@ -1,0 +1,39 @@
+name: macOS Apple Silicon toolchain
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-arm64-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-toolchain:
+    # Standard macos-15 runners use Apple Silicon. The script also rejects
+    # Intel/Rosetta explicitly so runner changes cannot hide an x64 build.
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Install build tools
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install cmake ninja
+      - name: Native translator and instruction regressions (no game dump)
+        run: tools/build_macos.sh --toolchain-only --jobs 3
+      - name: Portable source, manifest, localization and AES checks
+        env:
+          PYTHONPATH: tests
+        run: >-
+          .venv/bin/python -m unittest
+          test_setup_generator test_game_revisions test_recompile.RecompileTests
+          test_native_menu_text test_xex_image -v

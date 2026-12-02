@@ -55,7 +55,7 @@ struct SnapshotReader {
     bool operator()(uint32_t address, std::span<uint8_t> destination) noexcept {
         if (!base || !address || destination.size() > (uint64_t{1} << 32) - address)
             return false;
-        auto* cursor = base + address;
+        auto* cursor = PPCGuestPointer(base, uint32_t(address));
         size_t remaining = destination.size(), copied = 0;
         while (remaining) {
             MEMORY_BASIC_INFORMATION info{};
