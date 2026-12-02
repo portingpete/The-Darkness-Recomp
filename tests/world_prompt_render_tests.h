@@ -35,7 +35,7 @@ static void worldPromptRenderPass(WorldRendererD3D11& renderer, unsigned scale) 
     const auto originalDraw = draw;
     const auto originalGeometry = *geometry;
     const auto originalPixels = original->pixels;
-    const auto labels = bindingLabelStore().load();
+    const auto labels = std::atomic_load(&bindingLabelStore());
     setBindingLabels(defaultBindingLabels(), defaultGameplayBindingLabels());
 
     WorldClear clear; clear.targets = draw.targets; clear.viewport = draw.viewport;
