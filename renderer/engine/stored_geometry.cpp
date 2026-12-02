@@ -1,5 +1,7 @@
 #include "stored_geometry.h"
+#if defined(_WIN32)
 #include "native_layer.h"
+#endif
 #include "runtime/native/stall_profiler.h"
 #include "simple_mesh.h"
 #include <algorithm>
@@ -9,6 +11,9 @@
 #include <iterator>
 #include <utility>
 #include <vector>
+#if defined(__APPLE__)
+#include <windows.h>
+#endif
 
 namespace DarkRecomp::Native {
 namespace {
@@ -25,9 +30,17 @@ bool read(uint8_t* base, uint32_t address, uint32_t& result) {
     result = be32(bytes); return true;
 }
 bool live(uint8_t* base, uint32_t address, uint32_t id, std::array<uint8_t, 108>& resource) {
+    if (!id || id >= 65536) return false;
+#if defined(__APPLE__)
+    // Only these six metadata reads share the mapping lease. Callers may
+    // already own their cache mutex; this helper never acquires it or waits
+    // for a job, and releases the lease before returning to cache operations.
+    DarkMacGuestMemoryReadLease readLease(DarkMacExtraMetadataLeasesEnabled(),
+                                         DarkMacGuestReadSpanCacheEnabled());
+#endif
     uint32_t table = 0, resolved = 0, manager = 0, validity = 0;
     uint8_t flags = 0;
-    return id && id < 65536 && copyRenderMemory(base, address, resource.data(), resource.size()) &&
+    return copyRenderMemory(base, address, resource.data(), resource.size()) &&
         be16(resource.data() + 92) == id && read(base, context + 16636, table) && table &&
         uint64_t(table) + (uint64_t(id) + 1) * 4 + 4 <= 0x100000000ull &&
         read(base, table + (id + 1) * 4, resolved) && resolved == address &&
@@ -130,6 +143,7 @@ bool StoredDrawRequest::matches(uint32_t returnAddress, uint32_t primitive, uint
     return caller == 0x8225E3B8 && uint64_t(triangles) * 3 == count;
 }
 
+
 StoredDraw StoredDrawRequest::resolve(StoredGeometryCache& cache, uint8_t* base, uint32_t returnAddress,
                                      uint32_t primitive, uint32_t baseVertex, uint32_t first, uint32_t count,
                                      uint32_t boundVertexId, uint32_t boundIndexBuffer) const noexcept {
@@ -137,6 +151,23 @@ StoredDraw StoredDrawRequest::resolve(StoredGeometryCache& cache, uint8_t* base,
     auto owned = cache.draw(base,vertices,indices,first,count,boundIndexBuffer);
     if (owned && caller == 0x8225E2E0 && count != owned.indices->indices.size()) return {};
     return owned;
+}
+
+bool StoredDrawRequest::resolveInto(StoredGeometryCache& cache, uint8_t* base, uint32_t returnAddress,
+                                  uint32_t primitive, uint32_t baseVertex, uint32_t first, uint32_t count,
+                                  uint32_t boundVertexId, uint32_t boundIndexBuffer, StoredDraw& output) const noexcept {
+    // Keep the legacy request, live-resource and whole-count checks above.
+    // draw() constructs directly into this local; move assignment then transfers
+    // only initialized members into the final capture destination.
+    if (boundVertexId != vertices || !matches(returnAddress,primitive,baseVertex,first,count)) {
+        output = {}; return false;
+    }
+    auto owned = cache.draw(base,vertices,indices,first,count,boundIndexBuffer);
+    if (owned && caller == 0x8225E2E0 && count != owned.indices->indices.size()) {
+        output = {}; return false;
+    }
+    output = std::move(owned);
+    return bool(output);
 }
 
 StoredUpload StoredGeometryCache::begin(uint8_t* base, uint32_t address) noexcept {
@@ -392,6 +423,7 @@ StoredGeometryStats StoredGeometryCache::stats() const {
     std::lock_guard lock(mutex_);
     auto result = stats_; result.cachedResources = entries_.size(); return result;
 }
+#if defined(_WIN32)
 // NATIVE_LAYER_BEGIN: stored geometry fast path. Same conditions, statistics and LRU updates as
 // draw(); guest reads are direct loads inside one SEH-covered call; the cache lock is held once.
 namespace {
@@ -663,6 +695,7 @@ __attribute__((hot)) NativeLayerResult resolveStoredDrawFast(const StoredDrawReq
     }
     return result;
 }
+#endif
 // NATIVE_LAYER_END
 StoredGeometryCache& storedGeometryCache() { static StoredGeometryCache cache; return cache; }
 void printStoredGeometryCounters() {

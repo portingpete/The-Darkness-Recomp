@@ -40,7 +40,7 @@ bool reservedAlias(const std::string& lower) {
 bool insideRoot(const std::wstring& rootCanon, const std::wstring& dirCanon) {
     if (dirCanon.size() <= rootCanon.size()) return false;
     if (_wcsnicmp(dirCanon.c_str(), rootCanon.c_str(), rootCanon.size()) != 0) return false;
-    return dirCanon[rootCanon.size()] == L'\\';
+    return dirCanon[rootCanon.size()] == std::filesystem::path::preferred_separator;
 }
 
 bool containedDirLocked(const std::filesystem::path& root, const std::filesystem::path& dir,
@@ -485,7 +485,7 @@ uint32_t CreateContent(std::string_view rootAlias, const ContentInfo& content, u
             return 0x05;
         }
         std::fprintf(stderr, "[NativeStorage] Created content '%s' type=0x%08X at '%ls'\n",
-                     content.fileName.c_str(), content.contentType, dir.c_str());
+                     content.fileName.c_str(), content.contentType, dir.wstring().c_str());
     } else if (mode == 2 || mode == 5) {
         if (!clearContainer(dir)) return 0x05;
         if (!WriteContentMeta(dir, content)) return 0x05;
@@ -499,7 +499,7 @@ uint32_t CreateContent(std::string_view rootAlias, const ContentInfo& content, u
     if (outDisposition) *outDisposition = disposition;
     if (outPath) *outPath = dir;
     std::fprintf(stderr, "[NativeStorage] Mount '%.*s' -> '%ls' disp=%u\n",
-                 int(rootAlias.size()), rootAlias.data(), dir.c_str(), disposition);
+                 int(rootAlias.size()), rootAlias.data(), dir.wstring().c_str(), disposition);
     return 0;
 }
 

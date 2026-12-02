@@ -76,4 +76,8 @@ bool snapshotEngineVertexBindings(uint8_t* base, EngineVertexBindingSnapshot& ou
 // Capture directly into an unpublished draw. Failure clears the optional;
 // callers must not use it until this function has succeeded.
 bool captureEngineVertexBindings(uint8_t* base, std::optional<EngineVertexBindingSnapshot>& output) noexcept;
+// Observe an already completed original preparation. No guest code is invoked;
+// the stack descriptor/key and both complete source snapshots are validated
+// before this thread can publish a retained binding.
+void retainCompletedVertexBinding(uint8_t* base, uint32_t stack) noexcept;
 }

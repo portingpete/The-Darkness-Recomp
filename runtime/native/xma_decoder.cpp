@@ -13,10 +13,10 @@ namespace {
 bool xmaGuard(const uint8_t* base, uint32_t address, uint32_t bytes) {
     if (!base || !bytes || uint64_t(address) + bytes > 0x100000000ull) return false;
     MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(base + address, &info, sizeof(info)) || info.State != MEM_COMMIT) return false;
+    if (!VirtualQuery(PPCGuestPointer(base, uint32_t(address)), &info, sizeof(info)) || info.State != MEM_COMMIT) return false;
     if (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
     auto regionEnd = reinterpret_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize;
-    return base + address + bytes <= regionEnd;
+    return PPCGuestPointer(base, uint32_t(address)) + bytes <= regionEnd;
 }
 bool xmaRateOk(int rateHz) {
     return rateHz == 24000 || rateHz == 32000 || rateHz == 44100 || rateHz == 48000;
@@ -257,7 +257,7 @@ int XmaDecoderPool::submit(uint32_t slot, int rateHz, int channels, const uint32
                 av_packet_free(&avpkt);
                 return kError;
             }
-            memcpy(avpkt->data, base + packetAddr, kPacketBytes);
+            memcpy(avpkt->data, PPCGuestPointer(base, uint32_t(packetAddr)), kPacketBytes);
             int rc = avcodec_send_packet(state->codec, avpkt);
             av_packet_free(&avpkt);
             if (rc == AVERROR(EAGAIN)) {

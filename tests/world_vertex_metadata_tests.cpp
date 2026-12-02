@@ -1,4 +1,7 @@
 #include "renderer/d3d11/world_vertex_metadata.h"
+#if defined(__APPLE__)
+#include <intrin.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -12,10 +15,15 @@
 using namespace DarkRecomp;
 using namespace DarkRecomp::Native;
 static void require(bool condition,const char* message) {if(!condition)throw std::runtime_error(message);}
+#if defined(_MSC_VER)
+#define DARK_METADATA_NOINLINE __declspec(noinline)
+#else
+#define DARK_METADATA_NOINLINE __attribute__((noinline))
+#endif
 
 // The renderer's former eight full passes, retained as a correctness oracle
 // and a timing baseline. Input comes from the actual fetch decoder below.
-__declspec(noinline) static WorldVertexMetadata previous(std::span<const WorldVertex> vertices) {
+DARK_METADATA_NOINLINE static WorldVertexMetadata previous(std::span<const WorldVertex> vertices) {
     WorldVertexMetadata result;result.count=uint32_t(vertices.size());
     if(vertices.empty())return result;
     for(unsigned lane=0;lane<8;++lane) {
@@ -27,7 +35,7 @@ __declspec(noinline) static WorldVertexMetadata previous(std::span<const WorldVe
     }
     return result;
 }
-__declspec(noinline) static WorldVertexMetadata current(std::span<const WorldVertex> vertices,
+DARK_METADATA_NOINLINE static WorldVertexMetadata current(std::span<const WorldVertex> vertices,
                                                        const std::array<uint8_t,16>& formats) {
     return worldVertexMetadata(vertices,formats);
 }

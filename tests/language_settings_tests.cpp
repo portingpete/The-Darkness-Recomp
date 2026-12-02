@@ -17,7 +17,7 @@ int main() {
         check(!std::filesystem::exists(path), "language fixture path already exists");
         cleanup.owned = true;
         check(loadGameLanguage(path) == GameLanguage::System, "missing language config changed legacy behavior");
-        check(WritePrivateProfileStringW(L"Display", L"FrameRateLimit", L"144", path.c_str()) != FALSE,
+        check(WritePrivateProfileStringW(L"Display", L"FrameRateLimit", L"144", path.wstring().c_str()) != FALSE,
               "seed unrelated display setting");
         for (const auto language : {GameLanguage::System, GameLanguage::English, GameLanguage::German,
                                    GameLanguage::French, GameLanguage::Spanish, GameLanguage::Italian}) {
@@ -96,7 +96,7 @@ int main() {
         check(!saveGameLanguage(path, invalid) && loadGameLanguage(path) == GameLanguage::English,
               "unsupported language save changed existing preferences");
         for (const auto bad : {L"japanese", L"1", L"english!", L"abcdefghijklmnopqrstuvwxyz0123456789"}) {
-            check(WritePrivateProfileStringW(L"Game", L"Language", bad, path.c_str()) != FALSE,
+            check(WritePrivateProfileStringW(L"Game", L"Language", bad, path.wstring().c_str()) != FALSE,
                   "write corrupt saved language");
             check(loadGameLanguage(path) == GameLanguage::System, "invalid saved language did not fall back to automatic");
         }
@@ -112,7 +112,7 @@ int main() {
             check(consoleLanguageFor(GameLanguage::System, host.host) == host.expected,
                   "automatic language selection lost regional language mapping or English fallback");
         wchar_t other[16]{};
-        GetPrivateProfileStringW(L"Display", L"FrameRateLimit", L"", other, 16, path.c_str());
+        GetPrivateProfileStringW(L"Display", L"FrameRateLimit", L"", other, 16, path.wstring().c_str());
         check(std::wstring_view(other) == L"144", "saving language changed display preferences");
         initializeGameLanguageSetting(GameLanguage::System);
         std::puts("Language settings: startup latch, pending preferences, run-only overrides, labels, parsing and persistence passed.");

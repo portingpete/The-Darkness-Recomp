@@ -2,7 +2,13 @@
 #include <array>
 #include <algorithm>
 #include <bit>
+#include <cfenv>
 #include <limits>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include "platform/macos/floating_point.h"
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 enum class Kind { Convert, PackWords, PackHalves, CompareEqual, CompareSigned, CompareUnsigned,
                   FusedNegativeMultiplyAdd, MultiplyHighUnsigned };
@@ -25,6 +31,91 @@ static void check(bool condition, const Fixture& fixture, const char* detail) {
                          fixture.destination, fixture.a, fixture.b, fixture.shift, fixture.record, detail);
         ++failures;
     }
+}
+
+static void hostFloatingPoint() {
+#if defined(__APPLE__) && defined(__aarch64__)
+    const uint32_t original = DarkMacGetMxcsr();
+    const std::array<int, 4> rounding{FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    for (uint32_t mode = 0; mode < rounding.size(); ++mode) {
+        const uint32_t control = (original & ~0xe07fu) | 0x1f80u | (mode << 13);
+        DarkMacSetMxcsr(control);
+        ++checks;
+        if (std::fegetround() != rounding[mode] || (DarkMacGetMxcsr() & 0x6000u) != (mode << 13)) {
+            std::fprintf(stderr, "native ARM/MXCSR rounding bridge mismatch\n");
+            ++failures;
+        }
+    }
+    DarkMacSetMxcsr((original | 0x9fc0u) & ~0x3fu);
+    uint64_t fpcr;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+    ++checks;
+    if (!(fpcr & (1u << 24)) || (DarkMacGetMxcsr() & 0x8040u) != 0x8040u) {
+        std::fprintf(stderr, "native ARM/MXCSR flush bridge mismatch\n");
+        ++failures;
+    }
+    DarkMacSetMxcsr((original | 0x1f80u | 0x2bu) & ~0x8040u);
+    ++checks;
+    if ((DarkMacGetMxcsr() & 0x3fu) != ((original | 0x2bu) & 0x3fu)) {
+        std::fprintf(stderr, "native ARM/MXCSR exception status bridge mismatch\n");
+        ++failures;
+    }
+    DarkMacSetMxcsr(original);
+#endif
+}
+
+static void physicalAlias() {
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Reserve the full guest span while committing one host page in A. The E
+    // region deliberately remains inaccessible; reads/writes must use A's
+    // identical backing at the Xenon alias's additional 4 KiB offset.
+    auto* base = static_cast<uint8_t*>(mmap(nullptr, PPC_MEMORY_SIZE, PROT_NONE,
+                                           MAP_PRIVATE | MAP_ANON, -1, 0));
+    if (base == MAP_FAILED) {
+        std::fprintf(stderr, "cannot reserve guest alias regression fixture\n");
+        ++failures;
+        return;
+    }
+    const size_t hostPage = size_t(sysconf(_SC_PAGESIZE));
+    const uint32_t physical = 0xa0000000u + uint32_t(hostPage);
+    const uint32_t alias = 0xe0000000u + uint32_t(hostPage) - 4096;
+    if (mprotect(base + physical, hostPage, PROT_READ | PROT_WRITE)) {
+        std::fprintf(stderr, "cannot commit guest alias regression fixture\n");
+        ++failures;
+    } else {
+        PPC_STORE_U8(alias, 0x12);
+        PPC_STORE_U16(alias + 2, 0x3456);
+        PPC_STORE_U32(alias + 4, 0x789abcde);
+        PPC_STORE_U64(alias + 8, 0x1122334455667788ull);
+        const uint8_t bytes[]{0x12, 0, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde,
+                              0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+        checks += 5;
+        if (std::memcmp(base + physical, bytes, sizeof(bytes)) ||
+            PPC_LOAD_U8(alias) != 0x12 || PPC_LOAD_U16(alias + 2) != 0x3456 ||
+            PPC_LOAD_U32(alias + 4) != 0x789abcde ||
+            PPC_LOAD_U64(alias + 8) != 0x1122334455667788ull) {
+            std::fprintf(stderr, "guest physical alias/endian regression\n");
+            ++failures;
+        }
+        checks += 5;
+        if (PPC_STACK_LOAD_U8(alias) != 0x12 || PPC_STACK_LOAD_U16(alias + 2) != 0x3456 ||
+            PPC_STACK_LOAD_U32(alias + 4) != 0x789abcde ||
+            PPC_STACK_LOAD_U64(alias + 8) != 0x1122334455667788ull) {
+            std::fprintf(stderr, "guest stack load alias/endian regression\n");
+            ++failures;
+        }
+        std::memset(base + physical, 0, sizeof(bytes));
+        PPC_STACK_STORE_U8(alias, 0x12);
+        PPC_STACK_STORE_U16(alias + 2, 0x3456);
+        PPC_STACK_STORE_U32(alias + 4, 0x789abcde);
+        PPC_STACK_STORE_U64(alias + 8, 0x1122334455667788ull);
+        if (std::memcmp(base + physical, bytes, sizeof(bytes))) {
+            std::fprintf(stderr, "guest stack store alias/endian regression\n");
+            ++failures;
+        }
+    }
+    munmap(base, PPC_MEMORY_SIZE);
+#endif
 }
 
 static void conversion(const Fixture& fixture) {
@@ -160,14 +251,29 @@ static void scalar(const Fixture& fixture) {
 }
 
 int main() {
-    const auto csr = _mm_getcsr();
+    physicalAlias();
+    hostFloatingPoint();
+    PPCFPSCRRegister environment{};
+    const auto csr = environment.getcsr();
+    // Exercise the native FPCR/MXCSR encoding in both directions. A shared
+    // lookup table previously swapped upward and downward rounding on ARM64.
+    const std::array<int, 4> hostRounding{FE_TONEAREST, FE_TOWARDZERO, FE_UPWARD, FE_DOWNWARD};
+    for (uint32_t mode = 0; mode != hostRounding.size(); ++mode) {
+        environment.loadFromHost();
+        environment.storeFromGuest(mode);
+        if (std::fegetround() != hostRounding[mode] || environment.loadFromHost() != mode) {
+            std::fprintf(stderr, "guest/native rounding mode mismatch for mode %u\n", mode);
+            ++failures;
+        }
+    }
+    environment.setcsr(csr);
     for (const auto& fixture : fixtures) {
         if (fixture.kind == Kind::Convert) conversion(fixture);
         else if (fixture.kind == Kind::PackWords || fixture.kind == Kind::PackHalves) packing(fixture);
         else if (fixture.kind == Kind::FusedNegativeMultiplyAdd || fixture.kind == Kind::MultiplyHighUnsigned) scalar(fixture);
         else comparison(fixture);
     }
-    _mm_setcsr(csr);
+    environment.setcsr(csr);
     std::printf("%zu generated instruction variants; %d checks; %d failures\n", std::size(fixtures), checks, failures);
     return failures ? 1 : 0;
 }

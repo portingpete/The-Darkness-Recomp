@@ -94,8 +94,8 @@ void report() {
     if (!poll.reportStart) { poll.reportStart = now; return; }
     if (now - poll.reportStart < qpcFrequency() * 30 || poll.reports >= 32) return;
     ++poll.reports;
-    std::fprintf(stderr, "[ApplicationPoll] tid=%lu mode=%s seconds=%.1f waits=%llu passes=%llu yieldedToReadyThreads=%llu queueWaits=%llu queueTimeouts=%llu queueWaitsOver4ms=%llu\n",
-        GetCurrentThreadId(), modeName(applicationPollMode()),
+    std::fprintf(stderr, "[ApplicationPoll] tid=%u mode=%s seconds=%.1f waits=%llu passes=%llu yieldedToReadyThreads=%llu queueWaits=%llu queueTimeouts=%llu queueWaitsOver4ms=%llu\n",
+        unsigned(GetCurrentThreadId()), modeName(applicationPollMode()),
         double(now - poll.reportStart) / double(qpcFrequency()), static_cast<unsigned long long>(poll.waits),
         static_cast<unsigned long long>(poll.passes), static_cast<unsigned long long>(poll.yields),
         static_cast<unsigned long long>(poll.parks), static_cast<unsigned long long>(poll.timeouts),

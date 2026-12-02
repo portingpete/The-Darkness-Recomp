@@ -11,13 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "refs/UnleashedRecomp/tools/XenonRecomp"
 UPSTREAM = "https://github.com/hedge-dev/XenonRecomp.git"
 COMMIT = "c5bfd90d87f2ed0db8cff5c19ea3aff0e161e527"
-PATCHES = (
+BASE_PATCHES = (
     ROOT / "tools/patches/xenonrecomp-darkness.patch",
     ROOT / "tools/patches/xenonrecomp-corrections.patch",
+)
+PORTABLE_ADDRESSING_PATCH = ROOT / "tools/patches/xenonrecomp-portable-addressing.patch"
+PATCHES = BASE_PATCHES + (
     ROOT / "tools/patches/xenonrecomp-register-locals.patch",
     ROOT / "tools/patches/xenonrecomp-non-argument-locals.patch",
     ROOT / "tools/patches/xenonrecomp-stack-accesses.patch",
+    PORTABLE_ADDRESSING_PATCH,
 )
+LEGACY_PATCH_SERIES = (BASE_PATCHES + (PORTABLE_ADDRESSING_PATCH,),)
 
 
 def git(directory: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -30,11 +35,13 @@ def git(directory: Path, *arguments: str, check: bool = True) -> subprocess.Comp
     return result
 
 
-def install_patches(destination: Path, commit: str, patch_paths: tuple[Path, ...]) -> None:
+def install_patches(destination: Path, commit: str, patch_paths: tuple[Path, ...],
+                    legacy_patch_series: tuple[tuple[Path, ...], ...] = ()) -> None:
     # Build the complete patch series away from the user's working tree. Keep
     # each shipped intermediate version so earlier installs can upgrade safely.
     names = set()
-    for patch_path in patch_paths:
+    series = (*legacy_patch_series, patch_paths)
+    for patch_path in dict.fromkeys(path for patches in series for path in patches):
         stats = git(destination, "apply", "--numstat", "-z", str(patch_path)).stdout
         for entry in filter(None, stats.split("\0")):
             added, removed, name = entry.split("\t", 2)
@@ -46,17 +53,18 @@ def install_patches(destination: Path, commit: str, patch_paths: tuple[Path, ...
         staging = Path(temporary)
         git(staging, "init", "--quiet")
         git(staging, "config", "core.autocrlf", "false")
-        versions = {}
+        originals = {}
         for name in sorted(names):
-            original = git(destination, "show", f"{commit}:{name}").stdout.encode("utf-8")
-            path = staging / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(original)
-            versions[name] = {original}
-        for patch_path in patch_paths:
-            git(staging, "apply", "--whitespace=nowarn", str(patch_path))
-            for name in names:
-                versions[name].add((staging / name).read_bytes())
+            originals[name] = git(destination, "show", f"{commit}:{name}").stdout.encode("utf-8")
+            (staging / name).parent.mkdir(parents=True, exist_ok=True)
+        versions = {name: {original} for name, original in originals.items()}
+        for patches in series:
+            for name, original in originals.items():
+                (staging / name).write_bytes(original)
+            for patch_path in patches:
+                git(staging, "apply", "--whitespace=nowarn", str(patch_path))
+                for name in names:
+                    versions[name].add((staging / name).read_bytes())
 
         updates = []
         for name in sorted(names):
@@ -81,10 +89,11 @@ def install_patches(destination: Path, commit: str, patch_paths: tuple[Path, ...
 
 
 def setup(destination: Path, *, upstream: str = UPSTREAM, commit: str = COMMIT,
-          patch_paths: tuple[Path, ...] = PATCHES) -> None:
+          patch_paths: tuple[Path, ...] | None = None) -> None:
     destination = destination.resolve()
-    patch_paths = tuple(path.resolve() for path in patch_paths)
-    for patch_path in patch_paths:
+    legacy_patch_series = LEGACY_PATCH_SERIES if patch_paths is None else ()
+    patch_paths = PATCHES if patch_paths is None else tuple(path.resolve() for path in patch_paths)
+    for patch_path in {*patch_paths, *(path for patches in legacy_patch_series for path in patches)}:
         if not patch_path.is_file():
             raise RuntimeError(f"Missing bundled generator patch: {patch_path}")
 
@@ -108,7 +117,7 @@ def setup(destination: Path, *, upstream: str = UPSTREAM, commit: str = COMMIT,
                            f"Move {destination} aside and rerun tools/build.ps1; "
                            "your checkout has not been changed.")
 
-    install_patches(destination, commit, patch_paths)
+    install_patches(destination, commit, patch_paths, legacy_patch_series)
     # Run even for an already patched tree: a download may have been interrupted.
     print("Preparing XenonRecomp dependencies...", flush=True)
     git(destination, "submodule", "update", "--init", "--recursive")

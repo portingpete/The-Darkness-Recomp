@@ -184,5 +184,10 @@ struct StoredDrawRequest {
     StoredDraw resolve(StoredGeometryCache& cache, uint8_t* base, uint32_t returnAddress,
                        uint32_t primitive, uint32_t baseVertex, uint32_t first, uint32_t count,
                        uint32_t boundVertexId, uint32_t boundIndexBuffer) const noexcept;
+    // Same checks and output as output=resolve(...), including clearing a
+    // previous output on failure. Captured binding payloads are filled later.
+    bool resolveInto(StoredGeometryCache& cache, uint8_t* base, uint32_t returnAddress,
+                     uint32_t primitive, uint32_t baseVertex, uint32_t first, uint32_t count,
+                     uint32_t boundVertexId, uint32_t boundIndexBuffer, StoredDraw& output) const noexcept;
 };
 }

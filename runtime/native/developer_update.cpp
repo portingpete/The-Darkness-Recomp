@@ -2,6 +2,7 @@
 #include "developer_tools.h"
 #include "runtime.h"
 #include "ppc_recomp_shared.h"
+#include "frame_lifecycle.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -11,7 +12,7 @@ using namespace DarkRecomp::Native;
 bool readable(uint8_t* base, uint32_t address, size_t bytes) {
     if (!memory || base != memory->base() || !address || !bytes ||
         uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
-    auto* cursor = base + address;
+    auto* cursor = PPCGuestPointer(base, uint32_t(address));
     const auto* end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
@@ -101,6 +102,72 @@ uint32_t currentClient(uint8_t* base, uint32_t application) {
     }
     return finish(0);
 }
+
+GuestLifecycleSnapshot captureLifecycle(uint8_t* base, uint32_t application) {
+    GuestLifecycleSnapshot result;
+    result.application = application;
+    if (!readable(base, application, 5024)) return result;
+    const auto table = PPC_LOAD_U32(application);
+    const auto update = table == 0x82060D88 ? 0x820F68D8u : 0x820C5D30u;
+    if ((table != 0x82060D88 && table != 0x82051EA0 && table != 0x82055458) ||
+        !readable(base, table + 144, 4) || PPC_LOAD_U32(table + 144) != update) return result;
+    result.applicationKnown = true;
+    result.preloading = PPC_LOAD_U8(application + 4908) != 0;
+    result.pendingCallback = PPC_LOAD_U8(application + 4112) != 0;
+    result.client = currentClient(base, application);
+    if (!result.client) return result;
+    result.clientKnown = true; // currentClient validates both retail client tables and their span.
+    const auto flags = PPC_LOAD_U32(result.client + 516);
+    result.clientInactive = (flags & 0x20) != 0;
+    result.clientGui = (flags & 0x40) != 0;
+    result.clientGuiOwner = PPC_LOAD_U32(result.client + 7360) != 0;
+    result.localPlayerId = PPC_LOAD_U32(result.client + 536);
+    if (result.preloading || result.pendingCallback || result.clientInactive ||
+        !result.localPlayerId || result.localPlayerId > 0x7fffffffu) return result;
+
+    // Pure reads of the same retail lookup/identity proof used by
+    // resolveDeveloperPlayer. Original82448928 is exactly the bounds-checked
+    // server+1460 TArray indexing below. Measurement never calls guest code.
+    const auto server = PPC_LOAD_U32(application + 3660);
+    if (!readable(base, server, 1464)) return result;
+    const auto serverTable = PPC_LOAD_U32(server);
+    if ((serverTable != 0x82072370 && serverTable != 0x82080F80) ||
+        !readable(base, serverTable + 540, 4) || PPC_LOAD_U32(serverTable + 540) != 0x82448928) return result;
+    const auto objects = PPC_LOAD_U32(server + 1460);
+    if (!readable(base, objects, 28)) return result;
+    const auto count = PPC_LOAD_U32(objects + 4);
+    if (count > 0x7fffffffu || result.localPlayerId >= count) return result;
+    const uint64_t selected = uint64_t(PPC_LOAD_U32(objects + 24)) + uint64_t(result.localPlayerId) * 4;
+    if (selected > UINT32_MAX || !readable(base, uint32_t(selected), 4)) return result;
+    const auto actor = PPC_LOAD_U32(uint32_t(selected));
+    if (!readable(base, actor, 640) || PPC_LOAD_U32(actor + 636) != server ||
+        !PPC_LOAD_U16(actor + 368) || !PPC_LOAD_U16(actor + 370)) return result;
+    const auto state = PPC_LOAD_U32(actor + 396);
+    result.playerReady = readable(base, state, 10244);
+    return result;
+}
+
+class LifecycleUpdateScope {
+    uint8_t* base_;
+    uint32_t application_;
+    bool active_ = false;
+public:
+    LifecycleUpdateScope(uint8_t* base, uint32_t application, bool modUpdate)
+        : base_(base), application_(application) {
+        if (!frameLifecycleSource().enabled()) return;
+        // Mod updates nest the base function. Only the outer validated update
+        // owns that lifecycle boundary, exactly as developer-tools processing.
+        if (!modUpdate && readable(base, application, 4) &&
+            (PPC_LOAD_U32(application) == 0x82051EA0 || PPC_LOAD_U32(application) == 0x82055458)) return;
+        active_ = true;
+        auto snapshot = captureLifecycle(base_, application_);
+        snapshot.updating = true;
+        frameLifecycleSource().publish(snapshot);
+    }
+    ~LifecycleUpdateScope() {
+        if (active_) frameLifecycleSource().publish(captureLifecycle(base_, application_));
+    }
+};
 }
 
 namespace DarkRecomp::Native {
@@ -114,6 +181,7 @@ extern "C" PPC_FUNC(__imp__sub_820C5D30);
 PPC_FUNC(sub_820C5D30) {
     DarkRecomp::Native::StallProfiler::Scope stallProfile(DarkRecomp::Native::StallProfiler::Section::Guest, __func__, 0x820C5D30u, uint32_t(ctx.lr));
     const auto application = ctx.r3.u32;
+    LifecycleUpdateScope lifecycle(base, application, true);
     thread_local unsigned probes = 0;
     probeUpdate(base, application, uint32_t(ctx.lr), "820C5D30", probes);
     __imp__sub_820C5D30(ctx, base);
@@ -141,6 +209,7 @@ extern "C" PPC_FUNC(__imp__sub_820F68D8);
 PPC_FUNC(sub_820F68D8) {
     DarkRecomp::Native::StallProfiler::Scope stallProfile(DarkRecomp::Native::StallProfiler::Section::Guest, __func__, 0x820F68D8u, uint32_t(ctx.lr));
     const auto application = ctx.r3.u32;
+    LifecycleUpdateScope lifecycle(base, application, false);
     thread_local unsigned probes = 0;
     probeUpdate(base, application, uint32_t(ctx.lr), "820F68D8", probes);
     __imp__sub_820F68D8(ctx, base);

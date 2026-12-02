@@ -1,3 +1,6 @@
+#if defined(__APPLE__)
+#include <intrin.h>
+#endif
 #include "stall_profiler.h"
 #include "fov_settings.h"
 #include "runtime.h"

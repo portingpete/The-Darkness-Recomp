@@ -1,3 +1,6 @@
+#if defined(__APPLE__)
+#include <intrin.h>
+#endif
 #include "developer_tools.h"
 #include "developer_missions.h"
 #include "developer_player.h"

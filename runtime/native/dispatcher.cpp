@@ -42,10 +42,10 @@ SIZE_T querySpanRegion(uint8_t* base, uint8_t* cursor, uint32_t requestedBytes,
             const auto origin = reinterpret_cast<uintptr_t>(base);
             return value >= origin && value - origin < PPC_MEMORY_SIZE ? uint64_t(value - origin) : UINT64_MAX;
         };
-        std::fprintf(stderr, "[DispatcherRegion] sequence=%llu tickMs=%llu tid=%lu guest=0x%08llX host=%p requestBytes=%u resultBytes=%llu regionHost=%p regionGuest=0x%llX regionBytes=%llu allocationHost=%p allocationGuest=0x%llX state=0x%lX protect=0x%lX type=0x%lX\n",
-            sample, GetTickCount64(), GetCurrentThreadId(), guestAddress(cursor), cursor, requestedBytes,
+        std::fprintf(stderr, "[DispatcherRegion] sequence=%llu tickMs=%llu tid=%u guest=0x%08llX host=%p requestBytes=%u resultBytes=%llu regionHost=%p regionGuest=0x%llX regionBytes=%llu allocationHost=%p allocationGuest=0x%llX state=0x%X protect=0x%X type=0x%X\n",
+            sample, GetTickCount64(), unsigned(GetCurrentThreadId()), guestAddress(cursor), cursor, requestedBytes,
             uint64_t(result), info->BaseAddress, guestAddress(info->BaseAddress), uint64_t(info->RegionSize),
-            info->AllocationBase, guestAddress(info->AllocationBase), info->State, info->Protect, info->Type);
+            info->AllocationBase, guestAddress(info->AllocationBase), unsigned(info->State), unsigned(info->Protect), unsigned(info->Type));
     }
     return result;
 }
@@ -74,7 +74,7 @@ bool span(uint8_t* base, uint32_t address, uint32_t bytes, bool writable = false
         return true;
     }
     if (image.status == DispatcherImageSpanStatus::denied) return false;
-    auto* cursor = base + address;
+    auto* cursor = PPCGuestPointer(base, uint32_t(address));
     auto* end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
@@ -93,31 +93,31 @@ bool span(uint8_t* base, uint32_t address, uint32_t bytes, bool writable = false
 }
 uint32_t read32(uint8_t* base, uint32_t address) {
     uint32_t value;
-    memcpy(&value, base + address, 4);
+    memcpy(&value, PPCGuestPointer(base, uint32_t(address)), 4);
     return _byteswap_ulong(value);
 }
 void write32(uint8_t* base, uint32_t address, uint32_t value) {
     value = _byteswap_ulong(value);
-    memcpy(base + address, &value, 4);
+    memcpy(PPCGuestPointer(base, uint32_t(address)), &value, 4);
 }
 bool validObject(uint8_t* base, uint32_t address) {
     uint8_t* checkedRegionEnd = nullptr;
     if ((address & 3) || !span(base, address, 16, true, &checkedRegionEnd)) return false;
-    uint8_t type = base[address]; // Original PPC initializes Type with stb, not stw.
+    uint8_t type = (*PPCGuestPointer(base, uint32_t(address))); // Original PPC initializes Type with stb, not stw.
     uint32_t state = read32(base, address + 4);
     if (type == 0 || type == 1) return state <= 1;
     if (type != 5 || uint64_t(address) + 20 > PPC_MEMORY_SIZE) return false;
     // The header query already proves the remainder of its writable region.
     // Query an uncovered semaphore tail only; no information survives this
     // validation or bypasses the next operation's fresh permission check.
-    if (base + uint64_t(address) + 20 > checkedRegionEnd &&
+    if (PPCGuestPointer(base, uint32_t(uint64_t(address))) + 20 > checkedRegionEnd &&
         !span(base, address + 16, 4, true)) return false;
     int32_t limit = int32_t(read32(base, address + 16));
     return limit > 0 && state <= uint32_t(limit);
 }
 void consume(uint8_t* base, uint32_t address) {
-    if (base[address] == 1) write32(base, address + 4, 0);
-    else if (base[address] == 5) write32(base, address + 4, read32(base, address + 4) - 1);
+    if ((*PPCGuestPointer(base, uint32_t(address))) == 1) write32(base, address + 4, 0);
+    else if ((*PPCGuestPointer(base, uint32_t(address))) == 5) write32(base, address + 4, read32(base, address + 4) - 1);
 }
 
 struct PendingWait;
@@ -196,7 +196,7 @@ uint32_t waitObjects(uint8_t* base, const uint32_t* objects, uint32_t count,
     int64_t ticks = 0;
     if (timeoutPointer) {
         uint64_t raw;
-        memcpy(&raw, base + timeoutPointer, 8);
+        memcpy(&raw, PPCGuestPointer(base, uint32_t(timeoutPointer)), 8);
         ticks = int64_t(_byteswap_uint64(raw));
     }
     // Relative waits use a monotonic deadline; absolute waits recheck wall time.
@@ -289,7 +289,7 @@ PPC_FUNC(__imp__KeSetEvent) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     uint32_t address = ctx.r3.u32;
     auto lock = StallProfiler::lock(dispatcherMutex, "dispatcher-mutex");
-    if (!validObject(base, address) || base[address] > 1) { ctx.r3.u64 = invalidParameter; return; }
+    if (!validObject(base, address) || (*PPCGuestPointer(base, uint32_t(address))) > 1) { ctx.r3.u64 = invalidParameter; return; }
     ctx.r3.u64 = read32(base, address + 4);
     write32(base, address + 4, 1);
     satisfyWaiters(base, address, ctx.r3.u32 == 0);
@@ -299,7 +299,7 @@ PPC_FUNC(__imp__KeResetEvent) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     uint32_t address = ctx.r3.u32;
     auto lock = StallProfiler::lock(dispatcherMutex, "dispatcher-mutex");
-    if (!validObject(base, address) || base[address] > 1) { ctx.r3.u64 = invalidParameter; return; }
+    if (!validObject(base, address) || (*PPCGuestPointer(base, uint32_t(address))) > 1) { ctx.r3.u64 = invalidParameter; return; }
     ctx.r3.u64 = read32(base, address + 4);
     write32(base, address + 4, 0);
 }
@@ -309,8 +309,8 @@ PPC_FUNC(__imp__KeInitializeSemaphore) {
     if ((address & 3) || !span(base, address, 20, true) || ctx.r4.s32 < 0 ||
         ctx.r5.s32 <= 0 || ctx.r4.s32 > ctx.r5.s32) { ctx.r3.u64 = invalidParameter; return; }
     auto lock = StallProfiler::lock(dispatcherMutex, "dispatcher-mutex");
-    memset(base + address, 0, 20);
-    base[address] = 5;
+    memset(PPCGuestPointer(base, uint32_t(address)), 0, 20);
+    (*PPCGuestPointer(base, uint32_t(address))) = 5;
     write32(base, address + 4, ctx.r4.u32);
     write32(base, address + 8, address + 8);
     write32(base, address + 12, address + 8);
@@ -321,7 +321,7 @@ PPC_FUNC(__imp__KeReleaseSemaphore) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     uint32_t address = ctx.r3.u32;
     auto lock = StallProfiler::lock(dispatcherMutex, "dispatcher-mutex");
-    if (!validObject(base, address) || base[address] != 5 || ctx.r5.s32 <= 0) {
+    if (!validObject(base, address) || (*PPCGuestPointer(base, uint32_t(address))) != 5 || ctx.r5.s32 <= 0) {
         ctx.r3.u64 = invalidParameter; return;
     }
     uint32_t previous = read32(base, address + 4);

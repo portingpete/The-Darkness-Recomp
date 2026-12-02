@@ -1,0 +1,103 @@
+include(FetchContent)
+set(ENABLE_OPT ON CACHE BOOL "" FORCE)
+set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+set(SPIRV_TOOLS_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(ENABLE_HLSL ON CACHE BOOL "" FORCE)
+set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+set(ENABLE_CTEST OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(dark_spirv_headers
+    GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Headers.git
+    GIT_TAG 2a611a970fdbc41ac2e3e328802aed9985352dca
+    GIT_SHALLOW FALSE)
+FetchContent_Declare(dark_spirv_tools
+    GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Tools.git
+    GIT_TAG 33e02568181e3312f49a3cf33df470bf96ef293a
+    GIT_SHALLOW FALSE)
+if(EXISTS "${CMAKE_BINARY_DIR}/deps/spirv-headers/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_DARK_SPIRV_HEADERS "${CMAKE_BINARY_DIR}/deps/spirv-headers")
+endif()
+if(EXISTS "${CMAKE_BINARY_DIR}/deps/spirv-tools/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_DARK_SPIRV_TOOLS "${CMAKE_BINARY_DIR}/deps/spirv-tools")
+endif()
+FetchContent_MakeAvailable(dark_spirv_headers)
+set(SPIRV-Headers_SOURCE_DIR "${dark_spirv_headers_SOURCE_DIR}")
+FetchContent_MakeAvailable(dark_spirv_tools)
+FetchContent_Declare(dark_glslang
+    GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
+    GIT_TAG 8a85691a0740d390761a1008b4696f57facd02c4
+    GIT_SHALLOW FALSE)
+FetchContent_Declare(dark_spirv_cross
+    GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
+    GIT_TAG d8e3e2b141b8c8a167b2e3984736a6baacff316c
+    GIT_SHALLOW FALSE)
+# Reuse bootstrap downloads while keeping clean builds reproducible.
+if(EXISTS "${CMAKE_BINARY_DIR}/deps/glslang/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_DARK_GLSLANG "${CMAKE_BINARY_DIR}/deps/glslang")
+endif()
+if(EXISTS "${CMAKE_BINARY_DIR}/deps/spirv-cross/CMakeLists.txt")
+    set(FETCHCONTENT_SOURCE_DIR_DARK_SPIRV_CROSS "${CMAKE_BINARY_DIR}/deps/spirv-cross")
+endif()
+FetchContent_MakeAvailable(dark_glslang dark_spirv_cross)
+add_library(DarkMetal STATIC engine_preview_metal.mm shader_translation.cpp)
+target_compile_features(DarkMetal PUBLIC cxx_std_20)
+target_compile_definitions(DarkMetal PRIVATE ENABLE_HLSL=1)
+target_include_directories(DarkMetal PUBLIC "${PROJECT_SOURCE_DIR}" PRIVATE "${CMAKE_BINARY_DIR}/native_shaders")
+target_compile_options(DarkMetal PRIVATE "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+target_link_libraries(DarkMetal PRIVATE glslang::glslang glslang::SPIRV
+    glslang::glslang-default-resource-limits spirv-cross-msl
+    "-framework AppKit" "-framework Metal" "-framework QuartzCore" "-framework CoreGraphics")
+
+if(BUILD_TESTING)
+    add_executable(StoredDrawIntoTests "${PROJECT_SOURCE_DIR}/tests/stored_draw_into_tests.cpp")
+    target_link_libraries(StoredDrawIntoTests PRIVATE DarkMetal)
+    foreach(mode IN ITEMS 0 1 invalid)
+        add_test(NAME StoredDrawInto${mode} COMMAND StoredDrawIntoTests)
+        set_tests_properties(StoredDrawInto${mode} PROPERTIES TIMEOUT 45
+            ENVIRONMENT "DARK_MAC_STORED_DRAW_INTO=${mode};DARK_MAC_BATCH_GUEST_READS=1;DARK_MAC_GUEST_READ_SPAN_CACHE=1;DARK_MAC_EXTRA_METADATA_LEASES=1")
+    endforeach()
+    add_executable(MetadataReadLeaseTests "${PROJECT_SOURCE_DIR}/tests/metadata_read_lease_tests.cpp")
+    target_link_libraries(MetadataReadLeaseTests PRIVATE DarkMetal)
+    foreach(mode IN ITEMS 0 1)
+        add_test(NAME MetadataReadLeases${mode} COMMAND MetadataReadLeaseTests)
+        set_tests_properties(MetadataReadLeases${mode} PROPERTIES TIMEOUT 45
+            ENVIRONMENT "DARK_MAC_BATCH_GUEST_READS=1;DARK_MAC_GUEST_READ_SPAN_CACHE=1;DARK_MAC_EXTRA_METADATA_LEASES=${mode}")
+    endforeach()
+    add_test(NAME MetadataReadLeasesRequireBatch COMMAND MetadataReadLeaseTests)
+    set_tests_properties(MetadataReadLeasesRequireBatch PROPERTIES TIMEOUT 45
+        ENVIRONMENT "DARK_MAC_BATCH_GUEST_READS=0;DARK_MAC_GUEST_READ_SPAN_CACHE=1;DARK_MAC_EXTRA_METADATA_LEASES=1")
+    add_executable(PreviewSourceIntegrityTests "${PROJECT_SOURCE_DIR}/tests/preview_source_integrity_tests.cpp")
+    target_link_libraries(PreviewSourceIntegrityTests PRIVATE DarkMetal)
+    add_test(NAME PreviewSourceIntegrity COMMAND PreviewSourceIntegrityTests)
+    set_tests_properties(PreviewSourceIntegrity PROPERTIES TIMEOUT 45)
+    add_executable(GeometryLruTests "${PROJECT_SOURCE_DIR}/tests/geometry_lru_tests.cpp")
+    target_compile_features(GeometryLruTests PRIVATE cxx_std_20)
+    target_include_directories(GeometryLruTests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME MetalGeometryLru COMMAND GeometryLruTests)
+    add_executable(PresentationLayoutTests "${PROJECT_SOURCE_DIR}/tests/presentation_layout_tests.cpp")
+    target_compile_features(PresentationLayoutTests PRIVATE cxx_std_20)
+    target_include_directories(PresentationLayoutTests PRIVATE "${PROJECT_SOURCE_DIR}")
+    add_test(NAME MetalPresentationLayout COMMAND PresentationLayoutTests)
+    add_executable(MetalShaderTests "${PROJECT_SOURCE_DIR}/tests/metal_shader_tests.mm")
+    target_link_libraries(MetalShaderTests PRIVATE DarkMetal)
+    target_include_directories(MetalShaderTests PRIVATE "${CMAKE_BINARY_DIR}/native_shaders")
+    target_compile_options(MetalShaderTests PRIVATE -fobjc-arc)
+    add_test(NAME MetalShaderCompilation COMMAND MetalShaderTests)
+    set_tests_properties(MetalShaderCompilation PROPERTIES TIMEOUT 300)
+endif()
+if(BUILD_TESTING)
+    add_executable(MetalWorldTests "${PROJECT_SOURCE_DIR}/tests/metal_world_tests.mm")
+    target_link_libraries(MetalWorldTests PRIVATE DarkMetal)
+    target_compile_options(MetalWorldTests PRIVATE -fobjc-arc)
+    add_test(NAME MetalWorldPixels COMMAND MetalWorldTests)
+    set_tests_properties(MetalWorldPixels PROPERTIES TIMEOUT 60 ENVIRONMENT "MTL_DEBUG_LAYER=1")
+endif()

@@ -38,7 +38,7 @@ constexpr std::array<std::string_view, 14> kCampaignFirearms{
 bool mapped(uint8_t* base, uint32_t address, size_t bytes, bool writable) {
     if (!memory || base != memory->base() || !address || !bytes ||
         uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
-    auto* cursor = base + address;
+    auto* cursor = PPCGuestPointer(base, uint32_t(address));
     const auto* end = cursor + bytes;
     while (cursor < end) {
         MEMORY_BASIC_INFORMATION info{};
@@ -430,7 +430,7 @@ DeveloperDarknessResult grantDeveloperArsenal(PPCContext& ctx, uint8_t* base,
     const auto nameAddress = frame.r1.u32 + 192;
     const auto reference = frame.r1.u32 + 256;
     const auto setName = [base, nameAddress](std::string_view name) {
-        std::memcpy(base + nameAddress, name.data(), name.size());
+        std::memcpy(PPCGuestPointer(base, nameAddress), name.data(), name.size());
         PPC_STORE_U8(nameAddress + uint32_t(name.size()), 0);
     };
 

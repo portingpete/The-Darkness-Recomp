@@ -123,24 +123,26 @@ struct CommandProbe {
             uint64_t cursor = address, end = cursor + size;
             while (cursor < end) {
                 MEMORY_BASIC_INFORMATION region{};
-                if (!VirtualQuery(base + cursor, &region, sizeof(region)) || region.State != MEM_COMMIT ||
+                auto* pointer = PPCGuestPointer(base, uint32_t(cursor));
+                if (!VirtualQuery(pointer, &region, sizeof(region)) || region.State != MEM_COMMIT ||
                     (region.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
                 const auto protection = region.Protect & 0xff;
                 if (protection != PAGE_READONLY && protection != PAGE_READWRITE && protection != PAGE_WRITECOPY &&
                     protection != PAGE_EXECUTE_READ && protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY) return false;
-                const auto next = static_cast<uint8_t*>(region.BaseAddress) + region.RegionSize - base;
-                if (uint64_t(next) <= cursor) return false;
-                cursor = uint64_t(next);
+                const auto span = static_cast<uint8_t*>(region.BaseAddress) + region.RegionSize - pointer;
+                if (span <= 0) return false;
+                cursor += uint64_t(span);
             }
             return true;
         };
         if (readable(packet, 2)) {
-            const unsigned length = unsigned(base[packet + 1]) + 2;
+            const unsigned length = unsigned(PPC_LOAD_U8(packet + 1)) + 2;
             if (readable(packet, length)) {
                 constexpr char hex[] = "0123456789abcdef";
                 for (unsigned i = 0; i < length; ++i) {
-                    bytes[i * 2] = hex[base[packet + i] >> 4];
-                    bytes[i * 2 + 1] = hex[base[packet + i] & 15];
+                    const auto value = PPC_LOAD_U8(packet + i);
+                    bytes[i * 2] = hex[value >> 4];
+                    bytes[i * 2 + 1] = hex[value & 15];
                 }
             }
         }
@@ -407,11 +409,12 @@ PPC_FUNC(sub_82433810) {
     }();
     const auto packet = ctx.r3.u32, command = ctx.r4.u32;
     if (coalesce && packingMovementCommands != CommandPacketClock::None && packet && command &&
-        base[command] == 3 && base[command + 1] == 6) {
-        const unsigned used = base[packet + 1];
+        PPC_LOAD_U8(command) == 3 && PPC_LOAD_U8(command + 1) == 6) {
+        const unsigned used = PPC_LOAD_U8(packet + 1);
         const auto merge = packingMovementCommands == CommandPacketClock::ElapsedMilliseconds
             ? dark_movement_coalesce_relative_command : dark_movement_coalesce_command;
-        if (used >= 10 && used <= 254 && merge(base + packet, used + 2, base + command)) {
+        if (used >= 10 && used <= 254 &&
+            merge(PPCGuestPointer(base, packet), used + 2, PPCGuestPointer(base, command))) {
             ctx.r3.u64 = 1;
             return;
         }

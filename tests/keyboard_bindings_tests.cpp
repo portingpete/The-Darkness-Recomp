@@ -94,41 +94,53 @@ int main() {
               assignKeyboardKey(selected, KeyboardAction::NextDialogueChoice, 1, VK_XBUTTON1) &&
               selected.keys[size_t(KeyboardAction::LookUp)][1] == VK_XBUTTON1,
               "separate dialogue binding selection changed gameplay bindings");
-        for (const auto key : {VK_ESCAPE,VK_F1,VK_F2,VK_F5,VK_F6,VK_F8,VK_LWIN,VK_RWIN,258,65535}) {
+        for (const auto key : std::array<unsigned, 10>{VK_ESCAPE,VK_F1,VK_F2,VK_F5,VK_F6,VK_F8,VK_LWIN,VK_RWIN,258,65535}) {
             const auto before = selected;
             check(!assignKeyboardKey(selected, KeyboardAction::Jump, 0, unsigned(key)) && selected == before,
                   "reserved key assignment changed controls");
         }
         check(!assignKeyboardKey(selected, KeyboardAction::Count, 0, 'P') &&
               !assignKeyboardKey(selected, KeyboardAction::Jump, 2, 'P'), "invalid action or slot accepted");
-        check(WritePrivateProfileStringW(L"Display", L"FieldOfView", L"93.125", path.c_str()) &&
-              WritePrivateProfileStringW(L"Other", L"Preserve", L"yes", path.c_str()), "cannot seed unrelated settings");
+        check(WritePrivateProfileStringW(L"Display", L"FieldOfView", L"93.125", path.wstring().c_str()) &&
+              WritePrivateProfileStringW(L"Other", L"Preserve", L"yes", path.wstring().c_str()), "cannot seed unrelated settings");
         check(saveKeyboardBindings(path, selected) && loadKeyboardBindings(path) == selected, "keyboard round trip failed");
-        check(GetPrivateProfileIntW(L"Keyboard", L"BindingsVersion", 0, path.c_str()) == 3,
+        check(GetPrivateProfileIntW(L"Keyboard", L"BindingsVersion", 0, path.wstring().c_str()) == 3,
               "saved bindings did not mark wheel-aware configuration");
         wchar_t text[32]{};
-        GetPrivateProfileStringW(L"Display", L"FieldOfView", L"", text, 32, path.c_str());
+        GetPrivateProfileStringW(L"Display", L"FieldOfView", L"", text, 32, path.wstring().c_str());
         check(std::wstring_view(text) == L"93.125", "keyboard save changed display setting");
-        GetPrivateProfileStringW(L"Other", L"Preserve", L"", text, 32, path.c_str());
+        GetPrivateProfileStringW(L"Other", L"Preserve", L"", text, 32, path.wstring().c_str());
         check(std::wstring_view(text) == L"yes", "keyboard save changed unrelated section");
         const auto saved = bytes(path);
         auto invalid = selected; invalid.keys[size_t(KeyboardAction::Reload)][0] = VK_ESCAPE;
         check(!saveKeyboardBindings(path, invalid) && bytes(path) == saved, "invalid save changed file");
-        const HANDLE locked = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+#if defined(__APPLE__)
+        // POSIX readers retain the original inode across atomic replacement.
+        // Verify both that open readers see their complete snapshot and that
+        // new readers see the newly committed configuration.
+        std::ifstream reader(path, std::ios::binary);
+        check(reader.is_open(), "cannot open isolated settings snapshot");
+        check(saveKeyboardBindings(path, defaults) && loadKeyboardBindings(path) == defaults,
+              "atomic replacement failed while a reader was open");
+        const std::string snapshot{std::istreambuf_iterator<char>(reader), std::istreambuf_iterator<char>()};
+        check(snapshot == saved, "atomic replacement changed an existing reader's snapshot");
+#else
+        const HANDLE locked = CreateFileW(path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         check(locked != INVALID_HANDLE_VALUE, "cannot lock isolated fixture");
         const bool lockWrite = saveKeyboardBindings(path, defaults);
         CloseHandle(locked);
         check(!lockWrite && bytes(path) == saved && loadKeyboardBindings(path) == selected,
               "failed final replacement partially changed controls");
+#endif
         check(saveKeyboardBindings(path, defaults), "cannot restore defaults");
         for (const auto malformed : {L"-1", L"258", L"65535", L"1oops", L"42949672960", L"27"}) {
-            WritePrivateProfileStringW(L"Keyboard", L"MoveForwardPrimary", malformed, path.c_str());
+            WritePrivateProfileStringW(L"Keyboard", L"MoveForwardPrimary", malformed, path.wstring().c_str());
             check(loadKeyboardBindings(path) == defaults, "malformed saved key did not recover");
         }
-        WritePrivateProfileStringW(L"Keyboard", L"MoveForwardPrimary", L"69", path.c_str());
+        WritePrivateProfileStringW(L"Keyboard", L"MoveForwardPrimary", L"69", path.wstring().c_str());
         check(loadKeyboardBindings(path) == defaults, "duplicate saved key did not recover complete defaults");
-        WritePrivateProfileStringW(L"Keyboard", L"MoveForwardPrimary", L"0", path.c_str());
+        WritePrivateProfileStringW(L"Keyboard", L"MoveForwardPrimary", L"0", path.wstring().c_str());
         auto unbound = defaults; unbound.keys[size_t(KeyboardAction::MoveForward)][0] = 0;
         check(loadKeyboardBindings(path) == unbound, "explicit unbound key treated as missing");
         check(!keyboardKeyName(VK_UP).empty() && keyboardKeyPrompt('P') == "P" && keyboardKeyPrompt(VK_CONTROL) == "Ct",
@@ -139,7 +151,7 @@ int main() {
         legacy.keys[size_t(KeyboardAction::Zoom)][1] = 0;
         check(saveKeyboardBindings(path, legacy) && loadKeyboardBindings(path) == legacy,
               "versioned explicit mouse unbinding was restored");
-        check(WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", nullptr, path.c_str()) &&
+        check(WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", nullptr, path.wstring().c_str()) &&
               loadKeyboardBindings(path) == defaults, "legacy mouse controls were not restored");
         auto legacyCustom = legacy;
         check(assignKeyboardKey(legacyCustom, KeyboardAction::FireRight, 0, 'P') &&
@@ -147,7 +159,7 @@ int main() {
               assignKeyboardKey(legacyCustom, KeyboardAction::FireLeft, 0, 0) &&
               assignKeyboardKey(legacyCustom, KeyboardAction::FireLeft, 1, 'Z') &&
               saveKeyboardBindings(path, legacyCustom) &&
-              WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", nullptr, path.c_str()),
+              WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", nullptr, path.wstring().c_str()),
               "cannot prepare legacy custom controls");
         auto migratedCustom = legacyCustom;
         migratedCustom.keys[size_t(KeyboardAction::FireLeft)][0] = VK_RBUTTON;
@@ -157,7 +169,7 @@ int main() {
         auto legacyReassigned = legacy;
         check(assignKeyboardKey(legacyReassigned, KeyboardAction::Use, 1, VK_LBUTTON) &&
               saveKeyboardBindings(path, legacyReassigned) &&
-              WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", nullptr, path.c_str()),
+              WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", nullptr, path.wstring().c_str()),
               "cannot prepare explicitly reassigned legacy mouse fixture");
         auto migratedReassigned = legacyReassigned;
         migratedReassigned.keys[size_t(KeyboardAction::FireLeft)][1] = VK_RBUTTON;
@@ -169,7 +181,7 @@ int main() {
         noWheel.keys[size_t(KeyboardAction::NextWeapon)][1] = 0;
         check(saveKeyboardBindings(path, noWheel) && loadKeyboardBindings(path) == noWheel,
               "explicit wheel unbinding was restored");
-        check(WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", L"2", path.c_str()) &&
+        check(WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", L"2", path.wstring().c_str()) &&
               loadKeyboardBindings(path) == defaults, "version 2 fixed wheel controls were not migrated");
         auto customWheel = noWheel;
         check(assignKeyboardKey(customWheel, KeyboardAction::PreviousWeapon, 0, 'P') &&
@@ -177,7 +189,7 @@ int main() {
               assignKeyboardKey(customWheel, KeyboardAction::NextWeapon, 0, 0) &&
               assignKeyboardKey(customWheel, KeyboardAction::NextWeapon, 1, 'N') &&
               saveKeyboardBindings(path, customWheel) &&
-              WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", L"2", path.c_str()),
+              WritePrivateProfileStringW(L"Keyboard", L"BindingsVersion", L"2", path.wstring().c_str()),
               "cannot seed custom version 2 wheel migration");
         auto migratedWheel = customWheel;
         migratedWheel.keys[size_t(KeyboardAction::NextWeapon)][0] = kMouseWheelUp;
@@ -186,7 +198,7 @@ int main() {
         check(saveKeyboardBindings(path, selected), "cannot seed old settings dialogue migration");
         for (const auto name : {L"PreviousDialogueChoicePrimary", L"PreviousDialogueChoiceSecondary",
                                L"NextDialogueChoicePrimary", L"NextDialogueChoiceSecondary"})
-            check(WritePrivateProfileStringW(L"Keyboard", name, nullptr, path.c_str()) != FALSE,
+            check(WritePrivateProfileStringW(L"Keyboard", name, nullptr, path.wstring().c_str()) != FALSE,
                   "cannot remove new dialogue fields from an old settings fixture");
         auto oldSettings = selected;
         oldSettings.keys[size_t(KeyboardAction::PreviousDialogueChoice)] = defaults.keys[size_t(KeyboardAction::PreviousDialogueChoice)];

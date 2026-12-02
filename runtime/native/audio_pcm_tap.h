@@ -74,7 +74,7 @@ public:
             if (initializedEvent_ && captureEvent_)
                 writer_ = CreateThread(nullptr, 0, writerEntry, this, 0, nullptr);
             if (!writer_) {
-                std::fprintf(stderr, "AudioPcmTap: disabled; writer startup failed (%lu).\n", GetLastError());
+                std::fprintf(stderr, "AudioPcmTap: disabled; writer startup failed (%u).\n", unsigned(GetLastError()));
                 finish();
                 return false;
             }
@@ -248,14 +248,14 @@ private:
     void writeCapture() noexcept {
         const HANDLE wav = CreateFileW(wavPath_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (wav == INVALID_HANDLE_VALUE) {
-            std::fprintf(stderr, "AudioPcmTap: disabled; CREATE_NEW WAV failed (%lu), path=%ls\n", GetLastError(), wavPath_.c_str());
+            std::fprintf(stderr, "AudioPcmTap: disabled; CREATE_NEW WAV failed (%u), path=%ls\n", unsigned(GetLastError()), wavPath_.c_str());
             startupOk_.store(false, std::memory_order_release);
             SetEvent(initializedEvent_);
             return;
         }
         const HANDLE csv = CreateFileW(csvPath_.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (csv == INVALID_HANDLE_VALUE)
-            std::fprintf(stderr, "AudioPcmTap: optional CSV unavailable (%lu), path=%ls\n", GetLastError(), csvPath_.c_str());
+            std::fprintf(stderr, "AudioPcmTap: optional CSV unavailable (%u), path=%ls\n", unsigned(GetLastError()), csvPath_.c_str());
         startupOk_.store(true, std::memory_order_release);
         SetEvent(initializedEvent_);
         const DWORD wait = WaitForSingleObject(captureEvent_, INFINITE);

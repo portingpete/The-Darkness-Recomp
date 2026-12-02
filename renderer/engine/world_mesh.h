@@ -1,6 +1,11 @@
 #pragma once
 #include "stored_geometry.h"
 #include "simple_mesh.h"
+#if defined(__APPLE__)
+#include "world_control_block_allocator.h"
+#include "world_texture_capture_trace.h"
+#include <optional>
+#endif
 #include <atomic>
 #include <string>
 #include <string_view>
@@ -42,7 +47,17 @@ struct WorldSampler {
     float bias=0;
 };
 WorldSampler decodeWorldSampler(const std::array<uint32_t,6>& state) noexcept;
+#if defined(__APPLE__)
+// The GPU needs immutable geometry and prepared constants, not a second copy
+// of the 4 KiB engine constant bank used to validate those constants.
+struct WorldGeometry {
+    std::shared_ptr<const StoredGeometry> vertices, indices;
+    uint32_t firstIndex=0,indexCount=0;
+    explicit operator bool() const {return vertices && indices;}
+};
+#else
 // WorldGeometry is declared in simple_mesh.h (a queued command can carry one).
+#endif
 // Original82861698/8285E378 latch these words into the device. Surface objects
 // are temporary descriptors, not storage owners, and may be edited or recycled
 // before the render consumer executes the command.
@@ -96,6 +111,24 @@ struct WorldDraw : WorldSurfaceTargets {
     std::array<EngineVector,64> fragmentConstants{};
     std::array<uint16_t,16> textureIds{};
     uint16_t textureMask=0xFFFF; // Conservative original-source usage; manual draws retain all slots.
+#if defined(__APPLE__)
+    // Captured bound objects whose sampler descriptor was unsupported. The
+    // backend intersects this with reflected live slots before certifying an
+    // equivalent default. Synthetic/default samplers intentionally leave zero.
+    uint16_t capturedUnsupportedSamplerMask=0;
+    std::array<WorldTexture,16> textureObjects{};
+    std::array<WorldSampler,16> samplers{};
+    std::array<std::shared_ptr<const ColorImage>,16> textures{};
+    // Optional immutable capture outcomes for the bounded missing-texture
+    // diagnostic. A null sidecar never changes resource selection or proof.
+    std::shared_ptr<const WorldTextureCaptureTrace> textureCaptureTrace;
+    // Preserve the producer's reason if a required projector input is lost
+    // on a normal launch, before this draw crosses the render queue.
+    std::optional<WorldTextureCaptureTrace::Slot> droppedShadowTexture;
+    PromptRenderContext promptContext = PromptRenderContext::Menu;
+    bool subtitle = false;
+};
+#else
     std::array<WorldTexture,16> textureObjects{};
     std::array<WorldSampler,16> samplers{};
     std::array<std::shared_ptr<const ColorImage>,16> textures{};
@@ -138,6 +171,7 @@ struct WorldCaptureCounters {
 };
 WorldCaptureCounters worldCaptureCounters() noexcept;
 void recordSkippedMotionBatch();
+#endif
 uint16_t worldFragmentTextureMask(std::string_view name,uint32_t flags) noexcept;
 struct WorldResolve : WorldSurfaceTargets {
     WorldTexture destination;
@@ -202,6 +236,14 @@ struct ImmediateCaptureReason {
 bool snapshotImmediateWorldGeometry(uint8_t* base,uint32_t descriptor,uint32_t indices,uint32_t indexCount,
                                     std::shared_ptr<const StoredGeometry> stored,StoredDraw&,
                                     ImmediateCaptureReason* reason=nullptr) noexcept;
+#if defined(__APPLE__)
+// Cumulative retention attempts across producer threads. Collisions are
+// occupied, unequal small-snapshot buckets; oversized snapshots count as
+// misses without entering the fixed 512 * 16 KiB per-thread cache.
+struct ImmediateGeometryCachePerformance {uint64_t hits=0,misses=0,collisions=0,oversize=0;};
+ImmediateGeometryCachePerformance immediateGeometryCachePerformance() noexcept;
+void printImmediateGeometryCachePerformance();
+#endif
 bool prepareWorldVertexProgram(const EngineVertexBindingSnapshot&, WorldVertexOptions&, WorldVertexConstants&) noexcept;
 // Shader identity only. Live preparation separately validates stages, inputs
 // and constant ranges before publishing a draw; initialization uses authored
@@ -235,9 +277,31 @@ bool snapshotWorldDraw(uint8_t* base, const StoredDraw&, WorldDraw&) noexcept;
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,const StoredDraw&) noexcept;
 // Consume only the geometry references, and only after successful capture.
 std::shared_ptr<WorldDraw> captureWorldDraw(uint8_t* base,StoredDraw&&) noexcept;
+#if defined(__APPLE__)
+// ON-only TLS counts cover last-owner recycling on the CALLING thread,
+// including rejected captures. They count cleared rows, not guest reads,
+// process totals or host memory bandwidth. OFF does not initialize this TLS.
+struct WorldBankResetPerformance {
+    bool sparseEnabled=false;
+    uint64_t fullResets=0,sparseResets=0,publicMutableFallbacks=0;
+    uint64_t vertexRowsCleared=0,fragmentRowsCleared=0;
+};
+WorldBankResetPerformance worldBankResetPerformance() noexcept;
+void printWorldBankResetPerformance();
+struct WorldControlBlockCachePerformance {
+    bool requested = false, configured = false;
+    WorldControlBlock::Stats stats;
+};
+WorldControlBlockCachePerformance worldControlBlockCachePerformance() noexcept;
+void printWorldControlBlockCachePerformance();
+#endif
 bool snapshotWorldClear(uint8_t* base,uint32_t device,uint32_t flags,uint32_t color,
                         float depth,uint32_t stencil,WorldClear&) noexcept;
 void printWorldCounters();
 void recordWorldSubmission(WorldMaterial material);
+#if defined(__APPLE__)
+}
+#else
 void recordWorldSubmissions(WorldMaterial material,uint64_t count);
 }
+#endif

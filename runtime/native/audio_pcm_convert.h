@@ -1,12 +1,12 @@
 #pragma once
 #include "audio_driver.h"
 #include <cstring>
-#ifdef DARK_NATIVE_SSSE3
+#if defined(DARK_NATIVE_SSSE3) && DARK_NATIVE_SSSE3
 #include <tmmintrin.h>
 #endif
 
 namespace DarkRecomp::Native {
-#ifdef DARK_NATIVE_SSSE3
+#if defined(DARK_NATIVE_SSSE3) && DARK_NATIVE_SSSE3
 #ifdef __clang__
 [[gnu::target("ssse3")]]
 #endif
@@ -15,11 +15,11 @@ inline __m128 audioLoadPlanarBEFloat4(const uint8_t* source, __m128i endian) {
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(source)), endian));
 }
 #endif
-#if defined(DARK_NATIVE_SSSE3) && defined(__clang__)
+#if defined(DARK_NATIVE_SSSE3) && DARK_NATIVE_SSSE3 && defined(__clang__)
 [[gnu::target("ssse3")]]
 #endif
 inline void audioConvertPlanarBEFloatSamples(const uint8_t* planarBE, float* interleavedOut) {
-#ifdef DARK_NATIVE_SSSE3
+#if defined(DARK_NATIVE_SSSE3) && DARK_NATIVE_SSSE3
     static_assert(kAudioChannels == 6 && kAudioFramesPerSubmit % 4 == 0);
     const __m128i endian = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
     for (uint32_t frame = 0; frame < kAudioFramesPerSubmit; frame += 4) {

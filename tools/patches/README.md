@@ -48,11 +48,21 @@ memory, so these skip the null-page and MMIO checks of `PPC_LOAD_*` and
 `PPC_STORE_*`; MMIO stores marked by `eieio` keep `PPC_MM_STORE_*`. Output without
 the option is unchanged.
 
-`tools/build.ps1` runs `tools/setup_generator.py` before compiling. Setup builds
-the patch series in a temporary directory and recognizes the pinned original and
-every shipped intermediate version. It upgrades old installs, preserves unchanged
-timestamps, and validates all affected files before replacing any of them. Unknown
-local edits are preserved and reported. The Python setup script also accepts
+`xenonrecomp-portable-addressing.patch` follows the stack-access patch. Guest
+data pointers for vector, reservation, cache-zero and jump-buffer accesses pass
+through `PPCGuestPointer`. On Apple Silicon this maps
+Xenon's 4 KiB-biased E physical alias to the identical A backing view; macOS's
+16 KiB memory pages cannot directly represent that alias. Other hosts retain
+direct guest addressing. Scalar and stack accesses use the same helper in the context
+template. The template also handles ARM FPCR rounding encodings separately
+from x86 MXCSR.
+
+`tools/build.ps1` and `tools/build_macos.sh` run `tools/setup_generator.py`
+before compiling. Setup builds the patch series in a temporary directory and
+recognizes the pinned original and intermediate versions of both earlier patch
+series. It upgrades old installs, preserves unchanged timestamps, and validates
+all affected files before replacing any of them. Unknown local edits are
+preserved and reported. The Python setup script also accepts
 `--destination` for validating a separate clean generator checkout.
 
 When changing the generator after a release, append a patch to `PATCHES` in
