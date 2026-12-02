@@ -61,7 +61,7 @@ Launch Option is `--app-poll notify` for a shortcut targeting DarkRecomp.exe. It
 in Windows testing. A four-core replay showed more frame hitches and a repeat
 was still in the cutscene at the walking checkpoint. Clear the launch option
 to restore the default.
-[Canal Street measurements](docs/validation/issue-117/README.md)
+[Canal Street measurements](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/validation/issue-117/README.md)
 
 To update, open a newer installer AppImage and select the same dump and the same
 parent folder. Setup updates managed program files while preserving existing

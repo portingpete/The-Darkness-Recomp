@@ -726,7 +726,7 @@ timeout checks run normally.
 The default and `DARK_APP_POLL=1` use the yield-only loop. `DARK_APP_POLL=0`
 selects the original busy loop. The 30-second `[ApplicationPoll]` reports
 include pump passes, successful yields and host queue waits. See the
-[Canal Street CPU and frame-time measurements](docs/validation/issue-117/README.md).
+[Canal Street CPU and frame-time measurements](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/validation/issue-117/README.md).
 
 Measured with `chinatown-tour` at 60 FPS, the process restricted to four
 i9-14900K E-cores (`start /affinity F0000`) to approximate the reporter's CPU,

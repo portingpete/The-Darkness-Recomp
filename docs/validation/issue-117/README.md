@@ -8,20 +8,25 @@ thread times were sampled for the TID in the game's 30-second
 
 ## Replay
 
-Use a build with the queue notification change and a copy of the original
-disc. Start with identical graphics settings and seed both runs from the
-same shader cache. Run each mode with its own user-data directory and a
-fresh capture filename. The release executable accepts the following arguments.
+From the repository root, set `$disc` to the absolute path to the extracted
+game dump and `$privateRun` to a separate absolute user-data directory for
+each run. Use identical settings and seed both runs from the same shader
+cache. The example uses the Release build. For a single-config build, set
+`$exe` to `.\build_native\DarkRecomp.exe`.
 
 ```powershell
-.\DarkRecomp.exe --game-dir $disc --user-data-dir $privateRun --engine-preview --timeout-ms 315000 --test-skip-intros --windowed --width 1280 --height 720 --render-height 720 --fps 60 --no-vsync --language en --mute --preview-frame "$privateRun\shot.bmp" --test-input .\docs\validation\issue-117\canal-street-input.txt
+$exe = '.\build_native\Release\DarkRecomp.exe'
+$mode = 'yield' # Use 'notify' for the comparison run.
+& $exe --game-dir $disc --user-data-dir $privateRun --engine-preview --timeout-ms 315000 `
+    --test-skip-intros --windowed --width 1280 --height 720 --render-height 720 --fps 60 `
+    --no-vsync --language en --mute --preview-frame "$privateRun\shot.bmp" `
+    --test-input .\docs\validation\issue-117\canal-street-input.txt --app-poll $mode
 ```
 
 The [input script](canal-street-input.txt) loads Chinatown, walks through the
 transfer passage, turns in Canal Street station and holds the final view.
-Append `--app-poll yield` for the control or `--app-poll notify` for queue
-notifications. The paired benchmark executables selected notifications by default
-and used `DARK_APP_POLL=1` for the yield control. Check the mode in the log.
+Check the selected mode in the log. The benchmark prototypes used notifications
+by default and selected yield with `DARK_APP_POLL=1`.
 
 ## Windows measurements
 
@@ -49,7 +54,7 @@ use its first 40 seconds.
 
 The unrestricted notification run also had a guest render gap of at least
 455 ms during the hold. On four cores the 17 long intervals in the matched
-notification run each contained 15–22 successful reads of the unchanged
+notification run each contained 15 to 22 successful reads of the unchanged
 counter. The yield run had zero. In a second notification run the camera
 remained in the arrival cutscene at the walking checkpoints, so its walking
 and hold samples are excluded. The cause of that progression difference is
