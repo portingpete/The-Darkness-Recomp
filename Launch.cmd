@@ -3,7 +3,7 @@ rem The Darkness Recomp - single launcher.
 rem Usage: Launch.cmd [mode] [extra game arguments...]
 rem   play (default) - play with sound
 rem   low-native     - reduced detail at native 1080p
-rem   low-upscaled   - original detail upscaled from 432p to 1080p
+rem   low-upscaled   - original detail upscaled from 432p, prefers 1080p60
 rem   quality-native - original detail at native 1080p
 rem   mute           - play muted
 rem   preview        - engine preview build (muted by default)
@@ -66,7 +66,8 @@ set "PRESET_ARGS=--display-1080p60 --fullscreen --width 1920 --height 1080 --fps
 if /i "%MODE%"=="low-native" goto reduced_detail
 for %%V in (DARK_DIRECT_10BIT_DISPLAY DARK_PACK_STATIC_VERTICES DARK_PACK_SKIN_VERTICES DARK_DISABLE_SHADOW_MAPS DARK_DISABLE_DEPTH_FOG DARK_MATERIAL_MODE DARK_SPARSE_EXPOSURE DARK_LOW_SURFACE_DETAIL DARK_MATERIAL_VERTEX DARK_MATERIAL_MIP_BIAS DARK_NEAR_LIGHTS DARK_MODEL_LOD_OFFSET) do set "%%V="
 if /i "%MODE%"=="low-upscaled" (
-    set "PRESET_ARGS=%PRESET_ARGS% --render-height 432"
+    rem Fullscreen uses the active monitor dimensions after the optional mode switch.
+    set "PRESET_ARGS=--prefer-display-1080p60 --fullscreen --fps 60 --no-vsync --show-fps --render-height 432"
 ) else (
     set "PRESET_ARGS=%PRESET_ARGS% --render-height 1080"
 )
@@ -258,7 +259,7 @@ echo Usage: Launch.cmd [mode] [extra game arguments...]
 echo.
 echo   play ^(default^)  Play with sound.
 echo   low-native      Low-end: native 1080p with reduced detail.
-echo   low-upscaled    Low-end: 432p upscaled to 1080p with saved visual settings.
+echo   low-upscaled    Low-end: 432p upscaled to 1080p60 or the current desktop mode.
 echo   quality-native  Native 1080p with saved visual settings.
 echo   mute            Play muted.
 echo   preview         Engine preview build (muted by default).

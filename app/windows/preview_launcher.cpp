@@ -39,23 +39,25 @@ class PlayDisplayMode {
         return mode.dmPelsWidth == 1920 && mode.dmPelsHeight == 1080 &&
                mode.dmDisplayFrequency == 60 && !(mode.dmDisplayFlags & DM_INTERLACED);
     }
-    void captureDesktop() {
+    bool captureDesktop() {
         UINT32 pathCount = 0, modeCount = 0;
         LONG status;
         do {
             if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
-                throw std::runtime_error("Cannot read the active display configuration.");
+                return false;
             paths_.resize(pathCount);
             modes_.resize(modeCount);
             status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths_.data(),
                                         &modeCount, modes_.data(), nullptr);
         } while (status == ERROR_INSUFFICIENT_BUFFER);
-        if (status != ERROR_SUCCESS) throw std::runtime_error("Cannot capture desktop signal timings.");
+        if (status != ERROR_SUCCESS || !pathCount || !modeCount) return false;
         paths_.resize(pathCount);
         modes_.resize(modeCount);
+        return true;
     }
 public:
-    void enter() {
+    // False means Windows offered no usable mode and the desktop is unchanged.
+    bool enter() {
         session_.value = CreateMutexW(nullptr, FALSE, L"Local\\DarkRecompTemporaryDisplayMode");
         if (!session_.value) throw std::runtime_error("Cannot reserve the game display session.");
         if (GetLastError() == ERROR_ALREADY_EXISTS)
@@ -63,27 +65,28 @@ public:
         MONITORINFOEXW monitor{};
         monitor.cbSize = sizeof(monitor);
         if (!GetMonitorInfoW(MonitorFromPoint({0,0}, MONITOR_DEFAULTTOPRIMARY), &monitor))
-            throw std::runtime_error("Cannot identify the primary monitor.");
+            return false;
         device_ = monitor.szDevice;
         original_.dmSize = sizeof(original_);
         if (!EnumDisplaySettingsExW(device_.c_str(), ENUM_CURRENT_SETTINGS, &original_, 0))
-            throw std::runtime_error("Cannot read the current desktop mode.");
-        if (isGameMode(original_)) return;
-        captureDesktop();
+            return false;
+        if (isGameMode(original_)) return true;
         DEVMODEW mode{};
         mode.dmSize = sizeof(mode);
         for (DWORD i = 0; EnumDisplaySettingsExW(device_.c_str(), i, &mode, 0); ++i) {
             if (!isGameMode(mode) || mode.dmBitsPerPel != original_.dmBitsPerPel) continue;
+            if (paths_.empty() && !captureDesktop()) return false;
             mode.dmFields = fields;
             if (ChangeDisplaySettingsExW(device_.c_str(), &mode, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL)
                 continue;
             changed_ = true;
             DEVMODEW actual{};
             actual.dmSize = sizeof(actual);
-            if (EnumDisplaySettingsExW(device_.c_str(), ENUM_CURRENT_SETTINGS, &actual, 0) && isGameMode(actual)) return;
-            throw std::runtime_error("Windows did not activate the requested 1080p 60 Hz mode.");
+            if (EnumDisplaySettingsExW(device_.c_str(), ENUM_CURRENT_SETTINGS, &actual, 0) && isGameMode(actual)) return true;
+            if (!restore()) throw std::runtime_error("Windows could not restore the original desktop mode.");
+            return false;
         }
-        throw std::runtime_error("The monitor could not switch to 1920x1080 at 60 Hz.");
+        return false;
     }
     bool restore() {
         if (!changed_) return true;
@@ -107,7 +110,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         bool muted = true;
         bool captureFrames = false;
         bool shadowCapture = false;
-        bool temporaryDisplay = false;
+        enum class DisplayRequest { Desktop, Prefer1080p60, Require1080p60 };
+        auto displayRequest = DisplayRequest::Desktop;
         int argumentCount=0;
         auto rawArguments=CommandLineToArgvW(GetCommandLineW(),&argumentCount);
         if(!rawArguments)throw std::runtime_error("Cannot parse launcher arguments.");
@@ -120,7 +124,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             else if (option == L"--mute") muted = true;
             else if (option == L"--capture-frames") captureFrames = true;
             else if (option == L"--shadow-capture") shadowCapture = true;
-            else if (option == L"--display-1080p60") temporaryDisplay = true;
+            else if (option == L"--display-1080p60") displayRequest = DisplayRequest::Require1080p60;
+            else if (option == L"--prefer-display-1080p60") displayRequest = DisplayRequest::Prefer1080p60;
             else if(option==L"--game-dir") {
                 if(++i==argumentCount)throw std::runtime_error("--game-dir requires a directory.");
                 requestedGameDirectory=std::filesystem::absolute(rawArguments[i]);
@@ -179,7 +184,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         startup.hStdInput = input.value;
         PROCESS_INFORMATION process{};
         PlayDisplayMode displayMode;
-        if (temporaryDisplay) displayMode.enter();
+        const bool temporaryDisplay = displayRequest != DisplayRequest::Desktop;
+        if (temporaryDisplay && !displayMode.enter()) {
+            if (displayRequest == DisplayRequest::Require1080p60)
+                throw std::runtime_error("The monitor could not switch to 1920x1080 at 60 Hz.");
+            constexpr char message[] = "[Display] 1080p60 unavailable. Using the current desktop mode.\r\n";
+            DWORD written = 0;
+            WriteFile(log.value, message, sizeof(message) - 1, &written, nullptr);
+        }
         // Inherit the interactive launcher's desktop. CREATE_NO_WINDOW suppresses
         // only a console; the child's native game window remains visible.
         if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE,

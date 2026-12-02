@@ -292,7 +292,7 @@ Do not post game files.
 <summary>Launchers and diagnostic recording</summary>
 
 - `Launch.cmd` — Play with sound
-- `Launch.cmd low-upscaled` — Render at 768×432 and upscale to 1080p with your saved visual settings
+- `Launch.cmd low-upscaled` — Render at 432p with your saved visual settings and upscale to fullscreen. If 1080p60 is unavailable, use the current desktop resolution and refresh rate.
 - `Launch.cmd low-native` — Render at native 1080p with reduced detail, shorter draw distance, and bloom disabled
 - `Launch.cmd quality-native` — Render at native 1080p with your saved visual settings
 - `LaunchWithSettings.cmd` — Choose settings and language, then play with sound
