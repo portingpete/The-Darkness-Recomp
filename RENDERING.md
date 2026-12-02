@@ -714,18 +714,19 @@ with the engine, display and worker threads for every core and for those
 locks. The host can wait after the pump returns at `825A4388`, where the
 application thread holds none of those locks.
 
-With `DARK_APP_POLL=notify`, the per-frame call from `820DE198` can wait on a host
-condition variable after an empty pump. The producer at `82236248` publishes after submitting
-work. The buffer-return path at `825A46A0` publishes after signaling the
-guest event. A generation sampled before entering the guest wait catches
-publications that raced the empty check. A one-millisecond timeout lets the
-guest recheck other state. If the pump found a fence, it still yields and
-rechecks the fence through the guest code. All guest queue operations and
-timeout checks run normally.
+With `--app-poll notify` (or `DARK_APP_POLL=notify`), the application frame
+callback can wait on a Windows auto-reset event after an empty pump. The
+submit path at `82236248` and the buffer-return path at `825A46A0` signal it.
+A publication between the empty check and the wait leaves the event signaled.
+One frame callback owns the event until it returns. Other concurrent callers
+yield, and a pump that found a fence still polls it through the guest code.
 
-The default and `DARK_APP_POLL=1` use the yield-only loop. `DARK_APP_POLL=0`
-selects the original busy loop. The 30-second `[ApplicationPoll]` reports
-include pump passes, successful yields and host queue waits. See the
+The host waits for either a publication or a one-millisecond relative
+deadline using the runtime's high-resolution timer where supported. The guest
+then checks its own clock and queue again. The default is yield.
+`DARK_APP_POLL=0` selects the original busy loop. Every 30 seconds,
+`[ApplicationPoll]` reports passes, successful yields, queue waits, timeouts
+and queue waits whose elapsed time exceeded 4 ms. See the
 [Canal Street CPU and frame-time measurements](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/validation/issue-117/README.md).
 
 Measured with `chinatown-tour` at 60 FPS, the process restricted to four

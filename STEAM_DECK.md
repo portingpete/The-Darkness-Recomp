@@ -56,11 +56,11 @@ Mode. Steam uses the Proton tool selected in its shortcut; the desktop launcher
 uses the UMU and GE-Proton installed by the wizard. Steam Deck gameplay,
 performance, controls and suspend/resume still require actual hardware testing.
 
-For investigating a saturated application worker, the experimental Steam
-Launch Option is `--app-poll notify` for a shortcut targeting DarkRecomp.exe. It lowered worker CPU use
-in Windows testing. A four-core replay showed more frame hitches and a repeat
-was still in the cutscene at the walking checkpoint. Clear the launch option
-to restore the default.
+For investigating a saturated application worker, set the Steam Launch Option
+to `--app-poll notify` on a shortcut targeting DarkRecomp.exe. This experimental
+mode reduced worker CPU use and improved guest frame timing over the earlier
+notification mode in a four-core Windows replay. Clear the option to restore
+the default yield mode. Steam Deck frame pacing still needs hardware testing.
 [Canal Street measurements](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/validation/issue-117/README.md)
 
 To update, open a newer installer AppImage and select the same dump and the same
