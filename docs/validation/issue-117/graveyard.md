@@ -86,3 +86,59 @@ return measured 37.24 / 27.34 / 37.89 ms with yield and 33.76 / 20.50 /
 33.53 ms with notify. This timeline metric sums process cycles across
 threads. The camera positions and draw counts differed between runs.
 Performance on a physical Steam Deck remains unverified.
+
+## Accepted presents at 256 MiB
+
+The Windows DXVK 3.2 replay used the same four physical E-cores, RTX 5080,
+warm shader seed, 720p output, and courtyard route. The diagnostic hardware
+cap held both image-cache budgets at 256 MiB at all three bearings. FPS is
+the reciprocal of the mean interval between successful world presents.
+Worker CPU is the application polling thread's kernel and user time divided
+by elapsed time, expressed as a percentage of one logical CPU.
+
+The baseline was the squash merge of #193 (`c8037b8`). Its ten-second holds
+delivered 33.90 / 60.00 / 31.49 FPS at A, B and A return. Dense-view p99
+intervals were 34.06 and 37.30 ms.
+
+An intermediate native D3D11 trace on the same four cores isolated decoded
+output allocation. Across 709 dense guest frames, decoding still cost
+6.19 ms/frame after vectorizing the block and channel conversion. Allocating
+the BC outputs took 2.34 ms/frame. The Windows decoder can now reuse up to
+3 MiB of free vector storage after the last owner releases an image.
+This storage is separate from the CPU and GPU image-cache limits. All
+texels are overwritten from the current source before publication.
+
+The following paired runs used the same executable built from `7ed349e`.
+Each camera hold lasted 30 seconds. Both modes submitted about 2,900 world
+draws in the dense views, retained both pistols and the HUD, and recorded
+zero deferred uploads. Dense-view upload traffic averaged 12.1–13.3 MiB per
+accepted interval. The poses differed by up to 1.57 game units and 3.03°.
+
+| Poll mode | View | Accepted FPS | p99 (ms) | Intervals over 33 ms | Worker CPU | Mean process CPU (ms/frame) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Notify | A | 59.10 | 26.29 | 7 | 62.3% | 44.97 |
+| Notify | B | 60.00 | 19.60 | 1 | 46.0% | 19.58 |
+| Notify | A return | 59.96 | 17.56 | 0 | 60.5% | 44.37 |
+| Yield | A | 59.96 | 17.31 | 1 | 76.4% | 46.45 |
+| Yield | B | 60.00 | 17.61 | 0 | 81.6% | 25.81 |
+| Yield | A return | 59.95 | 17.40 | 1 | 76.0% | 46.77 |
+
+Compared with yield, notify used 4.6% less aggregate process CPU per second
+on arrival and 5.1% less on return. The longest first-arrival notify
+interval was 102.46 ms. The engine thread consumed 12.85 ms of CPU during
+its 108.29 ms producer interval. The display thread spent 94.49 ms waiting
+for engine output in the accepted interval.
+
+A fresh notify replay on the same executable delivered 59.97 / 60.00 /
+59.27 FPS, with p99 intervals of 17.23 / 17.96 / 23.44 ms. The longest
+interval on first arrival was 31.53 ms. The repeat's slow frames instead
+clustered on return, with a 45.32 ms maximum. Engine CPU in that frame was
+13.24 ms across 48.63 ms of producer wall time. Both replays held 60 FPS
+over sustained stretches of the dense view, with intermittent late frames.
+The captures do not identify what delayed the producer on those frames.
+
+With the ordinary Release executable and automatic budgeting, notify
+delivered 60.00 FPS in all three ten-second holds. The selected cache
+budget ranged from 1,066 to 1,482 MiB across the holds. P99 intervals were
+17.32 / 18.66 / 17.75 ms. The larger-cache and fixed-budget results use
+the same Windows host. Steam Deck frame pacing requires a hardware replay.
