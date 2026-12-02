@@ -74,7 +74,7 @@ public:
                             FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) {
             records_.reset();
-            std::fprintf(stderr, "[AudioResamplerTrace] CREATE_NEW failed error=%lu\n", GetLastError());
+            std::fprintf(stderr, "[AudioResamplerTrace] CREATE_NEW failed error=%u\n", unsigned(GetLastError()));
             return;
         }
         LARGE_INTEGER frequency{};
@@ -85,7 +85,7 @@ public:
         done_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (done_) writer_ = CreateThread(nullptr, 0, writerEntry, this, 0, nullptr);
         if (!writer_) {
-            std::fprintf(stderr, "[AudioResamplerTrace] writer startup failed error=%lu\n", GetLastError());
+            std::fprintf(stderr, "[AudioResamplerTrace] writer startup failed error=%u\n", unsigned(GetLastError()));
             finish();
             return;
         }

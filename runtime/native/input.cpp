@@ -372,7 +372,7 @@ void NativeInput::controllerWorker() {
                 }
                 if (result == ERROR_SUCCESS) lastSent[user] = vibration;
                 else if (result != ERROR_DEVICE_NOT_CONNECTED && motorErrors[user] != result)
-                    std::fprintf(stderr, "[Input] Background vibration user=%u status=%lu\n", user, result);
+                    std::fprintf(stderr, "[Input] Background vibration user=%u status=%u\n", user, unsigned(result));
                 motorErrors[user] = result;
                 sent[user] = version;
             }
@@ -1008,7 +1008,7 @@ DWORD NativeInput::getState(Memory& owner, uint32_t user, uint32_t flags, uint32
     auto& slot = slots_[user];
     if (status != ERROR_SUCCESS && !(status == ERROR_DEVICE_NOT_CONNECTED && keyboard)) {
         memset(PPCGuestPointer(owner.base(), output), 0, 16);
-        if (slot.connected) fprintf(stderr, "[Input] user=%u disconnected status=%lu\n", user, status);
+        if (slot.connected) fprintf(stderr, "[Input] user=%u disconnected status=%u\n", user, unsigned(status));
         slot.connected = false;
         updatePromptSourceLocked(user, XINPUT_GAMEPAD{}, false, false);
         return status;

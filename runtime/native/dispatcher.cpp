@@ -42,10 +42,10 @@ SIZE_T querySpanRegion(uint8_t* base, uint8_t* cursor, uint32_t requestedBytes,
             const auto origin = reinterpret_cast<uintptr_t>(base);
             return value >= origin && value - origin < PPC_MEMORY_SIZE ? uint64_t(value - origin) : UINT64_MAX;
         };
-        std::fprintf(stderr, "[DispatcherRegion] sequence=%llu tickMs=%llu tid=%lu guest=0x%08llX host=%p requestBytes=%u resultBytes=%llu regionHost=%p regionGuest=0x%llX regionBytes=%llu allocationHost=%p allocationGuest=0x%llX state=0x%lX protect=0x%lX type=0x%lX\n",
-            sample, GetTickCount64(), GetCurrentThreadId(), guestAddress(cursor), cursor, requestedBytes,
+        std::fprintf(stderr, "[DispatcherRegion] sequence=%llu tickMs=%llu tid=%u guest=0x%08llX host=%p requestBytes=%u resultBytes=%llu regionHost=%p regionGuest=0x%llX regionBytes=%llu allocationHost=%p allocationGuest=0x%llX state=0x%X protect=0x%X type=0x%X\n",
+            sample, GetTickCount64(), unsigned(GetCurrentThreadId()), guestAddress(cursor), cursor, requestedBytes,
             uint64_t(result), info->BaseAddress, guestAddress(info->BaseAddress), uint64_t(info->RegionSize),
-            info->AllocationBase, guestAddress(info->AllocationBase), info->State, info->Protect, info->Type);
+            info->AllocationBase, guestAddress(info->AllocationBase), unsigned(info->State), unsigned(info->Protect), unsigned(info->Type));
     }
     return result;
 }

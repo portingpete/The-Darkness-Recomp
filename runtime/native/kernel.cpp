@@ -3299,8 +3299,8 @@ PPC_FUNC(__imp__NtWaitForSingleObjectEx) {
                 if (caller == 0x82107680u && uint64_t(ctx.r1.u32) + 220 <= PPC_MEMORY_SIZE &&
                     guestBufferAccessible(ctx.r1.u32 + 216, 4))
                     outerCaller = memory->read32(ctx.r1.u32 + 216);
-                std::fprintf(stderr, "[EngineWait] sequence=%u tick=%llu tid=%lu handle=0x%08X event=%u thread=%u alertable=%u hasTimeout=%u ticks=%lld waitUs=%lld result=0x%08X guest=0x%08X lr=0x%08X r31=0x%08X caller=0x%08X outerCaller=0x%08X\n",
-                    sequence, GetTickCount64(), GetCurrentThreadId(), ctx.r3.u32,
+                std::fprintf(stderr, "[EngineWait] sequence=%u tick=%llu tid=%u handle=0x%08X event=%u thread=%u alertable=%u hasTimeout=%u ticks=%lld waitUs=%lld result=0x%08X guest=0x%08X lr=0x%08X r31=0x%08X caller=0x%08X outerCaller=0x%08X\n",
+                    sequence, GetTickCount64(), unsigned(GetCurrentThreadId()), ctx.r3.u32,
                     unsigned(target->isEvent), unsigned(target->isThread), unsigned(ctx.r5.u32 != 0),
                     unsigned(ctx.r6.u32 != 0), static_cast<long long>(ticks),
                     static_cast<long long>(waitUs), uint32_t(result), ctx.lastFunction,
@@ -3314,7 +3314,7 @@ PPC_FUNC(__imp__NtWaitForSingleObjectEx) {
     // those successes within the startup trace limit too: logging each refill
     // contends on stderr and periodically flushes its buffer during playback.
     if (log < 40 || (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT && result != WAIT_IO_COMPLETION))
-        fprintf(stderr, "[Sync] wait tid=%lu handle=0x%08X timeout=%u result=0x%08X guest=0x%08X lr=0x%08X\n", GetCurrentThreadId(), ctx.r3.u32, uint32_t(timeout), uint32_t(result), ctx.lastFunction, uint32_t(ctx.lr));
+        fprintf(stderr, "[Sync] wait tid=%u handle=0x%08X timeout=%u result=0x%08X guest=0x%08X lr=0x%08X\n", unsigned(GetCurrentThreadId()), ctx.r3.u32, uint32_t(timeout), uint32_t(result), ctx.lastFunction, uint32_t(ctx.lr));
     ctx.r3.u64 = result == WAIT_FAILED ? 0xc0000008 : result;
 }PPC_FUNC(__imp__NtClose) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr));
@@ -3432,7 +3432,7 @@ static DWORD WINAPI guestThreadMain(void* raw) {
     currentContext = &start->ctx;
     currentThread = start->object;
     start->ctx.fpscr.loadFromHost();
-    fprintf(stderr, "[Thread] worker start tid=%lu entry=0x%08X argument=0x%08X\n", GetCurrentThreadId(), start->entry, start->argument);
+    fprintf(stderr, "[Thread] worker start tid=%u entry=0x%08X argument=0x%08X\n", unsigned(GetCurrentThreadId()), start->entry, start->argument);
     DWORD result = 0;
     try {
         StallProfiler::Scope guest(StallProfiler::Section::Guest, "guest-thread-entry",
@@ -3451,7 +3451,7 @@ static DWORD WINAPI guestThreadMain(void* raw) {
         uint32_t state = memory->read32(start->object->guestAddress + 4);
         memory->write32(start->object->guestAddress + 4, (state & 0xffffff00u) | 1u);
     }
-    fprintf(stderr, "[Thread] worker exit tid=%lu entry=0x%08X result=%lu\n", GetCurrentThreadId(), start->entry, result);
+    fprintf(stderr, "[Thread] worker exit tid=%u entry=0x%08X result=%u\n", unsigned(GetCurrentThreadId()), start->entry, unsigned(result));
     currentContext = nullptr;
     currentThread.reset();
     return result;
@@ -3523,7 +3523,7 @@ PPC_FUNC(__imp__ExCreateThread) {
     memory->write32(out, guestHandle);
     if (idOut) memory->write32(idOut, id);
     start.release();
-    fprintf(stderr, "[Thread] created handle=0x%08X id=%lu entry=0x%08X startup=0x%08X\n", guestHandle, id, entry, startup);
+    fprintf(stderr, "[Thread] created handle=0x%08X id=%u entry=0x%08X startup=0x%08X\n", guestHandle, unsigned(id), entry, startup);
     if (!(flags & 1)) {
         if (ResumeThread(handle) == DWORD(-1)) PPC_RECOMP_FAILURE(ctx, entry, "Windows failed to start guest thread");
     }

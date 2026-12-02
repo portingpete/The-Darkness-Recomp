@@ -576,10 +576,10 @@ void printContext(const PPCContext& ctx) {
 LONG exceptionFilter(EXCEPTION_POINTERS* exception) {
     _lock_file(stderr);
     auto* record = exception->ExceptionRecord;
-    fprintf(stderr, "[FAULT] Windows exception 0x%08lX at %p", record->ExceptionCode, record->ExceptionAddress);
+    fprintf(stderr, "[FAULT] Windows exception 0x%08X at %p", unsigned(record->ExceptionCode), record->ExceptionAddress);
     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
         uintptr_t address = record->ExceptionInformation[1];
-        fprintf(stderr, "; access=%llu address=%p", record->ExceptionInformation[0], reinterpret_cast<void*>(address));
+        fprintf(stderr, "; access=%llu address=%p", static_cast<unsigned long long>(record->ExceptionInformation[0]), reinterpret_cast<void*>(address));
         if (memory) {
             uintptr_t base = uintptr_t(memory->base());
             if (address >= base && address - base < PPC_MEMORY_SIZE)
@@ -587,8 +587,8 @@ LONG exceptionFilter(EXCEPTION_POINTERS* exception) {
             fprintf(stderr, " (guest-base=%p)", reinterpret_cast<void*>(base));
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)))
-                fprintf(stderr, " mem-state=0x%lX protect=0x%lX type=0x%lX",
-                    info.State, info.Protect, info.Type);
+                fprintf(stderr, " mem-state=0x%X protect=0x%X type=0x%X",
+                    unsigned(info.State), unsigned(info.Protect), unsigned(info.Type));
         }
     }
 #if !defined(__APPLE__)
