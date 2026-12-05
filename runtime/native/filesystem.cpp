@@ -27,6 +27,8 @@ constexpr uint32_t invalidParameter = 0xc000000d, invalidHandle = 0xc0000008, pa
 constexpr uint32_t nameInvalid = 0xc0000033, noDevice = 0xc000000e, writeProtected = 0xc00000a2;
 constexpr uint32_t pending = 0x103;
 constexpr uint32_t accessViolation = 0xc0000005;
+constexpr uint32_t noIntermediateBuffering = 0x08;
+constexpr uint32_t synchronousIo = 0x30, nonDirectoryFile = 0x40;
 bool fileGuestSpan(uint32_t address, uint32_t bytes, bool writable) {
     if (!address || uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
     uint64_t cursor = address, end = cursor + bytes;
@@ -57,8 +59,7 @@ void ioStatus(uint32_t pointer, uint32_t status, uint32_t bytes) {
 }
 bool invalidUnbufferedRequest(bool unbuffered, uint32_t length, const LARGE_INTEGER* offset) {
     // Unbuffered native I/O requires sector-multiple lengths and offsets. All
-    // supported volumes use at least 512-byte sectors; leave stricter device
-    // alignment to ntdll. Wine's regular-file path omits this minimum check.
+    // guest requests use a 512-byte minimum even on buffered host handles.
     // Zero-length requests, implicit positions and negative native sentinels
     // retain their native handling. Guest buffer alignment uses bounce buffers.
     return unbuffered && length && ((length & 511) ||
@@ -238,14 +239,20 @@ uint32_t create(PPCContext& ctx, uint32_t out, uint32_t access, uint32_t attribu
         if (allocationPointer) allocation.QuadPart = read64(allocationPointer);
         using Create = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
             PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+        // The disc streamer reads two 2 KiB sectors separately at startup.
+        // A host volume with 4 KiB logical sectors rejects those direct reads.
+        // Use buffered host I/O for asynchronous disc files while retaining
+        // the guest's alignment checks and file mode.
+        const bool asyncDiscFile = !resolved.writable && (options & (synchronousIo | nonDirectoryFile)) == nonDirectoryFile;
+        const uint32_t hostOptions = asyncDiscFile ? options & ~noIntermediateBuffering : options;
         status = uint32_t(nt<Create>(ctx, "NtCreateFile")(&handle, access, &attrs, &nativeIo,
             allocationPointer ? &allocation : nullptr, fileAttributes,
-            resolved.videoModFile ? sharing | FILE_SHARE_READ : sharing, disposition, options, nullptr, 0));
+            resolved.videoModFile ? sharing | FILE_SHARE_READ : sharing, disposition, hostOptions, nullptr, 0));
         if (int32_t(status) >= 0) {
             uint32_t id = storeObject(handle);
             auto stored = object(id);
             stored->isFile = true; stored->path = resolved.path; stored->writable = resolved.writable;
-            stored->unbuffered = (options & 8) != 0;
+            stored->hostUnbuffered = (hostOptions & noIntermediateBuffering) != 0;
             stored->fileOpenOptions = options;
             stored->cachedWeaponFile = std::move(resolved.cachedWeaponFile);
             stored->videoModFile = std::move(resolved.videoModFile);
@@ -323,7 +330,7 @@ PPC_FUNC(__imp__NtReadFile) {
     }
     LARGE_INTEGER offset{};
     if (ctx.r10.u32) offset.QuadPart = read64(ctx.r10.u32);
-    if (invalidUnbufferedRequest(file->unbuffered, ctx.r9.u32, ctx.r10.u32 ? &offset : nullptr)) {
+    if (invalidUnbufferedRequest(file->fileOpenOptions & noIntermediateBuffering, ctx.r9.u32, ctx.r10.u32 ? &offset : nullptr)) {
         ioStatus(ios, invalidParameter, 0); ctx.r3.u64 = invalidParameter; return;
     }
     uint32_t apc = ctx.r5.u32, argument = ctx.r6.u32;
@@ -358,7 +365,7 @@ PPC_FUNC(__imp__NtReadFile) {
     IO_STATUS_BLOCK result{};
     std::unique_ptr<void, decltype(&_aligned_free)> aligned(nullptr, _aligned_free);
     void* destination = PPCGuestPointer(base, uint32_t(ctx.r8.u32));
-    if (file->unbuffered && ctx.r9.u32) {
+    if (file->hostUnbuffered && ctx.r9.u32) {
         aligned.reset(_aligned_malloc(ctx.r9.u32, 4096));
         if (!aligned) { CloseHandle(completion); ioStatus(ios, 0xc0000017, 0); ctx.r3.u64 = 0xc0000017; return; }
         destination = aligned.get();
@@ -387,8 +394,9 @@ PPC_FUNC(__imp__NtReadFile) {
         if (event) SetEvent(event->handle);
     }
     if (FileTraceEnabled() || int32_t(status) < 0)
-        fprintf(stderr, "[File] read '%ls' offset=0x%llX bytes=%llu status=0x%08X\n",
-                file->path.filename().wstring().c_str(), uint64_t(offset.QuadPart), uint64_t(result.Information), status);
+        fprintf(stderr, "[File] read '%ls' offset=0x%llX bytes=%llu status=0x%08X requested=%u options=0x%08X\n",
+                file->path.filename().wstring().c_str(), uint64_t(offset.QuadPart), uint64_t(result.Information),
+                status, ctx.r9.u32, file->fileOpenOptions);
     ctx.r3.u64 = status;
 }
 PPC_FUNC(__imp__NtQueryInformationFile) {
@@ -433,7 +441,9 @@ PPC_FUNC(__imp__NtQueryInformationFile) {
         for (uint32_t i = 0; i < qwords; ++i) write64(out + i * 8, reinterpret_cast<uint64_t*>(bytes)[i]);
         if (kind == 4 || kind == 5 || kind == 34) memory->write32(out + qwords * 8, *reinterpret_cast<uint32_t*>(bytes + qwords * 8));
         if (kind == 5) memcpy(PPCGuestPointer(base, uint32_t(out)) + 20, bytes + 20, 2);
-        if (kind == 16 || kind == 17) memory->write32(out, *reinterpret_cast<uint32_t*>(bytes));
+        if (kind == 16) memory->write32(out, *reinterpret_cast<uint32_t*>(bytes) |
+                                             (file->fileOpenOptions & noIntermediateBuffering));
+        if (kind == 17) memory->write32(out, *reinterpret_cast<uint32_t*>(bytes));
     }
     ioStatus(ios, status, int32_t(status) >= 0 ? size : 0);
     ctx.r3.u64 = status;
@@ -471,6 +481,9 @@ PPC_FUNC(__imp__NtSetInformationFile) {
         input[0] = (*PPCGuestPointer(base, uint32_t(in))) ? 1 : 0;
     } else {
         int64_t value = int64_t(read64(in));
+        if (kind == 14 && !file->hostUnbuffered && (file->fileOpenOptions & noIntermediateBuffering) && (value & 511)) {
+            ioStatus(ios, invalidParameter, 0); ctx.r3.u64 = invalidParameter; return;
+        }
         if (value < 0 && kind != 14) {
             ioStatus(ios, invalidParameter, 0); ctx.r3.u64 = invalidParameter; return;
         }
@@ -605,7 +618,7 @@ PPC_FUNC(__imp__NtWriteFile) {
     }
     LARGE_INTEGER offset{};
     if (ctx.r10.u32) offset.QuadPart = read64(ctx.r10.u32);
-    if (invalidUnbufferedRequest(file->unbuffered, ctx.r9.u32, ctx.r10.u32 ? &offset : nullptr)) {
+    if (invalidUnbufferedRequest(file->fileOpenOptions & noIntermediateBuffering, ctx.r9.u32, ctx.r10.u32 ? &offset : nullptr)) {
         ioStatus(ios, invalidParameter, 0); ctx.r3.u64 = invalidParameter; return;
     }
     uint32_t apc = ctx.r5.u32, argument = ctx.r6.u32;
@@ -615,7 +628,7 @@ PPC_FUNC(__imp__NtWriteFile) {
     IO_STATUS_BLOCK result{};
     std::unique_ptr<void, decltype(&_aligned_free)> aligned(nullptr, _aligned_free);
     const void* source = PPCGuestPointer(base, uint32_t(ctx.r8.u32));
-    if (file->unbuffered && ctx.r9.u32) {
+    if (file->hostUnbuffered && ctx.r9.u32) {
         aligned.reset(_aligned_malloc(ctx.r9.u32 ? ctx.r9.u32 : 1, 4096));
         if (!aligned) { CloseHandle(completion); ioStatus(ios, 0xc0000017, 0); ctx.r3.u64 = 0xc0000017; return; }
         if (ctx.r9.u32) memcpy(aligned.get(), PPCGuestPointer(base, uint32_t(ctx.r8.u32)), ctx.r9.u32);

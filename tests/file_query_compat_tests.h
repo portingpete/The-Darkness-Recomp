@@ -48,7 +48,7 @@ static void testDirectoryEventCompatibility() {
 
 static void testFileOpenModeCompatibility(PPCContext& ctx) {
     auto* base = memory->base();
-    const uint32_t scratch = memory->allocate(4096);
+    const uint32_t scratch = memory->allocate(8192);
     check(scratch != 0, "File mode compatibility allocation failed");
     const uint32_t ios = scratch + 64, output = scratch + 128;
     uint32_t active = 0;
@@ -63,7 +63,7 @@ static void testFileOpenModeCompatibility(PPCContext& ctx) {
         memory->write32(scratch + 8, 0x40);
         memory->write32(scratch + 16, uint32_t(strlen(path) << 16) | uint32_t(strlen(path) + 1));
         memory->write32(scratch + 20, scratch + 256);
-        for (uint32_t options : {0x40u, 0x60u, 0x68u, 0x64u}) {
+        for (uint32_t options : {0x40u, 0x48u, 0x60u, 0x68u, 0x64u}) {
             PPCContext call = ctx;
             call.r3.u64 = scratch + 80; call.r4.u64 = GENERIC_READ | SYNCHRONIZE;
             call.r5.u64 = scratch; call.r6.u64 = ios; call.r7.u64 = FILE_SHARE_READ; call.r8.u64 = options;
@@ -87,6 +87,7 @@ static void testFileOpenModeCompatibility(PPCContext& ctx) {
             check(call.r3.u32 == 0, "File mode alias creation failed");
             active = memory->read32(scratch + 80);
             check(query(16) == (options & 0x103e), "Duplicated file lost its open-mode metadata");
+            if (options == 0x48) testFileCompletion(ctx, active, scratch);
             call.r3.u64 = active; __imp__NtClose(call, base); active = 0;
         }
     } catch (...) { cleanup(); throw; }
