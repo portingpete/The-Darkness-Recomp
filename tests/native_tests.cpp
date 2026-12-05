@@ -1916,6 +1916,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 3 && strcmp(argv[2], "--file-buffers") == 0) {
             testFileBuffers(ctx);
+            const uint32_t scratch = memory->allocate(4096);
+            check(scratch != 0, "Guest file ABI fixture allocation failed");
+            testFiles(ctx, scratch);
+            check(memory->release(scratch), "Guest file ABI fixture cleanup failed");
             return 0;
         }
         if (argc == 6 && strcmp(argv[2], "--achievement-worker") == 0) {
