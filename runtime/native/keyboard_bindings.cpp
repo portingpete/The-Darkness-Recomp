@@ -25,8 +25,11 @@ KeyboardBindings defaultKeyboardBindings() noexcept {
     KeyboardBindings result;
     constexpr std::array<uint16_t, kKeyboardActionCount> primary{
         'W','S','A','D','I','K','J','L', VK_SPACE,'E','R',VK_CONTROL,VK_SHIFT,
-        'X','Z','1','2','3','4','Q','G','F',VK_TAB,VK_RETURN,'3','4',VK_MENU,'V'};
+        'X','Z','1','2','3','4','Q','G','F',VK_TAB,VK_RETURN,'3','4',VK_MENU};
     for (size_t i = 0; i < primary.size(); ++i) result.keys[i][0] = primary[i];
+#ifdef _WIN32
+    result.keys[size_t(KeyboardAction::PowerRing)][0] = 'V';
+#endif
     result.keys[size_t(KeyboardAction::Crouch)][1] = 'C';
     result.keys[size_t(KeyboardAction::FireRight)][1] = VK_LBUTTON;
     result.keys[size_t(KeyboardAction::FireLeft)][1] = VK_RBUTTON;

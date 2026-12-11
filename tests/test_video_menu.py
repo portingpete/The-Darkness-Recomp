@@ -351,6 +351,17 @@ class VideoMenu(unittest.TestCase):
             self.assertEqual(covered, [(action, slot) for action in range(28) for slot in range(2)])
             self.assertEqual(len(covered), 56)
 
+    def test_metal_keyboard_menu_omits_unavailable_power_ring(self):
+        for translations in (None, load_catalog()):
+            for registry, _ in registries(compile_menu(self.source, translations, power_ring=False)):
+                page, = [n for n in registry.roots if registry.decode(n) == ("WINDOW", "darkrecomp_keyboard_5")]
+                controls = [dict(registry.decode(c) for c in window.children)
+                            for window in page.children if registry.decode(window)[0] == "WINDOW"]
+                bindings = [c["SCRIPT_PRESSED"] for c in controls
+                            if c.get("SCRIPT_PRESSED", "").startswith("darkrecomp.keyboard.bind.")]
+                self.assertEqual(bindings, [f"darkrecomp.keyboard.bind.{action}.{slot}"
+                                            for action in range(24, 27) for slot in range(2)])
+
     def test_keyboard_columns_and_footer_fit_the_original_cell_grid(self):
         for registry, _ in registries(self.output):
             for page in [n for n in registry.roots if registry.decode(n)[1].startswith("darkrecomp_keyboard_")]:
