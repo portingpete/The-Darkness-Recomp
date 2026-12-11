@@ -3,7 +3,10 @@
 This dependency-free Rust tool imports an authored replacement for an original
 WMV3 or Theora video. The optional native loader selects the new file at the
 original guest pathname. The game's decoder and playback clock remain in use;
-external XWC audio banks are unchanged.
+external XWC audio banks are unchanged. On Windows, pass `--video-pack DIR`
+to select a video pack. Use `--audio-pack DIR` separately for an authored
+[PCM replacement](../xwc_audio/README.md#replace-an-existing-tv-track)
+on the original soundtrack's timeline.
 
 The original clips come from your own game dump. To build a pack, supply
 locally authored replacement clips. Players can use a compatible pack shared

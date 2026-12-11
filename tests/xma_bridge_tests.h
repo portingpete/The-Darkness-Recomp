@@ -70,6 +70,94 @@ struct Protection {
 };
 }
 
+static void testPcmReplacement(const char* path) {
+    // The Python harness exports the first two packets of a real stereo
+    // 48 kHz stream. Exercise the same decoder and C-alias ring as the guest.
+    std::ifstream input(path, std::ios::binary);
+    std::vector<uint8_t> packets(4096);
+    check(bool(input.read(reinterpret_cast<char*>(packets.data()), packets.size())), "Missing test packets");
+    xma_batch_fixture::Buffers fixture;
+    fixture.create();
+    const auto context = fixture.contexts[0];
+    for (int pass = 0; pass < 3; ++pass) {
+        fixture.setup(packets);
+        const bool split = pass == 2;
+        memory->write32(context, (16u << 22) | (split ? 0x00300001u : 0x00100002u));
+        memory->write32(context+4, 0xb8100000u | unsigned(split)); // 48 kHz stereo, one subframe.
+        if (split) memory->write32(context+24, Memory::physicalAddress(fixture.input)+2048);
+        memory->write32(context+8, 32 + ((memory->read32(fixture.input) >> 11) & 0x7fff));
+        for (int block = 0; block < 2; ++block) {
+            check(!memory->xmaDecode(context), "TV packet decode failed");
+            const auto* out = memory->base() + fixture.outputs[0] + block*512;
+            bool replaced = true;
+            for (int i = 0; i < 256; ++i)
+                replaced &= out[2*i] == 0x12 && out[2*i+1] == 0x34 + block;
+            check(replaced == bool(memory->audioMods()), "Replacement PCM mismatch or wrong fallback");
+        }
+    }
+    // A single-buffer voice can release its first packet before the second
+    // exists. Refill the other buffer and check the exact playback position.
+    if (!memory->audioMods()) return;
+    fixture.setup(packets);
+    memory->write32(context+4, 0xb8100000u);
+    memory->write32(context+8, 32 + ((memory->read32(fixture.input) >> 11) & 0x7fff));
+    const unsigned packetBlocks = (packets.front() >> 2) * 4;
+    bool switched = false;
+    for (unsigned block = 0; block < packetBlocks+8; ++block) {
+        const auto before = memory->read32(context);
+        const auto write = (before >> 27) & 31;
+        memory->write32(context + 36, write);
+        if (block == 1) {
+            memory->write32(context, before | 0x00200000u);
+            memory->write32(context+4, 0xb8100001u);
+            memory->write32(context+24, Memory::physicalAddress(fixture.input)+2048);
+        }
+        check(!memory->xmaDecode(context), "Split TV stream decode failed");
+        const auto* out = memory->base() + fixture.outputs[0] + write*256;
+        const bool matched = ((unsigned(out[0]) << 8) | out[1]) == 0x1234 + block;
+        if (!block) check(!matched, "One packet identified a replacement prematurely");
+        if (switched) check(matched, "Split TV stream lost its PCM position");
+        if (!(memory->read32(context) & 0x00200000u) && block) switched = true;
+    }
+    check(switched, "Split TV test did not exercise late packet matching");
+}
+
+static void testPcmPrefix(const char* path) {
+    check(bool(memory->audioMods()), "Stereo replacement test pack missing");
+    std::ifstream input(path, std::ios::binary);
+    std::vector<uint8_t> packets(8192);
+    xma_batch_fixture::Buffers fixture;
+    fixture.create();
+    const auto context = fixture.contexts[0];
+    // Duskfall and The Legends share three packets. Reuse the context to
+    // verify that neither a common prefix nor the old voice selects a track.
+    for (unsigned voice = 0; voice < 2; ++voice) {
+        check(bool(input.read(reinterpret_cast<char*>(packets.data()), packets.size())), "Short TV prefix");
+        fixture.setup(packets);
+        memcpy(memory->base() + fixture.input, packets.data(), packets.size());
+        memory->write32(context, (16u << 22) | 0x00300001u);
+        memory->write32(context+4, 0xb0100003u); // Stereo, 44.1 kHz. One packet then three.
+        memory->write32(context+8, 32 + ((memory->read32(fixture.input) >> 11) & 0x7fff));
+        memory->write32(context+24, Memory::physicalAddress(fixture.input)+2048);
+        bool selected = false;
+        for (unsigned block = 0; block < 768; ++block) {
+            const auto write = (memory->read32(context) >> 27) & 31;
+            memory->write32(context+36, write);
+            check(!memory->xmaDecode(context), "Stereo TV prefix failed to decode");
+            const auto* out = memory->base() + fixture.outputs[0] + write*256;
+            const auto sample = 0x4321u + block;
+            const bool matched = ((unsigned(out[0]) << 8) | out[1]) == sample &&
+                                 ((unsigned(out[2]) << 8) | out[3]) == sample;
+            if (matched) {
+                check(voice == 0 && !(memory->read32(context) & 0x00200000u),
+                      "Unconfirmed TV track started replacement");
+                selected = true;
+            } else check(!selected, "Stereo replacement lost timeline position");
+        }
+        check(selected == (voice == 0), "Failed to distinguish TV programs sharing the intro");
+    }
+}
+
 static void testXmaBridgeBatch(const std::vector<uint8_t>& packets,
                              const std::vector<int16_t>& expected) {
     using namespace xma_batch_fixture;

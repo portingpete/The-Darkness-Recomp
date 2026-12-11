@@ -241,6 +241,14 @@ int wmain(int argc, wchar_t** argv) {
         }
         else if (arg == L"--test-input" && i + 1 < argc) testInputPath=argv[++i];
         else if (arg == L"--test-quit-file" && i + 1 < argc) testQuitPath=argv[++i];
+        else if (arg == L"--audio-pack" || arg == L"--video-pack") {
+            if (i+1 >= argc || !*argv[i+1] || std::wstring_view(argv[i+1]).starts_with(L"--")) {
+                fputs("Audio/video packs require a directory.\n", stderr); return 1;
+            }
+            if (_wputenv_s(arg == L"--audio-pack" ? L"DARK_AUDIO_MOD_DIR" : L"DARK_VIDEO_MOD_DIR", argv[++i])) {
+                fputs("Cannot set the audio/video pack directory.\n", stderr); return 1;
+            }
+        }
         else if (arg == L"--texture-pack" || arg == L"--dump-textures") {
             if(i+1>=argc || !*argv[i+1]) {fputs("Texture pack/dump requires a directory.\n",stderr);return 1;}
             if(arg==L"--texture-pack")texturePackPath=argv[++i];
@@ -315,6 +323,7 @@ int wmain(int argc, wchar_t** argv) {
             fputs("  A recording is such a file written in advance: 'wait <ms 1..600000>', 'wait world|menu|player' ('menu' and 'player' need the developer panel open), '#' comment lines and 'quit' (normal shutdown) let it play unattended; waits ahead of the first command keep --test-skip-intros active.\n", stderr);
             fputs("  Complete each --test-input command with a newline; an owned worker reads at 250ms intervals and publishes after two matching reads. Dispatch checks every 250ms (normally about 750ms total latency). Maximum file size: 256KiB.\n", stderr);
             fputs("  --test-quit-file: the path must not exist at startup. Create it with exactly quit followed by LF or CRLF to request normal window shutdown after two matching background reads. This works independently of --test-input.\n", stderr);
+            fputs("  --audio-pack DIR and --video-pack DIR select optional local replacement packs.\n", stderr);
             fputs("  --texture-pack <directory> opts into content-keyed RGBA8 DDS world texture replacements. --dump-textures <new directory> exports eligible originals for authoring (bounded to256 files/128MiB). Omitted leaves original textures.\n",stderr);
             fputs("  --app-poll yield|notify|original selects the application queue wait mode (default yield, experimental notify).\n", stderr);
             fputs("  Display: --fullscreen or --windowed; --width W --height H selects window/aspect size; --render-height H controls internal resolution (180..2160, default 720). Alt+Enter toggles borderless fullscreen; enable the F6 resolution shortcut in the F5 developer panel to switch live 720p/1440p when started with a 720-high guest mode (disabled by default).\n", stderr);

@@ -6,6 +6,38 @@ use std::path::PathBuf;
 fn run() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     if let Some(first) = args.next() {
+        if first == "pack-pcm" {
+            let input = args.next().ok_or("Missing input XWC")?;
+            let name = args
+                .next()
+                .ok_or("Missing exact wave name")?
+                .into_string()
+                .map_err(|_| "Wave name must be UTF-8")?;
+            let pcm = args.next().ok_or("Missing raw s16le file")?;
+            let output = args.next().ok_or("Missing new .drpcm file")?;
+            if args.next().is_some() {
+                return Err("Too many arguments".into());
+            }
+            let mut file = File::open(input).map_err(|e| e.to_string())?;
+            let bank = darkrecomp_xwc_audio::inspect(&mut file)?;
+            let mut matches = bank.waves.iter().filter(|w| w.name == name);
+            let wave = matches.next().ok_or("Wave not found")?;
+            if matches.next().is_some() {
+                return Err("Ambiguous wave name".into());
+            }
+            let mut pcm = File::open(pcm).map_err(|e| e.to_string())?;
+            let out =
+                darkrecomp_xwc_audio::xma::pack_pcm(&mut file, &bank, wave, &mut pcm, || {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(output)
+                        .map_err(|e| e.to_string())
+                })?;
+            out.sync_all().map_err(|e| e.to_string())?;
+            println!("Packed PCM for {name}");
+            return Ok(());
+        }
         if first == "validate-xma" {
             let input = args.next().map(PathBuf::from).ok_or("Missing input XWC")?;
             if args.next().is_some() {
@@ -98,7 +130,7 @@ fn run() -> Result<(), String> {
     let input = args
         .next()
         .map(PathBuf::from)
-        .ok_or("Usage: darkrecomp-xwc-audio INPUT.xwc [NEW_REPORT.json]; validate-xma INPUT.xwc; export-xma INPUT.xwc EXACT_WAVE_NAME NEW_OUTPUT.xma.wav; raw-timeline INPUT.xwc EXACT_WAVE_NAME")?;
+        .ok_or("Usage: darkrecomp-xwc-audio INPUT.xwc [NEW_REPORT.json]\n  validate-xma INPUT.xwc\n  export-xma INPUT.xwc EXACT_WAVE_NAME NEW_OUTPUT.xma.wav\n  raw-timeline INPUT.xwc EXACT_WAVE_NAME\n  pack-pcm INPUT.xwc EXACT_WAVE_NAME INPUT.s16le NEW.drpcm")?;
     let output = args.next().map(PathBuf::from);
     if args.next().is_some() {
         return Err("Too many arguments".into());

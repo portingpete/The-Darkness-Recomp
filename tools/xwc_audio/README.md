@@ -1,9 +1,8 @@
 # DarkRecomp XWC audio tool
 
-A standalone, zero-dependency Rust tool for read-only inspection of the observed
-Xbox 360 XWC2 bank layout, original-packet XMA2 RIFF export, and a header-derived
-timeline diagnostic. It currently supports inspect/export/header-timeline work
-only. It has no PCM import, replacement-pack generation, decoder, or playback.
+This standalone, zero-dependency Rust tool inspects Xbox 360 XWC2 banks,
+exports original XMA2 packets, measures their timeline and packages your own
+PCM audio for the native player's experimental TV audio replacement feature.
 
 ## Build
 
@@ -25,6 +24,7 @@ darkrecomp-xwc-audio INPUT.xwc NEW_METADATA.json
 darkrecomp-xwc-audio validate-xma INPUT.xwc
 darkrecomp-xwc-audio export-xma INPUT.xwc EXACT_WAVE_NAME NEW_OUTPUT.xma.wav
 darkrecomp-xwc-audio raw-timeline INPUT.xwc EXACT_WAVE_NAME
+darkrecomp-xwc-audio pack-pcm INPUT.xwc EXACT_WAVE_NAME INPUT.s16le NEW.drpcm
 ```
 
 Inputs are opened read-only. Report and RIFF outputs use exclusive `create_new`
@@ -59,10 +59,48 @@ metadata differences of 896..1404 frames per channel and no input/source drift.
 That audit is separate evidence, not a decoder bundled with this tool; it was
 not rerun for this integration. It does not certify runtime replacement or sync.
 
-The original 17 parser/export tests are retained, with four additional pure
-synthetic tests for header aggregation, skip rejection, truncation, and format
-restrictions. No game banks, extracted audio, private binaries, or probe logs
-belong in this crate.
+## Replace an existing TV track
+
+Use the original wave name from the bank report. Measure the track first.
+For example, in PowerShell with the tool on PATH, from the repository root,
+
+```powershell
+$bank = '.\Darkness\Content\Waves_Xenon\Streamed_TV.xwc'
+$track = 'video_theduskfall_shootitin'
+$info = darkrecomp-xwc-audio raw-timeline $bank $track | ConvertFrom-Json
+$info | Format-List rate, channels, headerDerivedFramesPerChannel
+```
+
+Prepare your own signed 16-bit little-endian raw PCM, interleaved for stereo,
+with that rate and channel count. Include any desired lead-in and end padding.
+The exact file size in bytes must equal `headerDerivedFramesPerChannel × channels × 2`.
+The bank metadata's shorter sample count and a WAV header both cause a size mismatch.
+
+```powershell
+New-Item -ItemType Directory -Path .\my-audio
+darkrecomp-xwc-audio pack-pcm $bank $track .\my-track.s16le .\my-audio\duskfall.drpcm
+.\build_native\Release\DarkRecomp.exe --game-dir .\Darkness --audio-pack .\my-audio
+```
+
+The tool refuses to overwrite an existing file. The new file contains the
+replacement PCM and original packet fingerprints and timing. The bank stays
+untouched. Omit the option to disable the pack, and unset `DARK_AUDIO_MOD_DIR`
+if you used that environment variable. Combine with `--video-pack DIR` for
+[video replacements](../video_mods/README.md).
+
+The player preloads up to 64 regular `.drpcm` files, 256 MiB of PCM per file,
+512 MiB total, in a directory with at most 256 entries. Invalid packs leave
+original audio enabled. The importer compares up to 64 opening packets of
+each same-format wave in the bank and requires at least two to identify a
+program. Indistinguishable openings fail import. Duskfall, for example,
+needs four packets because other music videos start with identical silence.
+While waiting for confirmation the game plays original audio. Replacement
+starts at the elapsed sample position. Each later packet is checked as well.
+Seeks that start midstream use original audio. Identical streams in other
+banks can share the same fingerprints. The original decoder still
+controls playback, buffer limits and stalls. Check the log for `[AudioMods]`
+load and match events. Verify sync, channel changes and looping in game.
+This replaces existing slots only. Keep original banks and exported audio private.
 
 ## Native source diagnostic
 

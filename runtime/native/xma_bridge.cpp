@@ -1,4 +1,5 @@
 #include "xma_bridge.h"
+#include "audio_mods.h"
 #include "stall_profiler.h"
 #include "xma_raw_decoder.h"
 #include "audio_refill_trace.h"
@@ -59,10 +60,13 @@ struct XmaBridge::ValidationCache {
 };
 struct XmaBridge::Stream {
     XmaRawDecoder decoder;
+    AudioModPack::Cursor replacement;
+    std::optional<uint64_t> pendingFirst;
     uint32_t packetIndex[2]{};
     uint32_t inputPointer[2]{};
     uint32_t inputCount[2]{};
     bool inputActive[2]{};
+    bool replacementReported = false;
     uint32_t publishedOffset = 0;
     uint64_t packets = 0, samples = 0;
 };
@@ -147,6 +151,14 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
         if ((image[2] & 0x03ffffff) != firstFrame) return "unsupported initial frame bit offset";
         auto created = std::make_unique<Stream>();
         if (!created->decoder.open(rate, channels)) return "raw decoder initialization failed";
+        if (const auto* mods = memory.audioMods()) {
+            const auto* packet = PPCGuestPointer(memory.base(), physicalAlias(image[5+current]));
+            const auto first = mods->packetKey(packet);
+            const auto* next = counts[current] >= 2 ? packet + 2048 :
+                inputValid[1-current] ? PPCGuestPointer(memory.base(), physicalAlias(image[5+(1-current)])) : nullptr;
+            if (next) created->replacement = mods->match(first, mods->packetKey(next), rate, channels);
+            else created->pendingFirst = first;
+        }
         created->publishedOffset = image[2] & 0x03ffffff;
         state = std::move(created);
     } else if (state->decoder.rate() != rate || state->decoder.channels() != channels) {
@@ -192,6 +204,16 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
             if (header & 255) return "unsupported interleaved packet skip";
             int accepted = state->decoder.push(PPCGuestPointer(memory.base(), at));
             if (accepted != 0) return "raw packet acceptance failed";
+            // Streamed voices can supply just one packet at a time. Never
+            // block the guest waiting for a second key. Account for any
+            // original PCM already played before switching on a proven pair.
+            if (state->pendingFirst && state->packets == 1) {
+                const auto* mods = memory.audioMods();
+                if (mods) state->replacement = mods->match(*state->pendingFirst,
+                    mods->packetKey(PPCGuestPointer(memory.base(), at)), rate, channels, state->samples + produced, true);
+                state->pendingFirst.reset();
+            }
+            state->replacement.accept(PPCGuestPointer(memory.base(), at));
             ++state->packetIndex[b]; ++state->packets;
             if (stats) ++stats->packets;
             // FFmpeg owns a padded copy now; the guest can safely reuse it.
@@ -209,12 +231,25 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
         }
         if (got != 128) return "raw decoder returned a partial subframe";
         uint32_t cursor = (write * 256 + produced * 2 * channels) % capacity;
+        // Keep the original codec, ring, quota and guest clock authoritative.
+        // Never advance replacement audio for a stalled or failed decode.
+        const auto replacement = state->replacement.take(size_t(got * channels) * 2);
+        if (!replacement.empty() && !state->replacementReported) {
+            std::fprintf(stderr, "[AudioMods] Matched XMA context=%08X rate=%d channels=%d packets=%llu after=%llu\n",
+                context, rate, channels, state->packets, state->samples + produced);
+            state->replacementReported = true;
+        }
         for (uint32_t i = 0; i < uint32_t(got * channels); ++i) {
+            uint32_t out = physicalAlias(image[7]) + (cursor + i*2) % capacity;
+            if (!replacement.empty()) {
+                *PPCGuestPointer(memory.base(), out) = replacement[i*2+1];
+                *PPCGuestPointer(memory.base(), out + 1) = replacement[i*2];
+                continue;
+            }
             // Saturating PCM quantization; this clamps amplitude, never counts.
             float value = std::clamp(pcm[i], -1.0f, 1.0f);
             int32_t sample = int32_t(std::lrintf(value * 32767.0f));
             uint16_t bits = uint16_t(int16_t(sample));
-            uint32_t out = physicalAlias(image[7]) + (cursor + i*2) % capacity;
             (*PPCGuestPointer(memory.base(), out)) = uint8_t(bits >> 8);
             (*PPCGuestPointer(memory.base(), out + 1)) = uint8_t(bits);
         }

@@ -374,6 +374,16 @@ class LinuxLauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 37)
         self.assertEqual(self.captured()[1], str(Path(data) / 'darkrecomp/proton'))
 
+    def test_local_pack_flags_preserve_wine_paths_and_convert_linux_paths(self):
+        result = self.launch('--audio-pack', 'sounds & music', '--video-pack', r'C:\TV files',
+                             '--texture-pack', '/tmp/texture pack', '--app-poll', 'notify')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.captured()[6:], [
+            '--audio-pack', 'Z:' + str(self.command_dir / 'sounds & music').replace('/', '\\'),
+            '--video-pack', r'C:\TV files', '--texture-pack', r'Z:\tmp\texture pack',
+            '--app-poll', 'notify'])
+        self.assertNotEqual(self.launch('--audio-pack', '--video-pack').returncode, 0)
+
     def test_check_does_not_run_umu_or_create_a_prefix(self):
         before = sorted(str(path.relative_to(self.root)) for path in self.root.rglob('*'))
         result = self.launch('check')
