@@ -1753,6 +1753,43 @@ static void testFiles(PPCContext& ctx, uint32_t scratch) {
         ? memory->gameDirectory() / "Content/Xdf/GameContext_Create.XDF" : replacementArchive;
     uint64_t archiveExpected = uint64_t(std::filesystem::file_size(expectedArchive));
     check(archiveExpected != 0, "Archive fixture is empty");
+    // Exercise the startup streamer's first two reads. Checking the actual
+    // host mode catches a regression even on a disk with 512-byte sectors.
+    using QueryFile = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+    auto queryFile = reinterpret_cast<QueryFile>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile"));
+    check(queryFile != nullptr, "Native file mode query unavailable");
+    IO_STATUS_BLOCK nativeIo{};
+    uint32_t hostMode = 0;
+    const auto archiveHandle = object(archive)->handle;
+    auto queryStatus = uint32_t(queryFile(archiveHandle, &nativeIo, &hostMode, sizeof(hostMode), FILE_INFORMATION_CLASS(16)));
+    if (queryStatus == 0x103) {
+        check(WaitForSingleObject(archiveHandle, INFINITE) == WAIT_OBJECT_0, "Native archive mode query failed to complete");
+        queryStatus = uint32_t(nativeIo.Status);
+    }
+    // Wine can return STATUS_NOT_IMPLEMENTED for FileModeInformation.
+    check(queryStatus == 0xc0000002 || (queryStatus == 0 && !(hostMode & 8)),
+          "Disc archive still requires host-sector-aligned reads");
+    std::ifstream archiveSource(expectedArchive, std::ios::binary);
+    char sector[2048];
+    for (uint32_t at : {0u, 2048u}) {
+        PPC_STORE_U64(scratch + 48, at);
+        ctx.r3.u64 = archive; ctx.r4.u64 = 0; ctx.r5.u64 = 0; ctx.r6.u64 = 0;
+        ctx.r7.u64 = scratch + 64; ctx.r8.u64 = scratch + 512;
+        ctx.r9.u64 = sizeof(sector); ctx.r10.u64 = scratch + 48;
+        __imp__NtReadFile(ctx, base);
+        check(ctx.r3.u32 == 0 && memory->read32(scratch + 68) == sizeof(sector),
+              "Disc archive startup sector read failed");
+        check(archiveSource.read(sector, sizeof(sector)) && !memcmp(base + scratch + 512, sector, sizeof(sector)),
+              "Disc archive startup sector bytes differ");
+    }
+    PPC_STORE_U64(scratch + 48, 1);
+    ctx.r3.u64 = archive;
+    __imp__NtReadFile(ctx, base);
+    check(ctx.r3.u32 == 0xc000000d && memory->read32(scratch + 68) == 0, "Disc read accepted a misaligned offset");
+    ctx.r3.u64 = archive; ctx.r4.u64 = scratch + 64; ctx.r5.u64 = scratch + 48;
+    ctx.r6.u64 = 8; ctx.r7.u64 = 14;
+    __imp__NtSetInformationFile(ctx, base);
+    check(ctx.r3.u32 == 0xc000000d, "Disc seek accepted a misaligned position");
     uint32_t archiveWrapper = memory->allocate(8);
     check(archiveWrapper != 0, "Archive wrapper allocation failed");
     memory->write32(archiveWrapper, archive);
@@ -1879,6 +1916,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 3 && strcmp(argv[2], "--file-buffers") == 0) {
             testFileBuffers(ctx);
+            const uint32_t scratch = memory->allocate(4096);
+            check(scratch != 0, "Guest file ABI fixture allocation failed");
+            testFiles(ctx, scratch);
+            check(memory->release(scratch), "Guest file ABI fixture cleanup failed");
             return 0;
         }
         if (argc == 6 && strcmp(argv[2], "--achievement-worker") == 0) {
