@@ -3,8 +3,11 @@
 #include "display_gamma.h"
 #include "prompt_icons.h"
 #include "texture_mip_layout.h"
+#include "texture_linearize.h"
 #include "texture_demand_history.h"
 #include "texture_pixel_decode.h"
+#include "texture_block_rows.h"
+#include "texture_pixel_storage.h"
 #include "engine_performance.h"
 #include "stored_geometry.h"
 #include "engine_texture_constants.h"
@@ -752,7 +755,13 @@ const char* decodeAlphaImage(uint8_t* base, uint32_t image, AlphaImage& result) 
     return decodePlane(base, image, 0x40000, 1, result);
 }
 
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result);
+static void allocateBlockOutput(ColorImage& image, uint32_t width, uint32_t height, bool reuseStorage) {
+    const size_t bytes = size_t(width) * height * 4;
+    if (reuseStorage) TexturePixelStorage::acquire(bytes, image.pixels);
+    else image.pixels.resize(bytes);
+}
+
+static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool reuseStorage);
 const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) {
     uint8_t header[48], stream[16];
     if (!copyRenderMemory(base, image, header, sizeof(header))) return "unreadable color CImage";
@@ -778,20 +787,26 @@ const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) 
         uint64_t(allocation) + offset + length > 0x100000000ull) return "invalid compressed image extent";
     std::vector<uint8_t> blocks(length);
     if (!copyRenderMemory(base, allocation + offset, blocks.data(), blocks.size())) return "unreadable compressed pixels";
-    return decodeColorBlocks(blocks,width,height,codec,result);
+    return decodeColorBlocks(blocks,width,height,codec,result,false);
 }
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result) {
+static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool reuseStorage) {
     const uint32_t blockSize=codec==0?8:16,blocksX=(width+3)/4,blocksY=(height+3)/4;
     if((codec!=0 && codec!=4) || blocks.size()!=uint64_t(blocksX)*blocksY*blockSize)return "invalid block image size";
     auto le32=[](const uint8_t* p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;};
     ColorImage decoded;
     decoded.width = width; decoded.height = height; decoded.sourceCodec = codec;
-    decoded.pixels.resize(size_t(width) * height * 4);
+    allocateBlockOutput(decoded, width, height, reuseStorage);
+    const bool fastRows=width && !(width%4) && !(height%4) && TextureBlockRows::supported();
     // BC1/BC3 bit layout and interpolation follow the Direct3D block-compression contract:
     // https://learn.microsoft.com/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources-block-compression
     // Decode before the original uploader's temporary byte swap. Cropping only
     // unused edge texels preserves the original non-multiple-of-four dimensions.
     if(!parallelSceneRange(size_t(blocksX)*blocksY,1024,[&](size_t first,size_t end) {
+    if(fastRows) {
+        if(codec==4) TextureBlockRows::expand<true>(blocks.data(),width,first,end,decoded.pixels.data());
+        else TextureBlockRows::expand<false>(blocks.data(),width,first,end,decoded.pixels.data());
+        return true;
+    }
     for(size_t blockIndex=first;blockIndex<end;++blockIndex) {
         const auto by=uint32_t(blockIndex/blocksX),bx=uint32_t(blockIndex%blocksX);
         const uint8_t* block = blocks.data() + (size_t(by) * blocksX + bx) * blockSize;
@@ -897,7 +912,9 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
                 }
                 return copyRenderMemory(base,uint32_t(faceBase+alignedOffset),output,span);
             };
-            for(unsigned y=0;y<bh;++y)for(unsigned x=0;x<bw;++x) {
+            const bool transferred=haveSnapshot && linearizeTextureSnapshot(layout,tiled,endian,
+                faceSnapshot.data(),faceSnapshot.size(),linear.data(),linear.size());
+            if (!transferred) for(unsigned y=0;y<bh;++y)for(unsigned x=0;x<bw;++x) {
                 const unsigned sx=x+layout.originBlockX,sy=y+layout.originBlockY;
                 const uint32_t offset=tiled?worldTextureTiledOffset(sx,sy,layout.pitchBlocks,bytes):
                     sy*layout.rowPitchBytes+sx*bytes;
@@ -934,24 +951,11 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
                     decoded.pixels[i*4+3]=255;
                 }
             } else if(format==49) {
-                decoded.width=width;decoded.height=height;decoded.sourceCodec=49;decoded.pixels.resize(size_t(width)*height*4);
-                auto channel=[](const uint8_t* p,std::array<uint8_t,16>& out) {
-                    uint8_t table[8]{p[0],p[1]};
-                    if(p[0]>p[1])for(unsigned k=1;k<=6;++k)table[k+1]=uint8_t(((7-k)*p[0]+k*p[1])/7);
-                    else {for(unsigned k=1;k<=4;++k)table[k+1]=uint8_t(((5-k)*p[0]+k*p[1])/5);table[6]=0;table[7]=255;}
-                    uint64_t indices=0;for(unsigned k=0;k<6;++k)indices|=uint64_t(p[k+2])<<(8*k);
-                    for(unsigned k=0;k<16;++k)out[k]=table[(indices>>(3*k))&7];
-                };
-                for(unsigned by=0;by<bh;++by)for(unsigned bx=0;bx<bw;++bx) {
-                    const auto* p=linear.data()+(size_t(by)*bw+bx)*16;std::array<uint8_t,16> red{},green{};
-                    channel(p,red);channel(p+8,green);
-                    for(unsigned y=0;y<4;++y)for(unsigned x=0;x<4;++x)if(bx*4+x<width && by*4+y<height) {
-                        auto* pixel=decoded.pixels.data()+(size_t(by*4+y)*width+bx*4+x)*4;
-                        pixel[0]=red[y*4+x];pixel[1]=green[y*4+x];pixel[2]=0;pixel[3]=255;
-                    }
-                }
+                decoded.width=width;decoded.height=height;decoded.sourceCodec=49;
+                allocateBlockOutput(decoded, width, height, mip==0 && faces==1);
+                decodeBc5Rgba(linear.data(), decoded.pixels.data(), width, height);
             } else if(compressed) {
-                if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded))return error;
+                if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded,mip==0 && faces==1))return error;
             } else {
                 decoded.width=width;decoded.height=height;decoded.sourceCodec=format;
                 if (face+1==faces) decoded.pixels=std::move(linear);
@@ -959,7 +963,10 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
             }
             // The original resource's component selectors include constants0/1.
             if (remapChannels) {
-                for(size_t i=0;i<decoded.pixels.size();i+=4) {
+                size_t i=0;
+                if(decoded.pixels.size()>=16 && TextureBlockRows::supported())
+                    i=TextureBlockRows::remapGroups(decoded.pixels.data(),decoded.pixels.size(),selectors);
+                for(;i<decoded.pixels.size();i+=4) {
                     const std::array<uint8_t,6> channels{decoded.pixels[i],decoded.pixels[i+1],decoded.pixels[i+2],decoded.pixels[i+3],0,255};
                     for(unsigned c=0;c<4;++c) decoded.pixels[i+c]=channels[selectors[c]];
                 }

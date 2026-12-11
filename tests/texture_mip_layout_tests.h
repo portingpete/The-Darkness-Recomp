@@ -240,6 +240,123 @@ static void testTextureMipLayout(PPCContext& ctx) {
         }
     };
 
+    // Full production decode, with a mixture of complete and cropped blocks.
+    // Unlike a host tile-offset round trip, tiled input is written by the
+    // original AOT tiler. Pixel expectations below are independent palettes.
+    auto testTextureDecodeSelectors = [&] {
+        // Both sizes contain adjacent blocks with opposite endpoint orders.
+        // 9x7 exercises clipped blocks and tails; 12x8 enables whole-image SIMD.
+        constexpr std::array<std::array<unsigned,4>,4> mappings{{
+            {{0,1,2,3}}, {{3,2,0,1}}, {{5,4,1,0}}, {{2,5,4,3}}
+        }};
+        constexpr uint8_t alpha[2][8]{
+            {255,0,218,182,145,109,72,36}, {0,255,51,102,153,204,0,255}
+        };
+        constexpr uint8_t colors[2][2][4][4]{
+            { // c0 > c1, red and green
+                {{255,0,0,255},{0,255,0,255},{170,85,0,255},{85,170,0,255}},
+                {{255,0,0,255},{0,255,0,255},{170,85,0,255},{85,170,0,255}}
+            },
+            { // c0 <= c1, black and red: BC1 transparency vs BC3 four-color
+                {{0,0,0,255},{255,0,0,255},{127,0,0,255},{0,0,0,0}},
+                {{0,0,0,255},{255,0,0,255},{85,0,0,255},{170,0,0,255}}
+            }
+        };
+        unsigned cases=0;
+        for (const auto dimensions : {std::array<unsigned,2>{9,7}, std::array<unsigned,2>{12,8}})
+        for (unsigned format : {6u,18u,20u,49u}) for (bool tiled : {false,true})
+        for (unsigned endian=0;endian<4;++endian) for (const auto& selected : mappings) {
+            const unsigned width=dimensions[0], height=dimensions[1];
+            const unsigned block=format==6?1:4, bytes=format==6?4:format==18?8:16;
+            const unsigned bw=(width+block-1)/block, bh=(height+block-1)/block;
+            const unsigned swap=endian==1?1:endian==2?3:endian==3?2:0;
+            uint32_t swizzle=0;
+            for(unsigned c=0;c<4;++c)swizzle|=selected[c]<<(1+c*3);
+            const uint32_t fetch[6]{(tiled?0x80000002u:2u)|((block==1?1u:4u)<<22),
+                fixture.basePixels|format|(endian<<6), (width-1)|((height-1)<<13),
+                swizzle, 0, fixture.mipPixels|0x200u};
+            std::memset(base+header,0,64);
+            memory->write32(header,0x00200003);
+            for(unsigned i=0;i<6;++i)memory->write32(header+28+i*4,fetch[i]);
+            TextureMipLayout layout;
+            check(!getTextureMipLayout(fetch,0,0,layout),"Decode selector fixture layout rejected");
+            const Oracle oracle=query(0,0);
+            const unsigned blockRow=oracle.rowPitch*block;
+            check(oracle.address==fixture.basePixels && !oracle.packedBytes &&
+                  blockRow==layout.rowPitchBytes && oracle.faceStride==layout.faceStrideBytes,
+                  "Decode selector fixture disagrees with original layout");
+            std::memset(base+fixture.basePixels,0xcd,layout.faceStrideBytes);
+            for(unsigned by=0;by<bh;++by)for(unsigned bx=0;bx<bw;++bx) {
+                const unsigned bi=by*bw+bx, mode=bi&1;
+                uint8_t raw[16]{};
+                if(format==6) {
+                    raw[0]=uint8_t(11+bx*17+by*3);raw[1]=uint8_t(19+bx*5+by*23);
+                    raw[2]=uint8_t(201-bx*7-by*9);raw[3]=uint8_t(31+bx*11+by*13);
+                } else {
+                    if(format==20 || format==49) {
+                        const auto channel=[&](uint8_t* p,unsigned order,unsigned factor,unsigned shift) {
+                            p[0]=order?0:255;p[1]=order?255:0;
+                            uint64_t indices=0;
+                            for(unsigned i=0;i<16;++i)indices|=uint64_t((i*factor+shift)&7)<<(3*i);
+                            for(unsigned i=0;i<6;++i)p[2+i]=uint8_t(indices>>(8*i));
+                        };
+                        channel(raw,mode,5,bi*3);
+                        if(format==49)channel(raw+8,1-mode,3,bi+1);
+                    }
+                    if(format!=49) {
+                        auto* p=raw+(format==20?8:0);
+                        const uint16_t a=mode?0:0xf800,b=mode?0xf800:0x07e0;
+                        p[0]=uint8_t(a);p[1]=uint8_t(a>>8);p[2]=uint8_t(b);p[3]=uint8_t(b>>8);
+                        uint32_t indices=0;
+                        for(unsigned i=0;i<16;++i)indices|=((i*3+bi)&3)<<(2*i);
+                        for(unsigned i=0;i<4;++i)p[4+i]=uint8_t(indices>>(8*i));
+                    }
+                }
+                for(unsigned lane=0;lane<bytes;++lane)
+                    base[fixture.source+(bi*bytes)+(lane^swap)]=raw[lane];
+            }
+            memory->write32(point,0);memory->write32(point+4,0);
+            memory->write32(rectangle,0);memory->write32(rectangle+4,0);
+            memory->write32(rectangle+8,bw);memory->write32(rectangle+12,bh);
+            if(tiled) {
+                auto call=context();call.r3.u64=oracle.address;call.r4.u64=blockRow/bytes;
+                call.r5.u64=bh;call.r6.u64=point;call.r7.u64=fixture.source;
+                call.r8.u64=bw*bytes;call.r9.u64=rectangle;call.r10.u64=bytes;
+                __imp__sub_828AFB00(call,base);
+            } else for(unsigned y=0;y<bh;++y)
+                std::memcpy(base+oracle.address+y*blockRow,base+fixture.source+y*bw*bytes,bw*bytes);
+            DarkRecomp::ColorImage image;
+            const auto error=decodeWorldTextureImage(base,header,image);
+            if(error)std::fprintf(stderr,"Decode selectors %ux%u format=%u tiled=%u endian=%u: %s\n",width,height,format,tiled,endian,error);
+            check(!error && image.valid() && image.width==width && image.height==height &&
+                  image.pixels.size()==size_t(width)*height*4,"Production texture decode rejected selector fixture");
+            for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x) {
+                uint8_t rgba[6]{0,0,0,255,0,255};
+                if(format==6) {
+                    rgba[0]=uint8_t(11+x*17+y*3);rgba[1]=uint8_t(19+x*5+y*23);
+                    rgba[2]=uint8_t(201-x*7-y*9);rgba[3]=uint8_t(31+x*11+y*13);
+                } else {
+                    const unsigned bi=(y/4)*bw+x/4, mode=bi&1, i=(y%4)*4+x%4;
+                    if(format==49) {
+                        rgba[0]=alpha[mode][(i*5+bi*3)&7];
+                        rgba[1]=alpha[1-mode][(i*3+bi+1)&7];
+                    } else {
+                        std::memcpy(rgba,colors[mode][format==20][(i*3+bi)&3],4);
+                        if(format==20)rgba[3]=alpha[mode][(i*5+bi*3)&7];
+                    }
+                }
+                for(unsigned c=0;c<4;++c)if(image.pixels[(size_t(y)*width+x)*4+c]!=rgba[selected[c]]) {
+                    std::fprintf(stderr,"Decode mismatch %ux%u format=%u tiled=%u endian=%u map=%u%u%u%u x=%u y=%u c=%u\n",
+                        width,height,format,tiled,endian,selected[0],selected[1],selected[2],selected[3],x,y,c);
+                    check(false,"Production texture decode changed mixed selectors, palettes or cropped pixels");
+                }
+            }
+            ++cases;
+        }
+        std::printf("Texture decode selectors: %u AOT-tiled/linear, endian, BC and RGBA cases.\n",cases);
+    };
+    testTextureDecodeSelectors();
+
     // Exact descriptor used by the parent's forced-LOD GPU regression. These
     // small addresses are arithmetic-only: the query never reads pixel memory.
     // All expectations come from the original helper; no (mip-1)*4096 oracle.
