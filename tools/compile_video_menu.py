@@ -165,9 +165,9 @@ KEYBOARD_ACTIONS = ("MOVE FORWARD", "MOVE BACKWARD", "MOVE LEFT", "MOVE RIGHT", 
                     "FIRE RIGHT WEAPON", "FIRE LEFT WEAPON", "PREVIOUS WEAPON", "NEXT WEAPON",
                     "PREV DARKNESS", "NEXT DARKNESS", "MANIFEST DARKNESS", "USE DARKNESS POWER",
                     "REDIRECT DARKLING", "JOURNAL", "PAUSE", "PREV DIALOGUE", "NEXT DIALOGUE",
-                    "WALK (ALTERNATE)",)
+                    "WALK (ALTERNATE)", "POWER RING")
 KEYBOARD_PRIMARY = ("W", "S", "A", "D", "I", "K", "J", "L", "SPACE", "E", "R", "CTRL", "SHIFT",
-                    "X", "Z", "1", "2", "3", "4", "Q", "G", "F", "TAB", "ENTER", "3", "4", "ALT")
+                    "X", "Z", "1", "2", "3", "4", "Q", "G", "F", "TAB", "ENTER", "3", "4", "ALT", "V")
 KEYBOARD_SECONDARY = tuple({"CROUCH": "C", "ZOOM": "MMB", "FIRE RIGHT WEAPON": "LMB",
                             "FIRE LEFT WEAPON": "RMB", "PREVIOUS WEAPON": "WHEEL DN",
                             "NEXT WEAPON": "WHEEL UP", "PREV DIALOGUE": "WHEEL UP",

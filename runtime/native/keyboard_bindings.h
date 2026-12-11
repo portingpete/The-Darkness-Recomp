@@ -12,7 +12,7 @@ enum class KeyboardAction : uint8_t {
     Jump, Use, Reload, Crouch, Zoom, FireRight, FireLeft,
     PreviousWeapon, NextWeapon, PreviousPower, NextPower,
     ManifestDarkness, UseDarkness, RedirectDarkling, Journal, Pause,
-    PreviousDialogueChoice, NextDialogueChoice, Walk, Count
+    PreviousDialogueChoice, NextDialogueChoice, Walk, PowerRing, Count
 };
 inline constexpr size_t kKeyboardActionCount = size_t(KeyboardAction::Count);
 inline constexpr size_t kKeyboardBindingSlots = 2;

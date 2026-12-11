@@ -30,6 +30,12 @@ KeyboardBindings loadKeyboardBindings(const std::filesystem::path& path) noexcep
             for (size_t slot = 0; slot < kKeyboardBindingSlots; ++slot) {
                 const auto value = readKey(path, settingName(action, slot).c_str());
                 if (value) loaded.keys[action][slot] = uint16_t(*value);
+                else if (action == size_t(KeyboardAction::PowerRing) && !slot) {
+                    // A pre-ring profile may already use V. Never discard that profile.
+                    for (size_t i = 0; i < action; ++i)
+                        for (const auto key : loaded.keys[i])
+                            if (key == 'V') loaded.keys[action][slot] = 0;
+                }
             }
         // Corrupt/partial files may introduce collisions with a default key.
         // Keep the complete default selection rather than drop another action.

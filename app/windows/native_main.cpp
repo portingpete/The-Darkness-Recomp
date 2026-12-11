@@ -311,6 +311,7 @@ int wmain(int argc, wchar_t** argv) {
             fputs("Usage: DarkRecomp [--game-dir <directory>] [--timeout-ms N (default 0, no deadline)] [--renderer-smoke] [--trace-renderer <new directory>] [--engine-preview | --no-engine-preview] [--mute] [--fps 60 (default; 0 uncapped)] [--profile-engine] [--sample-engine] [--mouse-sensitivity 1.0] [--language auto|en|de|fr|es|it] [--preview-frame <new BMP path>] [--test-input <file>] [--test-quit-file <new file>] [--test-start] [--test-skip-intros]\n", stderr);
             fputs("  --user-data-dir <directory> isolates settings, saves and application caches; omitted preserves installed paths.\n", stderr);
             fputs("  Starts with gameplay rendering and sound. Without --game-dir, finds Darkness beside the installed EXE or its parent folders.\n", stderr);
+            fputs("  --test-input accepts 'ring up|right|down|left|center' with the default V binding.\n", stderr);
             fputs("  --test-input file lines (max 64, own-process diagnostics only): numeric '<key> [<holdMs 1..10000>]' (bare menu keys hold 250ms, I/J/K/L hold 2000ms; gameplay keys WASD/E/R/F/X/Z/C/Q/G/1-4/Tab/Back/Shift/Ctrl plus arrows/Space/Return/Esc/IJKL; 116=F5 panel,117=gated F6); 'mouse <dx> <dy>' (+/-10000, held 2000ms); 'capture' game screenshots; '0' inspects; 'dev open|close|status|defaults', 'dev mission <ID>', 'dev speed <preset>', 'dev invincible|noclip|ammo|ignore|lights|resolution on|off', 'dev darkness unlock|max', 'dev weapons unlock', 'dev capture <absolute BMP path>'; an invalid line blocks later commands until that line is fixed.\n", stderr);
             fputs("  A recording is such a file written in advance: 'wait <ms 1..600000>', 'wait world|menu|player' ('menu' and 'player' need the developer panel open), '#' comment lines and 'quit' (normal shutdown) let it play unattended; waits ahead of the first command keep --test-skip-intros active.\n", stderr);
             fputs("  Complete each --test-input command with a newline; an owned worker reads at 250ms intervals and publishes after two matching reads. Dispatch checks every 250ms (normally about 750ms total latency). Maximum file size: 256KiB.\n", stderr);
@@ -582,6 +583,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!testQuitPath.empty())
             std::puts("[InputTest] Opt-in quit-file worker active; create the new file with one complete 'quit' line to request normal window shutdown.");
         bool testMouse=false;LONG testMouseX=0,testMouseY=0;
+        bool testRing=false;
         InputCounters testMouseBase{};
         ULONGLONG testMouseUntil=0,nextMouseSample=0;
         ULONGLONG nextWorldCapture = 0;
@@ -976,6 +978,22 @@ int wmain(int argc, wchar_t** argv) {
                         PostMessageW(window, WM_CLOSE, 0, 0);
                         break;
                     }
+                    if(command.starts_with("ring ")) {
+                        std::string token, direction, extra;
+                        if (!(fields >> token >> direction) || (fields >> extra)) break;
+                        const int dx = direction == "right" ? 80 : direction == "left" ? -80 : 0;
+                        const int dy = direction == "down" ? 80 : direction == "up" ? -80 : 0;
+                        if (!dx && !dy && direction != "center") break;
+                        nativeInput().windowMessage(window, WM_SETFOCUS, 0, 0);
+                        nativeInput().setMouseLookEnabled(true);
+                        nativeInput().windowMessage(window, WM_KEYDOWN, 'V', 0);
+                        nativeInput().mouseMotion(dx, dy);
+                        testRing = testMouse = true;
+                        testMouseUntil = inputNow + 1500;
+                        testMouseBase = nativeInput().counters();
+                        liveInputCount = count;
+                        break;
+                    }
                     if(command.starts_with("mouse ")) {
                         std::string token,extra;LONG dx=0,dy=0;
                         if(!(fields>>token>>dx>>dy) || (fields>>extra) || dx< -10000 || dx>10000 || dy< -10000 || dy>10000)break;
@@ -1050,6 +1068,14 @@ int wmain(int argc, wchar_t** argv) {
                 }
             }
             if(testMouse) {
+                if (testRing && inputNow + 500 >= testMouseUntil) {
+                    const auto ring = nativeInput().powerRingView();
+                    std::printf("[InputTest] ring open=%u unlocked=%u current=%u hover=%u\n",
+                        unsigned(ring.open), unsigned(ring.available), unsigned(ring.current), unsigned(ring.hover));
+                    nativeInput().windowMessage(window, WM_KEYUP, 'V', 0);
+                    testRing = false;
+                    nextMouseSample = testMouseUntil;
+                }
                 if(inputNow>=testMouseUntil) {
                     nativeInput().setMouseLookEnabled(false);
                     nativeInput().windowMessage(window,WM_ACTIVATEAPP,GetForegroundWindow()==window,0);
@@ -1057,7 +1083,7 @@ int wmain(int argc, wchar_t** argv) {
                     const auto mouseReleased=nativeInput().counters();
                     std::printf("[InputTest] released native mouse elapsed=%llu polls=+%llu nonneutral=+%llu changes=+%llu\n",inputNow-inputTestEpoch,
                         mouseReleased.polls-testMouseBase.polls,mouseReleased.nonneutral-testMouseBase.nonneutral,mouseReleased.changes-testMouseBase.changes);
-                } else if(inputNow>=nextMouseSample) {
+                } else if(!testRing && inputNow>=nextMouseSample) {
                     nativeInput().mouseMotion(testMouseX,testMouseY);nextMouseSample=inputNow+16;
                 }
             }
@@ -1182,6 +1208,7 @@ int wmain(int argc, wchar_t** argv) {
                         preview->saveBmp(path);inputCaptureAt=0;
                         std::printf("[InputTest] captured native frame after command %zu\n",captureInputCount);
                     }
+                    if (preview->setPowerRing(nativeInput().powerRingView())) displayReuse.invalidate();
                     if(displayReuse.shouldCopy(preview->frameInProgress())) {
                         preview->copyToDisplay();displayCopied=true;
                     }
