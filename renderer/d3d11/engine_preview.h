@@ -3,6 +3,7 @@
 #include "renderer/engine/display_gamma.h"
 #include "world_renderer.h"
 #include "smaa_d3d11.h"
+#include "runtime/native/power_ring.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -52,12 +53,15 @@ class EnginePreviewD3D11 {
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11SamplerState> subtitleSampler_;
     Ptr<ID3D11SamplerState> fpsOverlaySampler_;
-    Ptr<ID3D11Texture2D> fpsOverlayTexture_;
-    Ptr<ID3D11ShaderResourceView> fpsOverlayView_;
-    uint32_t fpsOverlayWidth_ = 0, fpsOverlayHeight_ = 0;
+    struct Overlay {
+        Ptr<ID3D11Texture2D> texture;
+        Ptr<ID3D11ShaderResourceView> view;
+        uint32_t width = 0, height = 0;
+        bool dirty = false;
+    } fpsOverlay_, ringOverlay_;
+    Native::PowerRingView ringView_;
     std::string fpsOverlayText_;
-    bool fpsOverlayDirty_ = false;
-    void drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight);
+    void drawOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight, Overlay& overlay);
     struct CachedImage { std::shared_ptr<const AlphaImage> image; Ptr<ID3D11ShaderResourceView> view; };
     std::unordered_map<const AlphaImage*, CachedImage> textures_;
     struct CachedColor { std::shared_ptr<const ColorImage> image; Ptr<ID3D11ShaderResourceView> view; uint64_t used = 0; size_t bytes = 0; Ptr<ID3D11SamplerState> sampler; };
@@ -97,6 +101,12 @@ public:
     void releaseDisplayTarget();
     void render(const std::vector<SimpleMesh>& meshes,Native::PreviewFramePart part={});
     void setFpsOverlayText(std::string_view text);
+    bool setPowerRing(Native::PowerRingView view) {
+        if (view == ringView_) return false;
+        ringView_ = view;
+        ringOverlay_.dirty = true;
+        return true;
+    }
     void copyToDisplay();
     bool frameInProgress() const {return frameOpen_;}
     bool worldPresented() const {return !frameOpen_ && worldPresented_;}

@@ -165,9 +165,9 @@ KEYBOARD_ACTIONS = ("MOVE FORWARD", "MOVE BACKWARD", "MOVE LEFT", "MOVE RIGHT", 
                     "FIRE RIGHT WEAPON", "FIRE LEFT WEAPON", "PREVIOUS WEAPON", "NEXT WEAPON",
                     "PREV DARKNESS", "NEXT DARKNESS", "MANIFEST DARKNESS", "USE DARKNESS POWER",
                     "REDIRECT DARKLING", "JOURNAL", "PAUSE", "PREV DIALOGUE", "NEXT DIALOGUE",
-                    "WALK (ALTERNATE)",)
+                    "WALK (ALTERNATE)", "POWER RING")
 KEYBOARD_PRIMARY = ("W", "S", "A", "D", "I", "K", "J", "L", "SPACE", "E", "R", "CTRL", "SHIFT",
-                    "X", "Z", "1", "2", "3", "4", "Q", "G", "F", "TAB", "ENTER", "3", "4", "ALT")
+                    "X", "Z", "1", "2", "3", "4", "Q", "G", "F", "TAB", "ENTER", "3", "4", "ALT", "V")
 KEYBOARD_SECONDARY = tuple({"CROUCH": "C", "ZOOM": "MMB", "FIRE RIGHT WEAPON": "LMB",
                             "FIRE LEFT WEAPON": "RMB", "PREVIOUS WEAPON": "WHEEL DN",
                             "NEXT WEAPON": "WHEEL UP", "PREV DIALOGUE": "WHEEL UP",
@@ -303,7 +303,7 @@ def add_subtitle_size(r, translations=None):
     ])
 
 
-def add_pc_menu_actions(r, translations=None):
+def add_pc_menu_actions(r, translations=None, *, power_ring=True):
     def window(cls, text, region, script=None, *, style=None, always_paint=False, identifier=None):
         children = [r.make("CLASSNAME", cls), r.make("TEXT", localized_text(text, region, translations))]
         if script:
@@ -361,7 +361,8 @@ def add_pc_menu_actions(r, translations=None):
         window("CubeButton", "nc, CANCEL", "0,11,20,1", "cg_prevmenu()"),
         window("CubeButton", "nc, EXIT GAME", "0,13,20,1", "darkrecomp.exit"),
     ]))
-    page_count = (len(KEYBOARD_ACTIONS) + 5) // 6
+    actions = [i for i, name in enumerate(KEYBOARD_ACTIONS) if power_ring or name != "POWER RING"]
+    page_count = (len(actions) + 5) // 6
     for page in range(page_count):
         # cg_switchmenu is the retail controller-template pagination route.
         # It replaces the current page without adding a submenu history level.
@@ -376,7 +377,7 @@ def add_pc_menu_actions(r, translations=None):
             window("CubeText", "sc, ACTION", "1,6,9,1"),
             window("CubeText", "sc, PRIMARY", "10,6,5,1"),
             window("CubeText", "sc, SECONDARY", "15,6,5,1")]
-        for row, action in enumerate(range(page * 6, min((page + 1) * 6, len(KEYBOARD_ACTIONS)))):
+        for row, action in enumerate(actions[page * 6:(page + 1) * 6]):
             y = 7 + row
             children.append(window("CubeText", "sc, " + KEYBOARD_ACTIONS[action], f"1,{y},9,1"))
             # Retail TEXT sizing trims plain padding. Visible endpoints keep
@@ -400,7 +401,7 @@ def add_pc_menu_actions(r, translations=None):
     r.root_hashes += b"\0" * (-len(r.root_hashes) % 4)
 
 
-def compile_menu(source, translations=None):
+def compile_menu(source, translations=None, *, power_ring=True):
     data = bytearray(source)
     assert data[:15] == b"MOS DATAFILE2.0"
     payloads = []
@@ -410,7 +411,7 @@ def compile_menu(source, translations=None):
         r = Registry(data[offset:offset + size], endian)
         replace_video_page(r, translations)
         add_subtitle_size(r, translations)
-        add_pc_menu_actions(r, translations)
+        add_pc_menu_actions(r, translations, power_ring=power_ring)
         payloads.append(r.encode())
     output = data[:0x90]
     for entry, payload in zip((0x30, 0x60), payloads):
@@ -491,16 +492,19 @@ if __name__ == "__main__":
     parser.add_argument("--archive-output", type=Path)
     parser.add_argument("--russian-output", type=Path)
     parser.add_argument("--russian-catalog", type=Path, default=DEFAULT_CATALOG)
+    parser.add_argument("--no-power-ring", action="store_true",
+                        help="Omit the binding on renderers without a power ring overlay")
     args = parser.parse_args()
     assert args.source.resolve() != args.output.resolve(), "Never overwrite the shipped registry"
     source = args.source.read_bytes()
-    result = compile_menu(source)
+    result = compile_menu(source, power_ring=not args.no_power_ring)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if not args.output.exists() or args.output.read_bytes() != result:
         args.output.write_bytes(result)
     if args.russian_output:
         assert args.russian_output.resolve() not in (args.source.resolve(), args.output.resolve()), "Russian menu output must be private"
-        write_if_changed(args.russian_output, compile_menu(source, load_catalog(args.russian_catalog)))
+        write_if_changed(args.russian_output, compile_menu(
+            source, load_catalog(args.russian_catalog), power_ring=not args.no_power_ring))
     if args.archive_source or args.archive_output:
         assert args.archive_source and args.archive_output
         assert args.archive_source.resolve() != args.archive_output.resolve()

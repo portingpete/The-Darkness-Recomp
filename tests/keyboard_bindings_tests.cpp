@@ -205,6 +205,15 @@ int main() {
         oldSettings.keys[size_t(KeyboardAction::NextDialogueChoice)] = defaults.keys[size_t(KeyboardAction::NextDialogueChoice)];
         check(loadKeyboardBindings(path) == oldSettings,
               "old settings did not add dialogue defaults without changing custom gameplay controls");
+        auto customV = defaults;
+        customV.keys[size_t(KeyboardAction::Use)][0] = 'V';
+        customV.keys[size_t(KeyboardAction::PowerRing)][0] = 0;
+        check(saveKeyboardBindings(path, customV) &&
+              WritePrivateProfileStringW(L"Keyboard", L"PowerRingPrimary", nullptr, path.wstring().c_str()) &&
+              loadKeyboardBindings(path) == customV, "older custom V binding was displaced");
+        check(!assignKeyboardKey(customV, KeyboardAction::PowerRing, 0, kMouseWheelDown) &&
+              assignKeyboardKey(customV, KeyboardAction::PowerRing, 0, VK_XBUTTON1),
+              "ring requires a button that can be held");
         std::puts("Keyboard bindings: keyboard/mouse controls, conflict swaps, atomic persistence and legacy migration passed.");
         return 0;
     } catch (const std::exception& error) {

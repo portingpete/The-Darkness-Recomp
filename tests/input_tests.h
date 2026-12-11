@@ -311,6 +311,45 @@ static void testInputContract(PPCContext& ctx) {
     check(PPC_LOAD_U16(output+4)==0,"Released gameplay wheel changed a power after the first guest signal");
     inputTicks+=100;state();
     check(PPC_LOAD_U16(output+4)==0,"Released gameplay wheel retained a queued startup detent");
+    {
+        const auto player = memory->allocate(8192);
+        check(player != 0, "Power ring fixture allocation failed");
+        input.setMouseLookEnabled(true);
+        const auto ring = [&](int dx, int dy) {
+            SendMessageW(window, WM_KEYDOWN, 'V', 0);
+            input.observePowers(*memory, player);
+            input.mouseMotion(dx, dy);
+            return input.powerRingView();
+        };
+        const auto release = [&] { SendMessageW(window, WM_KEYUP, 'V', 0); state(); };
+        base[player+7660] = 0x37;
+        base[player+7657] = 0;
+        const auto locked = ring(-100, 0);
+        check(locked.open && locked.hover == 3 && !locked.unlocked(3) && !input.consumeMouseLook().x,
+              "Ring leaked mouse movement or offered a locked power");
+        release();
+        check(!PPC_LOAD_U16(output+4) && !input.powerRingView().open, "Locked ring selection cycled a power");
+        check(ring(0, 80).hover == 2, "Ring chose the wrong sector");
+        release();
+        check(PPC_LOAD_U16(output+4) == XINPUT_GAMEPAD_DPAD_DOWN, "No power cycle edge");
+        inputTicks += 100; state();
+        check(!PPC_LOAD_U16(output+4), "Repeated an unacknowledged power selection");
+        base[player+7657] = 1;
+        input.observePowers(*memory, player); state();
+        check(PPC_LOAD_U16(output+4) == XINPUT_GAMEPAD_DPAD_DOWN, "Did not continue to requested power");
+        base[player+7657] = 2;
+        input.observePowers(*memory, player); inputTicks += 100; state();
+        check(!PPC_LOAD_U16(output+4), "Power selection overshot");
+        ring(100, 0);
+        input.setGuestMenuActive(false, true);
+        release();
+        check(!PPC_LOAD_U16(output+4) && !input.powerRingView().open, "Power input leaked into dialogue");
+        input.setGuestMenuActive(false);
+        ring(100, 0);
+        input.setMouseLookEnabled(false); release();
+        check(!PPC_LOAD_U16(output+4), "Power ring survived loss of capture");
+        memory->release(player);
+    }
     packet=memory->read32(output);
     input.setMouseLookEnabled(true);
     SendMessageW(window, WM_KEYDOWN, VK_RETURN, 0);

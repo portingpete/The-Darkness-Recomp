@@ -476,6 +476,7 @@ void NativeInput::clearKeysLocked() {
     clearMouseLocked();
 }
 void NativeInput::clearMouseLocked() {
+    cancelPowerRingLocked();
     ++mouseEpoch_;
     for (const unsigned key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}) {
         if (keys_[key] && heldKeys_) --heldKeys_;
@@ -558,6 +559,7 @@ void NativeInput::setGuestMenuActive(bool active, bool dialogueChoicesActive) {
             }
     }
     guestMenuContextKnown_ = true;
+    cancelPowerRingLocked();
     guestMenuActive_ = active;
     dialogueChoicesActive_ = dialogueChoicesActive;
     if (dialogueChanged) updateBindingLabelsLocked();
@@ -579,6 +581,7 @@ float NativeInput::mouseSensitivity() {
     return mouseSensitivity_;
 }
 void NativeInput::suppressMenuActivationKeysLocked() {
+    cancelPowerRingLocked();
     const bool held = heldKeys_ || wheelPending_ || wheelKey_;
     for (size_t key = 0; key < keys_.size(); ++key) {
         capturedKeys_[key] = capturedKeys_[key] || keys_[key];
@@ -692,11 +695,50 @@ bool NativeInput::guestMenuAllowsPointer() {
     std::lock_guard lock(mutex_);
     return !guestMenuContextKnown_ || guestMenuActive_;
 }
+PowerRingView NativeInput::powerRingView() {
+    if (!ringActive_.load(std::memory_order_relaxed)) return {};
+    std::lock_guard lock(mutex_);
+    return powerRing_.view();
+}
+void NativeInput::observePowers(Memory& owner, uint32_t state) {
+    if (!ringActive_.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(mutex_);
+    if (!powerRing_.active()) return;
+    // Original 821CB398 cycles the four low bits of +7660 and stores the
+    // selected index at +7657. The other two unlocks are passive abilities.
+    if (!state || !guestSpan(owner, state, 7661, false)) return cancelPowerRingLocked();
+    powerRing_.observe(state, *PPCGuestPointer(owner.base(), state + 7660),
+                       *PPCGuestPointer(owner.base(), state + 7657));
+    ringActive_.store(powerRing_.active(), std::memory_order_relaxed);
+}
+void NativeInput::powerKeyLocked(unsigned key, bool down) {
+#ifdef _WIN32
+    const auto& slots = bindings_.keys[size_t(KeyboardAction::PowerRing)];
+    if (key != slots[0] && key != slots[1]) return;
+    if (down) {
+        if (!powerRing_.view().open && mouseLook_ && guestMenuContextKnown_ &&
+            !guestMenuActive_ && !dialogueChoicesActive_ && !keyboardMenuInputBlocked()) {
+            mouseX_ = mouseY_ = 0;
+            mousePending_ = false;
+            powerRing_.begin();
+            ringActive_.store(true, std::memory_order_relaxed);
+        }
+    } else if (!keys_[slots[0]] && !keys_[slots[1]]) {
+        powerRing_.finish(api_.ticks());
+        ringActive_.store(powerRing_.active(), std::memory_order_relaxed);
+    }
+#endif
+}
 void NativeInput::mouseMotion(LONG dx, LONG dy) {
     std::lock_guard lock(mutex_);
     if (!mouseLook_ || !focused_ || settingsOpen_ || !window_ || (!dx && !dy)) return;
     promptSource_.store(PromptInputSource::KeyboardMouse, std::memory_order_release);
     keyboardMouseEvent_ = true;
+    if (powerRing_.view().open) {
+        powerRing_.motion(dx, dy);
+        ++counters_.mouseEvents;
+        return;
+    }
     // Keep even LONG_MIN and multiple maximum-sized packets exact. The very
     // large bound only protects an unconsumed accumulator from integer overflow.
     constexpr int64_t limit = int64_t(1) << 52;
@@ -813,6 +855,7 @@ bool NativeInput::windowMessage(HWND window, UINT message, WPARAM key, LPARAM de
             }
             if (down != keys_[mouseKey]) {
                 keys_[mouseKey] = down;
+                powerKeyLocked(mouseKey, down);
                 if (down) ++heldKeys_;
                 else if (heldKeys_) --heldKeys_;
             }
@@ -851,6 +894,7 @@ bool NativeInput::windowMessage(HWND window, UINT message, WPARAM key, LPARAM de
             if (down != keys_[key]) {
                 if (key == VK_ESCAPE && down) escapePauses_ = mouseLook_ && !guestMenuActive_;
                 keys_[key] = down;
+                powerKeyLocked(unsigned(key), down);
                 if (down) heldKeys_ = (std::min)(heldKeys_ + 1, uint32_t(keys_.size()));
                 else heldKeys_ = heldKeys_ ? heldKeys_ - 1 : 0;
             }
@@ -1043,6 +1087,12 @@ DWORD NativeInput::getState(Memory& owner, uint32_t user, uint32_t flags, uint32
     }
     if (keyboard) mergeKeyboard(state.Gamepad, keyboardLocked());
     else movementModifiers_.store(0, std::memory_order_release);
+    if (keyboard && powerRing_.active()) {
+        if (state.Gamepad.wButtons & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN |
+            XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) cancelPowerRingLocked();
+        else if (powerRing_.next(api_.ticks())) state.Gamepad.wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
+        ringActive_.store(powerRing_.active(), std::memory_order_relaxed);
+    }
     // Windows focus suppresses all input, including physical controllers.
     // Caps still report the attached device; returning neutral avoids inventing
     // a disconnect whenever the user switches to another application.

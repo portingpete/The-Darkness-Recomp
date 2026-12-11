@@ -114,6 +114,8 @@ PPC_FUNC(sub_823FC650) {
     const auto dialogue = playerDialogueState(ctx, base, client);
     const auto choiceCount = dialogue ? PPC_LOAD_U8(dialogue + 4296) : 0;
     DarkRecomp::Native::nativeInput().setGuestMenuActive(PPC_LOAD_U32(client + 7360) != 0, choiceCount != 0);
+    const bool normalView = !(PPC_LOAD_U8(client + 8816) & 6) && !(PPC_LOAD_U32(client + 516) & 0x60);
+    nativeInput().observePowers(*memory, normalView ? dialogue : 0);
     if (probeEnabled()) {
         const auto selected = dialogue ? PPC_LOAD_U8(dialogue + 4297) : 0;
         const auto context = (uint64_t(dialogue) << 16) | (uint64_t(choiceCount) << 8) | selected;
@@ -134,8 +136,7 @@ PPC_FUNC(sub_823FC650) {
     // The original update marks an active GUI (7360) in flag 0x40; the
     // command enqueue path rejects flag 0x20. Clear fractions even on an empty
     // tick so opening a menu cannot carry old motion into resumed gameplay.
-    if ((PPC_LOAD_U8(client + 8816) & 6) != 0 ||
-        (PPC_LOAD_U32(client + 516) & 0x60) != 0 || PPC_LOAD_U32(client + 7360) != 0) {
+    if (!normalView || PPC_LOAD_U32(client + 7360) != 0) {
         stream.quantizer.reset();
         return;
     }
