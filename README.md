@@ -315,6 +315,17 @@ The three 1080p presets request a fullscreen 1920×1080 display at 60 Hz,
 enable the FPS counter, and target 60 FPS. The launcher restores the previous
 desktop mode when the game exits. Actual frame rates depend on the scene and GPU.
 
+**Optional Vulkan translation on Windows**
+
+Place a matching pair of trusted **64-bit DXVK** `d3d11.dll` and `dxgi.dll`
+files in a new `dxvk` subdirectory next to `DarkRecomp.exe`. Keep both DLLs
+inside that subdirectory so they load only on request. Use
+`Launch.cmd play --graphics dxvk` to try Vulkan, then omit the flag to return
+to the default D3D11 path. The game loads these libraries as executable code.
+Use only a pair you trust. A missing pair or graphics module already loaded
+by another component can prevent selection. Proton users should keep their
+existing DXVK setup and omit the flag. Frame generation is unavailable.
+
 To report a combat slowdown, run `LaunchFrameDrops.cmd`. Press **F9** after a
 quiet stretch and again after a few seconds of close-range fighting. On exit,
 the run folder contains `frames.csv` and `game.log`. With Python installed,
