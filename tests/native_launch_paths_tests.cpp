@@ -1,4 +1,5 @@
 #include "app/windows/native_launch_paths.h"
+#include "app/windows/dxvk_backend.h"
 #include <windows.h>
 #include <cstdio>
 #include <fstream>
@@ -38,6 +39,20 @@ int main() {
         fs::current_path(unrelated);
         require(DarkRecomp::findInstalledGameDirectory(binary) == installation / L"Darkness",
                 "Release layout was resolved from cwd instead of the EXE");
+
+        // A pair in the working directory must never satisfy a request for
+        // the executable-relative pair. Fail before trying to load either DLL.
+        fs::create_directory(unrelated / L"dxvk");
+        std::ofstream(unrelated / L"dxvk/dxgi.dll") << "fixture";
+        std::ofstream(unrelated / L"dxvk/d3d11.dll") << "fixture";
+        fs::create_directory(binary.parent_path() / L"dxvk");
+        std::ofstream(binary.parent_path() / L"dxvk/d3d11.dll") << "fixture";
+        bool rejected = false;
+        try { DarkRecomp::selectDxvk(binary.parent_path()); }
+        catch (const std::runtime_error& e) {
+            rejected = std::string_view(e.what()).find("requires the x64 DXVK pair") != std::string_view::npos;
+        }
+        require(rejected, "Incomplete local DXVK pair did not fail before loading");
 
         gameFile(binary.parent_path());
         require(DarkRecomp::findInstalledGameDirectory(binary) == binary.parent_path() / L"Darkness",

@@ -28,6 +28,7 @@
 #include "runtime/native/menu_pointer.h"
 #include "runtime/native/storage.h"
 #include "renderer/d3d11/shader_bytecode_cache.h"
+#include "dxvk_backend.h"
 #include "runtime/native/developer_tools.h"
 #include "test_input_parser.h"
 #include "frame_metrics.h"
@@ -160,6 +161,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 #endif
     std::filesystem::path gameDir, userDataDirectory;
+    bool useDxvk = false;
     bool overrideGameDirectory = false;
     uint32_t timeout = 0;
     unsigned targetFps = 60;
@@ -201,6 +203,13 @@ int wmain(int argc, wchar_t** argv) {
             catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
         }
         else if (arg == L"--timeout-ms" && i + 1 < argc) timeout = wcstoul(argv[++i], nullptr, 10);
+        else if (arg == L"--graphics") {
+            const std::wstring mode = i + 1 < argc ? argv[++i] : L"";
+            if (mode != L"d3d11" && mode != L"dxvk") {
+                fputs("--graphics requires d3d11 or dxvk.\n", stderr); return 1;
+            }
+            useDxvk = mode == L"dxvk";
+        }
         else if (arg == L"--app-poll") {
             const std::wstring mode = i + 1 < argc ? argv[++i] : L"";
             const char* setting = nullptr;
@@ -316,6 +325,7 @@ int wmain(int argc, wchar_t** argv) {
             fputs("  Complete each --test-input command with a newline; an owned worker reads at 250ms intervals and publishes after two matching reads. Dispatch checks every 250ms (normally about 750ms total latency). Maximum file size: 256KiB.\n", stderr);
             fputs("  --test-quit-file: the path must not exist at startup. Create it with exactly quit followed by LF or CRLF to request normal window shutdown after two matching background reads. This works independently of --test-input.\n", stderr);
             fputs("  --texture-pack <directory> opts into content-keyed RGBA8 DDS world texture replacements. --dump-textures <new directory> exports eligible originals for authoring (bounded to256 files/128MiB). Omitted leaves original textures.\n",stderr);
+            fputs("  --graphics d3d11|dxvk selects ordinary D3D11 or an optional local dxvk/ pair on Windows.\n", stderr);
             fputs("  --app-poll yield|notify|original selects the application queue wait mode (default yield, experimental notify).\n", stderr);
             fputs("  Display: --fullscreen or --windowed; --width W --height H selects window/aspect size; --render-height H controls internal resolution (180..2160, default 720). Alt+Enter toggles borderless fullscreen; enable the F6 resolution shortcut in the F5 developer panel to switch live 720p/1440p when started with a 720-high guest mode (disabled by default).\n", stderr);
             fputs("  Options > Video Settings contains native PC graphics controls. Saved settings apply unless explicitly overridden. --vsync / --no-vsync overrides vertical sync; --show-fps / --no-show-fps overrides the on-screen FPS counter (F3 toggles it live); --fov 0 (Original) or 60..120 overrides horizontal FOV at 16:9 for this run.\n", stderr);
@@ -345,12 +355,13 @@ int wmain(int argc, wchar_t** argv) {
     }
     puts("DarkRecomp native Windows AOT runtime - development build, gameplay incomplete");
     try {
-        if (!overrideGameDirectory) {
+        if (useDxvk || !overrideGameDirectory) {
             wchar_t executable[32768]{};
             const DWORD length = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
             if (!length || length >= std::size(executable))
                 throw std::runtime_error("Cannot locate DarkRecomp.exe; specify --game-dir <directory>.");
-            gameDir = DarkRecomp::findInstalledGameDirectory(executable);
+            if (useDxvk) DarkRecomp::selectDxvk(std::filesystem::path(executable).parent_path());
+            if (!overrideGameDirectory) gameDir = DarkRecomp::findInstalledGameDirectory(executable);
         }
         const auto dataPaths = resolveUserDataPaths(std::filesystem::absolute(gameDir), userDataDirectory);
         if (dataPaths.isolated) {
