@@ -61,12 +61,28 @@ not rerun for this integration. It does not certify runtime replacement or sync.
 
 ## Replace an existing TV track
 
-Use the original wave name from the bank report. Measure the track first.
-For example, in PowerShell with the tool on PATH, from the repository root,
+Use the original wave name from the bank report. For a local movie or
+soundtrack, install FFmpeg on PATH or set `DARK_FFMPEG` to its executable.
+Run the following in PowerShell with the packer on PATH.
 
 ```powershell
 $bank = '.\Darkness\Content\Waves_Xenon\Streamed_TV.xwc'
 $track = 'video_theduskfall_shootitin'
+New-Item -ItemType Directory -Path .\my-audio
+darkrecomp-xwc-audio pack-media $bank $track .\my-edit.mp4 .\my-audio\duskfall.drpcm
+.\build_native\Release\DarkRecomp.exe --game-dir .\Darkness --audio-pack .\my-audio
+```
+
+`pack-media` converts the first audio stream to the slot's rate and channel
+count, trimming the end or adding silence there to fit the decoder timeline.
+If the audio starts later than the movie, the packer adds the corresponding
+silence at the start. Use the same edit for picture and sound. For a
+video-only file, supply a separate soundtrack with any lead-in included.
+
+For exact control, use `pack-pcm` with a new output path instead. Measure the
+track first.
+
+```powershell
 $info = darkrecomp-xwc-audio raw-timeline $bank $track | ConvertFrom-Json
 $info | Format-List rate, channels, headerDerivedFramesPerChannel
 ```
@@ -77,9 +93,7 @@ The exact file size in bytes must equal `headerDerivedFramesPerChannel × channe
 The bank metadata's shorter sample count and a WAV header both cause a size mismatch.
 
 ```powershell
-New-Item -ItemType Directory -Path .\my-audio
 darkrecomp-xwc-audio pack-pcm $bank $track .\my-track.s16le .\my-audio\duskfall.drpcm
-.\build_native\Release\DarkRecomp.exe --game-dir .\Darkness --audio-pack .\my-audio
 ```
 
 The tool refuses to overwrite an existing file. A `DRPCM003` file contains

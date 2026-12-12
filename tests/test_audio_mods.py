@@ -2,10 +2,12 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import wave as wav
 
 
 def main():
@@ -60,6 +62,46 @@ def main():
         version3 = payload.read_bytes()
         if version3[:8] != b'DRPCM003':
             raise AssertionError('Missing source metadata')
+        ffmpeg = shutil.which(os.environ.get('DARK_FFMPEG', 'ffmpeg'))
+        if ffmpeg:
+            source = work / 'edited clip.wav'
+            converted = work / 'converted.drpcm'
+            media = [tool, 'pack-media', bank, wave, source, converted]
+            def soundtrack(rate, audio):
+                with wav.open(str(source), 'wb') as out:
+                    out.setparams((2, 2, rate, 0, 'NONE', ''))
+                    out.writeframes(audio)
+            source.write_bytes(b'not an audio stream')
+            if subprocess.run(media).returncode == 0 or converted.exists():
+                raise AssertionError('Invalid media created a pack')
+            soundtrack(48000, pcm.read_bytes() + b'\x01\x02\x03\x04'*128)
+            subprocess.run(media, check=True)
+            if converted.read_bytes() != version3:
+                raise AssertionError('Trimming a WAV changed the kept samples')
+            if subprocess.run(media).returncode == 0 or converted.read_bytes() != version3:
+                raise AssertionError('Overwrote an existing media pack')
+            soundtrack(24000, struct.pack('<hh', 3000, -3000)*24000)
+            media[-1] = work / 'resampled.drpcm'
+            subprocess.run(media, check=True)
+            output = media[-1].read_bytes()
+            sound = output[40 + 12*info['packets']:]
+            left, right = struct.unpack_from('<hh', sound, 12000*4)
+            if (len(sound) != frames*4 or abs(left-3000) > 2 or abs(right+3000) > 2 or
+                    any(sound[48000*4:]) or not any(sound[47900*4:48000*4])):
+                raise AssertionError('Incorrect sample rate, channels or end padding')
+            # A movie can start before its first audio packet. Keep that
+            # lead-in even when the stream needs resampling.
+            movie = work / 'late audio.mkv'
+            subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi',
+                            '-i', 'color=size=16x16:rate=25:duration=2',
+                            '-itsoffset', '0.5', '-i', source, '-map', '0:v', '-map', '1:a',
+                            '-c:v', 'ffv1', '-c:a', 'copy', movie], check=True)
+            late = work / 'late.drpcm'
+            subprocess.run([*media[:-2], movie, late], check=True)
+            delayed = late.read_bytes()[40 + 12*info['packets']:]
+            if (len(delayed) != len(sound) or any(delayed[:23900*4]) or
+                    delayed[24100*4:71900*4] != sound[100*4:47900*4] or any(delayed[72100*4:])):
+                raise AssertionError('Movie soundtrack lost its half-second lead-in')
         payload.write_bytes(b'DRPCM002' + version3[8:28] + version3[40:])
         check_playback(True)
         payload.write_bytes(version3[:36] + bytes(4) + version3[40:])
