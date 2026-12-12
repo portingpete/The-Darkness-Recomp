@@ -200,6 +200,10 @@ fn identifying_packets<R: Read + Seek>(
     Ok(required as u32)
 }
 
+// Includes the longest feature films on the original disc. The native
+// loader streams them while retaining a separate bounded preload budget.
+pub const MAX_PCM_BYTES: u64 = 768 * 1024 * 1024;
+
 /// Write a local replacement with one content key per original packet. All PCM
 /// is interleaved signed 16-bit little endian on the original decoder timeline.
 /// Keep the original packets out of the pack.
@@ -214,7 +218,7 @@ pub fn pack_pcm<R: Read + Seek, P: Read + Seek, W: Write>(
     let info = header_derived_timeline(bank_file, bank, wave)?;
     let frames = info.header_derived_frames_per_channel;
     let bytes = frames * u64::from(source.channels) * 2;
-    if frames == 0 || bytes > 256 * 1024 * 1024 || !(2..=65536).contains(&info.packets) {
+    if frames == 0 || bytes > MAX_PCM_BYTES || !(2..=65536).contains(&info.packets) {
         return Err("Outside PCM pack size limits".into());
     }
     let size = pcm.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;

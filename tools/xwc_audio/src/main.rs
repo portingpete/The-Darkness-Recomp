@@ -13,7 +13,7 @@ fn decode_soundtrack(
     }
     let frames = timeline.header_derived_frames_per_channel;
     let stride = u64::from(timeline.channels) * 2;
-    if frames == 0 || frames > (256 * 1024 * 1024) / stride {
+    if frames == 0 || frames > darkrecomp_xwc_audio::xma::MAX_PCM_BYTES / stride {
         return Err("Outside PCM pack size limits".into());
     }
     // FFmpeg rebases the container clock to zero. Keep any gap between

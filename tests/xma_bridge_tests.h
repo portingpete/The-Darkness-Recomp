@@ -138,6 +138,16 @@ static void testPcmPrefix(const char* path) {
     const XmaWaveSlice duskfall{49, 0x154df800, 2349056};
     auto located = pack->match(first, second, 44100, 2, duskfall);
     check(bool(located), "The original bank entry and opening pair should identify Duskfall immediately");
+    auto later = pack->match(first, second, 44100, 2, duskfall, frames - 128);
+    const auto early = located.take(512);
+    const auto late = later.take(512);
+    const auto next = located.take(512);
+    const auto marker = [](std::span<const uint8_t> block) {
+        return block.size() == 512 ? (unsigned(block[1]) << 8) | block[0] : 0u;
+    };
+    check(marker(early) == 0x4321 && marker(next) == 0x4322 &&
+          marker(late) == ((0x4321u + frames / 128 - 1) & 0xffffu),
+          "TV voices interfered at different positions in one track");
     for (const auto mismatch : {XmaWaveSlice{48, duskfall.offset, duskfall.length},
                                 XmaWaveSlice{49, duskfall.offset + 2048, duskfall.length},
                                 XmaWaveSlice{49, duskfall.offset, duskfall.length - 2048}}) {

@@ -131,6 +131,15 @@ def main():
                     raise AssertionError('Wrong number of distinguishing packets')
             env['DARK_AUDIO_MOD_DIR'] = str(directory)
             subprocess.run([native, root / 'Darkness', '--pcm-prefix', packets], env=env, check=True)
+            # Force the same full decoder passes through the file-backed
+            # path without writing a movie's worth of PCM on every test run.
+            # The extra silent tail is outside the original packet timeline.
+            with replacement.open('r+b') as raw:
+                enlarged = (256 << 20) + 2048
+                raw.seek(16)
+                raw.write(struct.pack('<I', enlarged // 4))
+                raw.truncate(40 + 12 * info['packets'] + enlarged)
+            subprocess.run([native, root / 'Darkness', '--pcm-prefix', packets], env=env, check=True)
     return 0
 
 

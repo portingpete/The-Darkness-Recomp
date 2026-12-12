@@ -103,9 +103,13 @@ pack, and unset `DARK_AUDIO_MOD_DIR`
 if you used that environment variable. Combine with `--video-pack DIR` for
 [video replacements](../video_mods/README.md).
 
-The player preloads up to 64 regular `.drpcm` files, 256 MiB of PCM per file,
-512 MiB total, in a directory with at most 256 entries. Invalid packs leave
-original audio enabled. The importer compares up to 64 opening packets of
+The player accepts up to 64 regular `.drpcm` files, 768 MiB of PCM per file,
+8 GiB total, in a directory with at most 256 entries. It preloads at most
+512 MiB of PCM. Tracks over 256 MiB and any that exceed the remaining
+preload budget stream from disk in 64 KiB chunks per voice. Keep the pack
+on a local drive and leave its files in place during play. A failed read
+returns that voice to the original soundtrack. Invalid packs leave original
+audio enabled. The importer compares up to 64 opening packets of
 each same-format wave in the bank and requires at least two to identify a
 program. Indistinguishable openings fail import.
 
