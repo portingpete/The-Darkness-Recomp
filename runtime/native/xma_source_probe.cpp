@@ -20,8 +20,14 @@ struct LoadScope {
     PPCContext* context = nullptr;
     uint8_t* base = nullptr;
     Source::Scope source;
+    std::optional<XmaWaveSlice> wave;
+    bool ambiguous = false;
     explicit LoadScope(PPCContext& ctx, uint8_t* memoryBase) noexcept {
-        if (!xmaSourceProbeEnabled()) return;
+        static const bool mods = [] {
+            const auto* path = _wgetenv(L"DARK_AUDIO_MOD_DIR");
+            return path && *path;
+        }();
+        if (!mods && !xmaSourceProbeEnabled()) return;
         previous = activeLoad;
         context = &ctx;
         base = memoryBase;
@@ -108,6 +114,12 @@ bool xmaSourceProbeEnabled() noexcept {
     return enabled;
 }
 
+std::optional<XmaWaveSlice> takeXmaWaveSlice(const uint8_t* base) noexcept {
+    if (!activeLoad || activeLoad->base != base || activeLoad->ambiguous) return {};
+    activeLoad->ambiguous = true; // At most one decoder owns a single-stream opening.
+    return activeLoad->wave;
+}
+
 void XmaSourceProbe::created(uint8_t* base, uint32_t slot, uint32_t context) noexcept {
     if (slot >= allocations_.size()) return;
     auto& allocation = allocations_[slot];
@@ -176,7 +188,18 @@ void ObserveXmaSourceSliceMidAsmHook(PPCRegister& container, PPCRegister& index,
     PPCRegister& offset, PPCRegister& length, PPCRegister& openerOut) {
     using namespace DarkRecomp::Native;
     auto* load = activeLoad;
-    if (!load || openerOut.u32 != load->source.expectedOpenerOut) return;
+    if (!load) return;
+    // The recompiler can keep the enclosing opener's nonvolatile r16 local
+    // to its caller. Use only the actual slice constructor arguments for
+    // audio selection. Conflicting opens within one load invalidate the hint.
+    const XmaWaveSlice wave{index.u32, offset.u32, length.u32};
+    if (!container.u32 || !bankFile.u32 || index.s32 < 0 || !slice.u32 ||
+        slice.u32 != expectedSlice.u32 || offset.s32 < 0 || length.s32 <= 0 ||
+        (openerOut.u32 && openerOut.u32 != load->source.expectedOpenerOut) ||
+        (load->wave && *load->wave != wave))
+        load->ambiguous = true;
+    else load->wave = wave;
+    if (openerOut.u32 != load->source.expectedOpenerOut) return;
     if (slice.u32 != expectedSlice.u32) {
         if (load->source.observationRejection == XmaSourceIdentity::Rejection::None)
             load->source.observationRejection = XmaSourceIdentity::Rejection::InvalidPod;

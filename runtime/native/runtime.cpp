@@ -331,6 +331,10 @@ uint32_t Memory::xmaCreate() {
         xmaUsed_[i] = true;
         uint32_t context = pool + i * kXmaContextBytes;
         memset(PPCGuestPointer(base_, uint32_t(context)), 0, kXmaContextBytes);
+        if (audioMods_) {
+            if (!xmaBridge_) xmaBridge_ = std::make_unique<XmaBridge>();
+            xmaBridge_->openings_[i] = takeXmaWaveSlice(base_);
+        }
         if (xmaSourceProbeEnabled()) {
             if (!xmaSourceProbe_) xmaSourceProbe_.reset(new (std::nothrow) XmaSourceProbe);
             if (xmaSourceProbe_) xmaSourceProbe_->created(base_, i, context);
@@ -347,7 +351,10 @@ bool Memory::xmaFree(uint32_t context) {
     uint32_t slot = (context - xmaPool_) / kXmaContextBytes;
     if (!xmaUsed_[slot]) return false;
     if (xmaSourceProbe_) xmaSourceProbe_->freed(slot, context);
-    if (xmaBridge_) xmaBridge_->reset(slot);
+    if (xmaBridge_) {
+        xmaBridge_->openings_[slot].reset();
+        xmaBridge_->reset(slot);
+    }
     xmaUsed_[slot] = false;
     memset(PPCGuestPointer(base_, uint32_t(context)), 0, kXmaContextBytes);
     return true;

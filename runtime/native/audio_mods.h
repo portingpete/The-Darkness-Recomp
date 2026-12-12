@@ -1,4 +1,5 @@
 #pragma once
+#include "xma_source_probe.h"
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -18,6 +19,7 @@ class AudioModPack {
     struct Packet { uint64_t hash; uint32_t frame; };
     struct Track {
         uint32_t rate, channels, required;
+        std::optional<XmaWaveSlice> wave;
         std::vector<Packet> packets;
         std::vector<uint8_t> samples;
     };
@@ -36,18 +38,27 @@ class AudioModPack {
     }
     void add(std::istream& file, uint64_t bytes) {
         char magic[8];
-        if (!file.read(magic, 8) || std::string_view(magic, 8) != "DRPCM002")
+        if (!file.read(magic, 8)) throw std::runtime_error("Short audio header");
+        const bool located = std::string_view(magic, 8) == "DRPCM003";
+        if (!located && std::string_view(magic, 8) != "DRPCM002")
             throw std::runtime_error("Unknown audio pack format");
         auto track = std::make_shared<Track>();
         track->rate = word(file);
         track->channels = word(file);
         const uint32_t frames = word(file), count = word(file);
         track->required = word(file);
+        if (located) {
+            track->wave = XmaWaveSlice{word(file), word(file), word(file)};
+            const auto& wave = *track->wave;
+            if (wave.index > 0x7fffffffu || wave.offset > 0x7fffffffu || wave.length > 0x7fffffffu ||
+                wave.length < (uint64_t(count) + 1) * packetSize)
+                throw std::runtime_error("Invalid audio source extent");
+        }
         const uint64_t size = uint64_t(frames) * track->channels * 2;
         if ((track->rate != 44100 && track->rate != 48000) || (track->channels != 1 && track->channels != 2) ||
             count < 2 || count > 65536 || !frames || frames % 512 || size > (256u << 20) ||
             track->required < 2 || track->required > (std::min)(64u, count) ||
-            28 + uint64_t(count)*12 + size != bytes)
+            (located ? 40 : 28) + uint64_t(count)*12 + size != bytes)
             throw std::runtime_error("Invalid audio layout");
         track->packets.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -96,18 +107,30 @@ public:
             track_ = std::move(candidates_.front());
             candidates_.clear();
         }
+        void compare(size_t index, const uint8_t* packet) {
+            const auto key = fingerprint(packet);
+            std::erase_if(candidates_, [&](const auto& t) {
+                return index >= t->packets.size() || t->packets[index].hash != key;
+            });
+            confirm(index + 1);
+        }
     public:
         explicit operator bool() const { return bool(track_); }
+        // Inspect only the two validated spans, in the order the decoder
+        // will read them. Do not consume input or advance the PCM timeline.
+        // accept() rechecks each packet when the decoder actually takes it.
+        void preview(std::span<const uint8_t> first, std::span<const uint8_t> next) {
+            const size_t split = first.size() / packetSize;
+            const size_t count = (std::min)(size_t(64), split + next.size() / packetSize);
+            for (size_t i = 2; i < count && !candidates_.empty(); ++i)
+                compare(i, i < split ? first.data() + i * packetSize : next.data() + (i - split) * packetSize);
+        }
         void accept(const uint8_t* packet) {
             if (track_) {
                 if (index_ >= track_->packets.size() || track_->packets[index_++].hash != fingerprint(packet))
                     track_.reset();
             } else if (!candidates_.empty()) {
-                const auto key = fingerprint(packet);
-                std::erase_if(candidates_, [&](const auto& t) {
-                    return index_ >= t->packets.size() || t->packets[index_].hash != key;
-                });
-                confirm(++index_);
+                compare(index_++, packet);
             }
         }
         // Advance past the original PCM emitted while waiting for confirmation.
@@ -127,18 +150,23 @@ public:
     };
     static uint64_t packetKey(const uint8_t* packet) { return fingerprint(packet); }
     Cursor match(uint64_t first, uint64_t second, int rate, int channels,
-                 uint64_t alreadyPlayed = 0, bool firstConsumed = false) const {
+                 std::optional<XmaWaveSlice> wave, uint64_t alreadyPlayed = 0, bool firstConsumed = false) const {
         Cursor result;
         const auto it = starts_.find({first, second});
         if (it == starts_.end()) return result;
         for (const auto& track : it->second) {
+            if (wave && track->wave && wave != track->wave) continue;
             if (track->rate == unsigned(rate) && track->channels == unsigned(channels) &&
                 alreadyPlayed <= track->samples.size() / (track->channels * 2))
                 result.candidates_.push_back(track);
         }
         result.index_ = size_t(firstConsumed);
         result.offset_ = size_t(alreadyPlayed) * channels * 2;
-        result.confirm(2);
+        // A single matching bank record and packet pair disambiguate silent
+        // openings before the other packets arrive. Keep checking on accept.
+        if (wave && result.candidates_.size() == 1 && result.candidates_.front()->wave == wave)
+            result.confirm(result.candidates_.front()->required);
+        else result.confirm(2);
         return result;
     }
 };

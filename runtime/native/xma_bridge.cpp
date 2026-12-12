@@ -61,6 +61,7 @@ struct XmaBridge::ValidationCache {
 struct XmaBridge::Stream {
     XmaRawDecoder decoder;
     AudioModPack::Cursor replacement;
+    std::optional<XmaWaveSlice> wave;
     std::optional<uint64_t> pendingFirst;
     uint32_t packetIndex[2]{};
     uint32_t inputPointer[2]{};
@@ -152,12 +153,19 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
         auto created = std::make_unique<Stream>();
         if (!created->decoder.open(rate, channels)) return "raw decoder initialization failed";
         if (const auto* mods = memory.audioMods()) {
+            created->wave = openings_[slot];
+            openings_[slot].reset();
             const auto* packet = PPCGuestPointer(memory.base(), physicalAlias(image[5+current]));
             const auto first = mods->packetKey(packet);
-            const auto* next = counts[current] >= 2 ? packet + 2048 :
-                inputValid[1-current] ? PPCGuestPointer(memory.base(), physicalAlias(image[5+(1-current)])) : nullptr;
-            if (next) created->replacement = mods->match(first, mods->packetKey(next), rate, channels);
-            else created->pendingFirst = first;
+            const auto other = 1 - current;
+            std::span<const uint8_t> following;
+            if (inputValid[other])
+                following = {PPCGuestPointer(memory.base(), physicalAlias(image[5+other])), counts[other] * 2048u};
+            const auto* next = counts[current] >= 2 ? packet + 2048 : following.data();
+            if (next) {
+                created->replacement = mods->match(first, mods->packetKey(next), rate, channels, created->wave);
+                created->replacement.preview({packet, counts[current] * 2048u}, following);
+            } else created->pendingFirst = first;
         }
         created->publishedOffset = image[2] & 0x03ffffff;
         state = std::move(created);
@@ -210,7 +218,7 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
             if (state->pendingFirst && state->packets == 1) {
                 const auto* mods = memory.audioMods();
                 if (mods) state->replacement = mods->match(*state->pendingFirst,
-                    mods->packetKey(PPCGuestPointer(memory.base(), at)), rate, channels, state->samples + produced, true);
+                    mods->packetKey(PPCGuestPointer(memory.base(), at)), rate, channels, state->wave, state->samples + produced, true);
                 state->pendingFirst.reset();
             }
             state->replacement.accept(PPCGuestPointer(memory.base(), at));
@@ -235,8 +243,10 @@ const char* XmaBridge::decodeValidated(Memory& memory, uint32_t context, uint32_
         // Never advance replacement audio for a stalled or failed decode.
         const auto replacement = state->replacement.take(size_t(got * channels) * 2);
         if (!replacement.empty() && !state->replacementReported) {
-            std::fprintf(stderr, "[AudioMods] Matched XMA context=%08X rate=%d channels=%d packets=%llu after=%llu\n",
-                context, rate, channels, state->packets, state->samples + produced);
+            const auto wave = state->wave.value_or(XmaWaveSlice{});
+            std::fprintf(stderr, "[AudioMods] Matched XMA context=%08X rate=%d channels=%d packets=%llu after=%llu buffers=%u+%u wave=%u offset=%08X bytes=%u\n",
+                context, rate, channels, state->packets, state->samples + produced, counts[0], counts[1],
+                wave.index, wave.offset, wave.length);
             state->replacementReported = true;
         }
         for (uint32_t i = 0; i < uint32_t(got * channels); ++i) {

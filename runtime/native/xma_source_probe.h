@@ -8,6 +8,14 @@ namespace DarkRecomp::Native {
 
 bool xmaSourceProbeEnabled() noexcept;
 
+// Original single-stream XWC opener arguments, copied by value. No guest
+// pointers, inferred filenames or diagnostic object snapshots are retained.
+struct XmaWaveSlice {
+    uint32_t index, offset, length;
+    bool operator==(const XmaWaveSlice&) const = default;
+};
+std::optional<XmaWaveSlice> takeXmaWaveSlice(const uint8_t* base) noexcept;
+
 // Diagnostic ownership only. Memory calls these under its allocation mutex;
 // no record is used to select, replace, decode or trim audio.
 class XmaSourceProbe {

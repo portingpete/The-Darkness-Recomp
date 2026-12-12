@@ -57,22 +57,29 @@ def main():
             if ('[AudioMods] Loaded 1 PCM' in result.stdout) != loaded:
                 raise AssertionError(result.stdout)
         check_playback(True)
-        payload.write_bytes(payload.read_bytes()[:-1])
+        version3 = payload.read_bytes()
+        if version3[:8] != b'DRPCM003':
+            raise AssertionError('Missing source metadata')
+        payload.write_bytes(b'DRPCM002' + version3[8:28] + version3[40:])
+        check_playback(True)
+        payload.write_bytes(version3[:36] + bytes(4) + version3[40:])
+        check_playback(False)
+        payload.write_bytes(version3[:-1])
         check_playback(False)
         tv = bank.with_name('Streamed_TV.xwc')
         if tv.is_file():
             target = 'video_theduskfall_shootitin'
             other = 'video_thelegends_luckystar'
-            first, second = prefix(tv, target, 4), prefix(tv, other, 4)
-            if first[:6144] != second[:6144] or first == second:
-                raise AssertionError('Expected three identical introductory packets')
-            packets.write_bytes(first + second)
             info = json.loads(subprocess.check_output([tool, 'raw-timeline', tv, target]))
+            first, second = prefix(tv, target, info['packets']), prefix(tv, other, 4)
+            if first[:6144] != second[:6144] or first[:8192] == second:
+                raise AssertionError('Expected three identical introductory packets')
+            packets.write_bytes(second + first)
             frames = info['headerDerivedFramesPerChannel']
             with pcm.open('wb') as raw:
-                for i in range(800):
-                    raw.write(struct.pack('<H', 0x4321+i)*256)
-                raw.truncate(frames*4)
+                for i in range(frames // 128):
+                    marker = (0x4321 + i) & 0xffff
+                    raw.write(struct.pack('<HH', marker, marker ^ 0xffff) * 128)
             directory = work / 'stereo'
             directory.mkdir()
             replacement = directory / 'stereo.drpcm'

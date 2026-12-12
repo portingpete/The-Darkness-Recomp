@@ -1,4 +1,5 @@
 #pragma once
+#include "xma_source_probe.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,5 +29,6 @@ private:
                                 ValidationCache& validation);
     struct Stream;
     std::array<std::unique_ptr<Stream>, 320> streams_;
+    std::array<std::optional<XmaWaveSlice>, 320> openings_{};
 };
 }

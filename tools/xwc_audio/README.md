@@ -82,9 +82,10 @@ darkrecomp-xwc-audio pack-pcm $bank $track .\my-track.s16le .\my-audio\duskfall.
 .\build_native\Release\DarkRecomp.exe --game-dir .\Darkness --audio-pack .\my-audio
 ```
 
-The tool refuses to overwrite an existing file. The new file contains the
-replacement PCM and original packet fingerprints and timing. The bank stays
-untouched. Omit the option to disable the pack, and unset `DARK_AUDIO_MOD_DIR`
+The tool refuses to overwrite an existing file. A `DRPCM003` file contains
+replacement PCM, packet fingerprints, timing and the original wave's index,
+offset and length. The bank stays untouched. Omit the option to disable the
+pack, and unset `DARK_AUDIO_MOD_DIR`
 if you used that environment variable. Combine with `--video-pack DIR` for
 [video replacements](../video_mods/README.md).
 
@@ -92,12 +93,20 @@ The player preloads up to 64 regular `.drpcm` files, 256 MiB of PCM per file,
 512 MiB total, in a directory with at most 256 entries. Invalid packs leave
 original audio enabled. The importer compares up to 64 opening packets of
 each same-format wave in the bank and requires at least two to identify a
-program. Indistinguishable openings fail import. Duskfall, for example,
-needs four packets because other music videos start with identical silence.
-While waiting for confirmation the game plays original audio. Replacement
-starts at the elapsed sample position. Each later packet is checked as well.
+program. Indistinguishable openings fail import.
+
+When the streamed loader supplies a unique wave location, the player checks
+it together with the sample rate, channel count and first two packets.
+This lets Duskfall start at the first sample even though several programs
+share three silent packets. A different wave location rules out the match.
+The player continues checking packets throughout playback.
+
+Older `DRPCM002` packs and streams without a location use packet matching.
+The player looks ahead in the available buffers. If the identifying packets
+arrive late, it plays original audio until confirmation and switches at the
+elapsed sample position. Rebuild older packs to enable early identification.
 Seeks that start midstream use original audio. Identical streams in other
-banks can share the same fingerprints. The original decoder still
+banks can share fingerprints and locations. The original decoder still
 controls playback, buffer limits and stalls. Check the log for `[AudioMods]`
 load and match events. Verify sync, channel changes and looping in game.
 This replaces existing slots only. Keep original banks and exported audio private.

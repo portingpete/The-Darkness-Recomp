@@ -228,13 +228,27 @@ pub fn pack_pcm<R: Read + Seek, P: Read + Seek, W: Write>(
     bank_file
         .seek(SeekFrom::Start(source.data_offset))
         .map_err(|e| e.to_string())?;
-    let mut header = b"DRPCM002".to_vec();
+    let index = bank
+        .waves
+        .iter()
+        .position(|w| w.name == wave.name && w.words == wave.words)
+        .ok_or("Missing source wave in bank")?;
+    if index > i32::MAX as usize
+        || wave.words[3] > i32::MAX as u32
+        || wave.words[4] > i32::MAX as u32
+    {
+        return Err("Source slice outside the streamed opener range".into());
+    }
+    let mut header = b"DRPCM003".to_vec();
     for value in [
         source.rate,
         source.channels,
         frames as u32,
         info.packets as u32,
         0, // number of packets needed to distinguish this program
+        index as u32,
+        wave.words[3], // absolute wrapper offset passed to the guest slice constructor
+        wave.words[4], // complete wrapper length
     ] {
         header.extend(value.to_le_bytes());
     }
@@ -410,20 +424,27 @@ mod tests {
 
     #[test]
     fn pcm_keys_follow_packet_timeline_and_reject_wrong_lengths() {
-        let (bytes, bank, wave) = header_derived_fixture(&[2 << 26, 3 << 26], 48000, 2);
+        let (bytes, mut bank, wave) = header_derived_fixture(&[2 << 26, 3 << 26], 48000, 2);
+        bank.waves.push(Wave {
+            name: wave.name.clone(),
+            words: wave.words,
+        });
         let mut source = Cursor::new(bytes);
         let mut pcm = Cursor::new(vec![0x5a; 5 * 512 * 4]);
         let mut output = Vec::new();
         pack_pcm(&mut source, &bank, &wave, &mut pcm, || Ok(&mut output)).unwrap();
-        assert_eq!(&output[0..8], b"DRPCM002");
+        assert_eq!(&output[0..8], b"DRPCM003");
         assert_eq!(word(&output, 8), 48000);
         assert_eq!(word(&output, 12), 2);
         assert_eq!(word(&output, 16), 2560);
         assert_eq!(word(&output, 20), 2);
         assert_eq!(word(&output, 24), 2);
-        assert_eq!(word(&output, 36), 0);
-        assert_eq!(word(&output, 48), 1024);
-        assert_eq!(&output[52..], pcm.get_ref());
+        assert_eq!(word(&output, 28), 0);
+        assert_eq!(word(&output, 32), wave.words[3]);
+        assert_eq!(word(&output, 36), wave.words[4]);
+        assert_eq!(word(&output, 48), 0);
+        assert_eq!(word(&output, 60), 1024);
+        assert_eq!(&output[64..], pcm.get_ref());
         for n in [10239, 10241] {
             let mut bad = Cursor::new(vec![0; n]);
             assert!(pack_pcm(
