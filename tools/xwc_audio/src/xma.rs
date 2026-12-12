@@ -158,6 +158,134 @@ pub fn header_derived_timeline<R: Read + Seek>(
         metadata_samples_per_channel: xma.samples,
     })
 }
+fn packet_key(packet: &[u8]) -> u64 {
+    packet.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+// Several TV programs start with identical silence. Find the shortest
+// prefix that distinguishes this wave from the rest of its bank.
+fn identifying_packets<R: Read + Seek>(
+    file: &mut R,
+    bank: &Bank,
+    wave: &Wave,
+    source: &Xma,
+    keys: &[u64],
+) -> Result<u32> {
+    let mut required = 2;
+    let mut packet = [0; 2048];
+    for other in bank.waves.iter().filter(|w| w.name != wave.name) {
+        let candidate = describe(file, bank, other)?;
+        if candidate.rate != source.rate || candidate.channels != source.channels {
+            continue;
+        }
+        file.seek(SeekFrom::Start(candidate.data_offset))
+            .map_err(|e| e.to_string())?;
+        for (i, key) in keys
+            .iter()
+            .take(candidate.data_bytes as usize / 2048)
+            .enumerate()
+        {
+            file.read_exact(&mut packet).map_err(|e| e.to_string())?;
+            if packet_key(&packet) != *key {
+                break;
+            }
+            required = required.max(i + 2);
+            if required > keys.len() {
+                return Err("TV stream prefix is ambiguous in the original bank".into());
+            }
+        }
+    }
+    Ok(required as u32)
+}
+
+// Includes the longest feature films on the original disc. The native
+// loader streams them while retaining a separate bounded preload budget.
+pub const MAX_PCM_BYTES: u64 = 768 * 1024 * 1024;
+
+/// Write a local replacement with one content key per original packet. All PCM
+/// is interleaved signed 16-bit little endian on the original decoder timeline.
+/// Keep the original packets out of the pack.
+pub fn pack_pcm<R: Read + Seek, P: Read + Seek, W: Write>(
+    bank_file: &mut R,
+    bank: &Bank,
+    wave: &Wave,
+    pcm: &mut P,
+    create: impl FnOnce() -> Result<W>,
+) -> Result<W> {
+    let source = describe(bank_file, bank, wave)?;
+    let info = header_derived_timeline(bank_file, bank, wave)?;
+    let frames = info.header_derived_frames_per_channel;
+    let bytes = frames * u64::from(source.channels) * 2;
+    if frames == 0 || bytes > MAX_PCM_BYTES || !(2..=65536).contains(&info.packets) {
+        return Err("Outside PCM pack size limits".into());
+    }
+    let size = pcm.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if size != bytes {
+        return Err(format!(
+            "Expected {bytes} bytes of s16le PCM ({frames} frames, {} Hz, {} channels), got {size}",
+            source.rate, source.channels
+        ));
+    }
+    pcm.rewind().map_err(|e| e.to_string())?;
+    bank_file
+        .seek(SeekFrom::Start(source.data_offset))
+        .map_err(|e| e.to_string())?;
+    let index = bank
+        .waves
+        .iter()
+        .position(|w| w.name == wave.name && w.words == wave.words)
+        .ok_or("Missing source wave in bank")?;
+    if index > i32::MAX as usize
+        || wave.words[3] > i32::MAX as u32
+        || wave.words[4] > i32::MAX as u32
+    {
+        return Err("Source slice outside the streamed opener range".into());
+    }
+    let mut header = b"DRPCM003".to_vec();
+    for value in [
+        source.rate,
+        source.channels,
+        frames as u32,
+        info.packets as u32,
+        0, // number of packets needed to distinguish this program
+        index as u32,
+        wave.words[3], // absolute wrapper offset passed to the guest slice constructor
+        wave.words[4], // complete wrapper length
+    ] {
+        header.extend(value.to_le_bytes());
+    }
+    let mut packet = [0u8; 2048];
+    let mut keys = Vec::with_capacity(64);
+    let mut cursor = 0u32;
+    for _ in 0..info.packets {
+        bank_file
+            .read_exact(&mut packet)
+            .map_err(|e| e.to_string())?;
+        let key = packet_key(&packet);
+        if keys.len() < 64 {
+            keys.push(key);
+        }
+        header.extend(key.to_le_bytes());
+        header.extend(cursor.to_le_bytes());
+        cursor += u32::from(packet[0] >> 2) * 512;
+    }
+    if u64::from(cursor) != frames {
+        return Err("Source packet timeline changed while importing".into());
+    }
+    let required = identifying_packets(bank_file, bank, wave, &source, &keys)?;
+    header[24..28].copy_from_slice(&required.to_le_bytes());
+    // A failed format or length check must leave the destination available for a retry.
+    let mut output = create()?;
+    output.write_all(&header).map_err(|e| e.to_string())?;
+    let copied = std::io::copy(&mut pcm.take(bytes), &mut output).map_err(|e| e.to_string())?;
+    if copied != bytes {
+        return Err("Short PCM input".into());
+    }
+    Ok(output)
+}
+
 impl Xma {
     pub fn riff_header(&self) -> Result<Vec<u8>> {
         // RIFF/WAVE + XMA2(original codec format) + fact(sample count) + data.
@@ -296,6 +424,64 @@ mod tests {
         let (mut bytes, bank, wave) = fixture();
         bytes.truncate(60);
         assert!(describe(&mut Cursor::new(bytes), &bank, &wave).is_err());
+    }
+
+    #[test]
+    fn pcm_keys_follow_packet_timeline_and_reject_wrong_lengths() {
+        let (bytes, mut bank, wave) = header_derived_fixture(&[2 << 26, 3 << 26], 48000, 2);
+        bank.waves.push(Wave {
+            name: wave.name.clone(),
+            words: wave.words,
+        });
+        let mut source = Cursor::new(bytes);
+        let mut pcm = Cursor::new(vec![0x5a; 5 * 512 * 4]);
+        let mut output = Vec::new();
+        pack_pcm(&mut source, &bank, &wave, &mut pcm, || Ok(&mut output)).unwrap();
+        assert_eq!(&output[0..8], b"DRPCM003");
+        assert_eq!(word(&output, 8), 48000);
+        assert_eq!(word(&output, 12), 2);
+        assert_eq!(word(&output, 16), 2560);
+        assert_eq!(word(&output, 20), 2);
+        assert_eq!(word(&output, 24), 2);
+        assert_eq!(word(&output, 28), 0);
+        assert_eq!(word(&output, 32), wave.words[3]);
+        assert_eq!(word(&output, 36), wave.words[4]);
+        assert_eq!(word(&output, 48), 0);
+        assert_eq!(word(&output, 60), 1024);
+        assert_eq!(&output[64..], pcm.get_ref());
+        for n in [10239, 10241] {
+            let mut bad = Cursor::new(vec![0; n]);
+            assert!(pack_pcm(
+                &mut source,
+                &bank,
+                &wave,
+                &mut bad,
+                || -> Result<Vec<u8>> { panic!("opened destination before validating the input") }
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn shared_silent_packets_delay_identification_and_duplicates_fail_closed() {
+        let (bytes, mut bank, wave) = header_derived_fixture(&[1 << 26; 5], 44100, 2);
+        let mut file = Cursor::new(bytes);
+        let source = describe(&mut file, &bank, &wave).unwrap();
+        bank.waves.push(Wave {
+            name: "other".into(),
+            words: wave.words,
+        });
+        let start = source.data_offset as usize;
+        let keys: Vec<_> = file.get_ref()[start..]
+            .chunks_exact(2048)
+            .map(packet_key)
+            .collect();
+        assert!(identifying_packets(&mut file, &bank, &wave, &source, &keys).is_err());
+        file.get_mut()[start + 3 * 2048 + 30] ^= 1;
+        assert_eq!(
+            identifying_packets(&mut file, &bank, &wave, &source, &keys).unwrap(),
+            4
+        );
     }
 
     fn header_derived_fixture(headers: &[u32], rate: u32, channels: u32) -> (Vec<u8>, Bank, Wave) {

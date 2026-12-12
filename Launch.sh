@@ -12,6 +12,7 @@ Usage: ./Launch.sh [play|mute|check|help] [extra game arguments...]
 Install umu-run using https://github.com/Open-Wine-Components/umu-launcher
 or add build_native/Release/DarkRecomp.exe to Steam and select Proton.
 See STEAM_DECK.md. WINEPREFIX, GAMEID and PROTONPATH overrides are respected.
+--audio-pack DIR, --video-pack DIR and --texture-pack DIR select optional mods.
 Setup checks require the complete game dump in Darkness beside Launch.sh.
 Additional --game-dir arguments are forwarded; check still validates Darkness.
 EOF
@@ -24,6 +25,26 @@ case "${1:-}" in
 esac
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# Resolve mod paths before changing to the install directory. The preview
+# launcher forwards them to the game inside the same Wine prefix.
+args=()
+while (( $# )); do
+    case "$1" in
+        --audio-pack|--video-pack|--texture-pack|--dump-textures)
+            if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then
+                printf 'Missing path for %s\n' "$1" >&2
+                exit 1
+            fi
+            path=$2
+            if [[ ! $path =~ ^[A-Za-z]: && $path != \\\\* ]]; then
+                [[ $path == /* ]] || path="$PWD/$path"
+                path="Z:${path//\//\\}"
+            fi
+            args+=("$1" "$path")
+            shift 2 ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
 cd -- "$root"
 binary_dir="$root/build_native/Release"
 preview="$binary_dir/DarkRecompPreview.exe"
@@ -88,4 +109,4 @@ export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="${PROTONPATH:-UMU-Proton}"
 sound=--sound
 [[ $mode == mute ]] && sound=--mute
-exec umu-run "$preview" "$sound" "$@"
+exec umu-run "$preview" "$sound" "${args[@]}"

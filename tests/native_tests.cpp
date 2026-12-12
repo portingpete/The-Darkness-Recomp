@@ -2181,6 +2181,16 @@ int main(int argc, char** argv) {
             puts("XMP playback control, notification and malformed rejection passed.");
             return 0;
         }
+        if (argc == 4 && strcmp(argv[2], "--pcm-prefix") == 0) {
+            currentContext = &ctx;
+            testPcmPrefix(argv[3]);
+            return 0;
+        }
+        if (argc == 4 && strcmp(argv[2], "--pcm-replacement") == 0) {
+            currentContext = &ctx;
+            testPcmReplacement(argv[3]);
+            return 0;
+        }
         if (argc == 4 && strcmp(argv[2], "--xma-bridge") == 0) {
             currentContext = &ctx;
             testXmaBridge(ctx, argv[3]);

@@ -673,6 +673,9 @@ if(BUILD_TESTING)
     set_tests_properties(NativeLightFlickerContract PROPERTIES TIMEOUT 30)
     set_tests_properties(AudioDriverContract DispatcherContract PROPERTIES TIMEOUT 60)
     add_test(NAME XmaLifecycleContract COMMAND "$<TARGET_FILE:NativeTests>" "${CMAKE_SOURCE_DIR}/Darkness" "--xma-lifecycle")
+    add_test(NAME AudioModContract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_audio_mods.py"
+        "$<TARGET_FILE:NativeTests>" "${DARK_DUALSENSE_CARGO}")
+    set_tests_properties(AudioModContract PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
     # Captures contain data from the developer's game dump and are not shipped.
     # Fresh source builds still run the live/staged decoder and lifecycle tests.
     set(DARK_XMA_CAPTURE "${CMAKE_SOURCE_DIR}/build_native/run/xma-capture-000.bin"
