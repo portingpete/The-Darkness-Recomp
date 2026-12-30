@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shlex
 import shutil
 import stat
 import sys
@@ -408,11 +407,15 @@ def adopt_tool(spec: ToolSpec, archive: Path, install: Path) -> dict:
 
 
 def launcher_text(install: Path, wsl: bool) -> str:
-    root = shlex.quote(str(install))
     text = f'''#!/usr/bin/env bash
 set -euo pipefail
-root={root}
+root=$(cd -- "$(dirname -- "${{BASH_SOURCE[0]}}")" && pwd -P)
 export PATH="$root/umu:$PATH"
+export DARKRECOMP_RUNTIME_DATA="${{DARKRECOMP_RUNTIME_DATA:-$root/linux-data}}"
+export DARKRECOMP_RUNTIME_CACHE="${{DARKRECOMP_RUNTIME_CACHE:-$root/linux-cache}}"
+export XDG_DATA_HOME="$DARKRECOMP_RUNTIME_DATA"
+export XDG_CACHE_HOME="$DARKRECOMP_RUNTIME_CACHE"
+export UMU_FOLDERS_PATH="${{UMU_FOLDERS_PATH:-$XDG_DATA_HOME}}"
 export WINEPREFIX="${{WINEPREFIX:-$root/ge-prefix}}"
 export GAMEID="${{GAMEID:-umu-default}}"
 export PROTONPATH="${{PROTONPATH:-$root/{PROTON.root}}}"
@@ -426,7 +429,7 @@ esac
         text += '''# Tested WSL defaults; later --width/--height/--fps arguments override them.
 export DARKRECOMP_RUNTIME_PARENT="$root/wsl-pv"
 export DARKRECOMP_SETUP_LOG_DIR="$root/evidence"
-runtime_root="${XDG_DATA_HOME:-$HOME/.local/share}/umu/steamrt4"
+runtime_root="$UMU_FOLDERS_PATH/umu/steamrt4"
 export DARKRECOMP_REAL_BWRAP="${DARKRECOMP_REAL_BWRAP:-$runtime_root/pressure-vessel/libexec/steam-runtime-tools-0/srt-bwrap}"
 DARKRECOMP_REAL_BWRAP=$(python3 -c 'import pathlib,sys; root=pathlib.Path(sys.argv[1]).resolve(); path=pathlib.Path(sys.argv[2]).resolve(); assert path==root or root in path.parents, "bwrap must remain in the UMU runtime"; print(path)' "$runtime_root" "$DARKRECOMP_REAL_BWRAP")
 export DARKRECOMP_REAL_BWRAP
@@ -608,7 +611,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', required=True, type=Path, help='Absolute Linux-accessible release/project root')
     parser.add_argument('--game-dir', type=Path, help='Complete owned dump (default: SOURCE/Darkness)')
-    parser.add_argument('--install-dir', type=Path, default=Path.home() / '.local/share/darkrecomp')
+    parser.add_argument('--install-dir', '--build-dir', type=Path,
+                        help='Portable directory (default: a sibling named SOURCE-linux)')
     parser.add_argument('--crt-dir', type=Path, help='Linux-accessible Visual Studio x64 CRT redist directory')
     parser.add_argument('--umu-archive', type=Path, help='Local pinned UMU archive for offline installation')
     parser.add_argument('--proton-archive', type=Path, help='Local pinned GE-Proton archive for offline installation')
@@ -618,7 +622,8 @@ def main(argv: list[str] | None = None) -> int:
     if sys.platform != 'linux':
         parser.error('Run this helper inside Linux/WSL; Windows users should use SetupLinux.cmd.')
     try:
-        setup(args.source, args.game_dir, args.install_dir, args.crt_dir,
+        install = args.install_dir or args.source.with_name(args.source.name + '-linux')
+        setup(args.source, args.game_dir, install, args.crt_dir,
               args.umu_archive, args.proton_archive, args.skip_download, args.check)
     except (SetupError, OSError, ValueError, tarfile.TarError) as error:
         print(f'Linux setup failed: {error}', file=sys.stderr)

@@ -356,9 +356,8 @@ class LinuxLauncherTests(unittest.TestCase):
         result = self.launch(*arguments)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.captured(), [str(self.root),
-            str(self.root / 'fake home/.local/share/darkrecomp/proton'),
-            'umu-default', 'UMU-Proton', str(self.bin / 'DarkRecompPreview.exe'),
-            '--sound', *arguments])
+            str(self.root / 'proton'),
+            'umu-default', 'UMU-Proton', str(self.bin / 'DarkRecomp.exe'), *arguments])
 
     def test_mute_respects_prefix_tool_and_game_overrides(self):
         override = str(self.root / 'other prefix with spaces')
@@ -366,19 +365,27 @@ class LinuxLauncherTests(unittest.TestCase):
                              GAMEID='umu-custom', PROTONPATH='/tools/custom Proton')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.captured()[1:], [override, 'umu-custom', '/tools/custom Proton',
-            str(self.bin / 'DarkRecompPreview.exe'), '--mute', '--fps', '30'])
+            str(self.bin / 'DarkRecomp.exe'), '--mute', '--fps', '30'])
 
-    def test_xdg_default_and_runner_exit_status(self):
+    def test_portable_prefix_and_runner_exit_status(self):
         data = str(self.root / 'Linux user data')
         result = self.launch('play', XDG_DATA_HOME=data, UMU_TEST_EXIT='37')
         self.assertEqual(result.returncode, 37)
-        self.assertEqual(self.captured()[1], str(Path(data) / 'darkrecomp/proton'))
+        self.assertEqual(self.captured()[1], str(self.root / 'proton'))
+
+    def test_external_dump_is_checked_and_forwarded_as_one_wine_path(self):
+        external = self.root / 'external dump'
+        self.game.rename(external)
+        result = self.launch('--rom', str(external / 'default.xex'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.captured()[5:7], ['--user-data-dir', r'C:\DarkRecompData'])
+        self.assertEqual(self.captured()[-2:], ['--rom', 'Z:' + str(external / 'default.xex').replace('/', '\\')])
 
     def test_local_pack_flags_preserve_wine_paths_and_convert_linux_paths(self):
         result = self.launch('--audio-pack', 'sounds & music', '--video-pack', r'C:\TV files',
                              '--texture-pack', '/tmp/texture pack', '--app-poll', 'notify')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.captured()[6:], [
+        self.assertEqual(self.captured()[5:], [
             '--audio-pack', 'Z:' + str(self.command_dir / 'sounds & music').replace('/', '\\'),
             '--video-pack', r'C:\TV files', '--texture-pack', r'Z:\tmp\texture pack',
             '--app-poll', 'notify'])
@@ -415,8 +422,8 @@ class LinuxLauncherTests(unittest.TestCase):
         self.assertIn('Setup looks ready', result.stdout)
         self.assertFalse(self.capture.exists())
 
-        launcher = self.bin / 'DARKRECOMPPREVIEW.EXE'
-        (self.bin / 'DarkRecompPreview.exe').rename(launcher)
+        launcher = self.bin / 'DARKRECOMP.EXE'
+        (self.bin / 'DarkRecomp.exe').rename(launcher)
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.captured()[4], str(launcher))

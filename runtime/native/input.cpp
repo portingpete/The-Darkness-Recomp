@@ -9,11 +9,25 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 
 namespace DarkRecomp::Native {
+struct MouseCounts { int64_t x, y; };
+extern "C" MouseCounts dark_mouse_remaining(const MouseSample* history, uint64_t now);
 namespace {
+bool smoothMouse() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DARK_MOUSE_SMOOTHING");
+        return value && value[0] == '1' && !value[1];
+    }();
+    return enabled;
+}
+uint64_t mouseTimestamp() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 unsigned mouseMessageKey(UINT message, WPARAM parameter) {
     switch (message) {
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: return VK_LBUTTON;
@@ -487,6 +501,7 @@ void NativeInput::clearMouseLocked() {
         keyboardMenuKeyEvent(key, false);
     }
     mouseX_ = mouseY_ = 0;
+    mouseHistory_ = {};
     mousePending_ = false;
     wheelPending_ = wheelRemainder_ = 0; wheelKey_ = 0; wheelNext_ = 0;
 }
@@ -719,6 +734,7 @@ void NativeInput::powerKeyLocked(unsigned key, bool down) {
         if (!powerRing_.view().open && mouseLook_ && guestMenuContextKnown_ &&
             !guestMenuActive_ && !dialogueChoicesActive_ && !keyboardMenuInputBlocked()) {
             mouseX_ = mouseY_ = 0;
+            mouseHistory_ = {};
             mousePending_ = false;
             powerRing_.begin();
             ringActive_.store(true, std::memory_order_relaxed);
@@ -744,15 +760,35 @@ void NativeInput::mouseMotion(LONG dx, LONG dy) {
     constexpr int64_t limit = int64_t(1) << 52;
     mouseX_ = std::clamp(mouseX_ + int64_t(dx), -limit, limit);
     mouseY_ = std::clamp(mouseY_ + int64_t(dy), -limit, limit);
+    if (smoothMouse()) {
+        const auto now = mouseTimestamp();
+        auto& bin = mouseHistory_[now % mouseHistory_.size()];
+        if (bin.ms != now) bin = {now, 0, 0};
+        bin.x = std::clamp(bin.x + int64_t(dx), -limit, limit);
+        bin.y = std::clamp(bin.y + int64_t(dy), -limit, limit);
+    }
     mousePending_ = true;
     ++counters_.mouseEvents;
 }
-MouseLookDelta NativeInput::consumeMouseLook() {
+MouseLookDelta NativeInput::consumeMouseLook(bool gameplay) {
     std::lock_guard lock(mutex_);
     MouseLookDelta result{0, 0, mouseSensitivity_, mouseEpoch_};
     if (window_ && focused_ && !settingsOpen_ && mouseLook_) {
         result.x = mouseX_;
         result.y = mouseY_;
+        if (smoothMouse() && mousePending_) {
+            if (gameplay && !guestMenuActive_ && !dialogueChoicesActive_) {
+                const auto due = dark_mouse_remaining(mouseHistory_.data(), mouseTimestamp());
+                if (due.x || due.y) {
+                    result.x -= due.x;
+                    result.y -= due.y;
+                    mouseX_ = due.x;
+                    mouseY_ = due.y;
+                    return result;
+                }
+            }
+            mouseHistory_ = {};
+        }
     }
     mouseX_ = mouseY_ = 0;
     mousePending_ = false;

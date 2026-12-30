@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=The Darkness Recomp Installer
-Comment=Install The Darkness Recomp on Steam Deck using your own Xbox 360 game files
+Name=The Darkness Recomp
+Comment=Set up and play using your extracted Xbox 360 game files
 Exec=darkrecomp-deck-installer
 Icon=darkrecomp-installer
 Terminal=false

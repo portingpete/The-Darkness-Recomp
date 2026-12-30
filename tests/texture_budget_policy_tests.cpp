@@ -1,4 +1,5 @@
 #include "renderer/d3d11/texture_budget_policy.h"
+#include "renderer/engine/texture_demand_history.h"
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
@@ -6,6 +7,15 @@ using namespace DarkRecomp::TextureBudgetPolicy;
 static void require(bool value,const char* message) {if(!value)throw std::runtime_error(message);}
 int main() {
     try {
+        DarkRecomp::TextureReuse<uint64_t> hit;
+        require(hit.priority(1)==0,"Fresh image reported a cache hit");
+        hit.hit(1);hit.hit(1);
+        require(hit.priority(1)==1,"Two passes in a single frame earned cross-frame priority");
+        hit.hit(2);hit.hit(2);
+        require(hit.priority(2)==2 && hit.priority(3)==2 && !hit.priority(4),
+                "Consecutive reuse did not expire after a missed frame");
+        hit.hit(4);
+        require(hit.priority(4)==1,"A stale hit restored consecutive reuse");
         const auto hardware=hardwareCap(16ull*1024*MiB);
         require(hardware==maximum,"Dedicated cap must preserve the existing2GiB maximum");
         require(hardwareCap(0)==defaultHardware,"Unknown dedicated memory must preserve512MiB fallback");

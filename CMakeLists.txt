@@ -209,7 +209,7 @@ add_custom_target(NativeVideoMenu ALL DEPENDS "${DARK_VIDEO_MENU}" "${DARK_VIDEO
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DARK_VIDEO_ARCHIVE}" "$<TARGET_FILE_DIR:DarkRecomp>/GameContext_Create.pc.xdf"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DARK_VIDEO_MENU_SOURCE}" "$<TARGET_FILE_DIR:DarkRecomp>/CubeWnd.pc.xcr.source.sha256")
 add_dependencies(DarkRecomp NativeVideoMenu)
-target_link_libraries(DarkRecomp PRIVATE DarkRuntime winmm comctl32 psapi delayimp)
+target_link_libraries(DarkRecomp PRIVATE DarkRuntime winmm comctl32 comdlg32 psapi delayimp)
 # Let the Windows launcher select an optional application-local DXVK pair
 # before the first graphics call. Other executables keep ordinary imports.
 target_link_options(DarkRecomp PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll)
@@ -658,6 +658,9 @@ if(BUILD_TESTING)
     add_test(NAME KernelObjectOutputContract COMMAND NativeTests "${CMAKE_SOURCE_DIR}/Darkness" --object-outputs)
     set_tests_properties(KernelObjectOutputContract PROPERTIES TIMEOUT 30)
     add_test(NAME InputContract COMMAND "$<TARGET_FILE:NativeTests>" "${CMAKE_SOURCE_DIR}/Darkness" "--input")
+    add_test(NAME MouseCameraCadenceContract COMMAND "$<TARGET_FILE:NativeTests>" "${CMAKE_SOURCE_DIR}/Darkness" "--input")
+    set_tests_properties(MouseCameraCadenceContract PROPERTIES ENVIRONMENT "DARK_MOUSE_CAMERA_CADENCE=1")
+    set_tests_properties(InputContract MouseCameraCadenceContract PROPERTIES RESOURCE_LOCK native_input)
     add_test(NAME MenuPointerGuestContract COMMAND NativeTests "${CMAKE_SOURCE_DIR}/Darkness" --menu-pointer)
     add_test(NAME KeyboardMenuGuestContract COMMAND NativeTests "${CMAKE_SOURCE_DIR}/Darkness" --keyboard-menu)
     add_test(NAME KeyboardMenuStatusGuestContract COMMAND NativeTests "${CMAKE_SOURCE_DIR}/Darkness" --keyboard-status)

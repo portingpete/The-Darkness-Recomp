@@ -239,8 +239,14 @@ Assert-True ((Invoke-CheckedCommitGit $divergent.Root @('rev-parse', 'HEAD')) -c
 $script:MainCommit = $fixture.Second
 $script:CloneRemote = $fixture.Remote
 $root = New-Installation
-$cache = Join-Path $testRoot ('cache-' + $script:FixtureNumber + '/source')
-Assert-True ((Invoke-DarkRecompCommitUpdate -Root $root -CacheSource $cache -AcceptUpdate) -eq 0) 'Portable installation builds latest commit from a retained clone'
+$cache = Join-Path $root 'build_native\updates\source-build\source'
+$externalDump = Join-Path $testRoot 'selected dump'
+Write-TestFile $externalDump 'default.xex' 'owned executable'
+Write-TestFile $externalDump 'Content/data.bin' 'owned game data'
+Write-TestFile $externalDump 'System/selected.bin' 'selected dump marker'
+Write-TestFile $root 'build_native/Release/DarkRecomp.dump-path' $externalDump
+Assert-True ((Invoke-DarkRecompCommitUpdate -Root $root -AcceptUpdate) -eq 0) 'Default build clone stays inside the portable installation'
+Assert-True ([IO.File]::ReadAllText((Join-Path $cache 'Darkness/System/selected.bin')) -ceq 'selected dump marker') 'Updater uses the dump remembered by the primary executable'
 Assert-True ((Read-ReleaseManifest (Join-Path $root 'RELEASE.json')).commit -ceq $script:MainCommit) 'Installed manifest identifies exact built commit'
 Assert-True ([IO.File]::ReadAllText((Join-Path $cache 'Darkness/Content/data.bin')) -ceq 'owned game data') 'Physical owned game copy reaches build clone'
 Assert-True ([IO.File]::ReadAllText((Join-Path $cache 'Darkness/darkness_switch_tables.toml')) -ceq 'source analysis file') 'Pinned source analysis file cannot be replaced by dump copy'

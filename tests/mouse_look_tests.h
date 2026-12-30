@@ -345,6 +345,29 @@ static void testMouseLookContract(PPCContext& ctx) {
     check(totals() == std::array<int64_t, 2>{16, 24}, "Mouse must preserve original invert option sign only");
     putFloat(client + 8840, 4);
 
+    // Supply motion between periodic updates. Camera sampling must distribute
+    // the turn without multiplying it, even on frames with both callbacks.
+    memory->write32(client + 8976, UINT32_MAX);
+    memory->write32(client + 520, 3);
+    memory->write32(client + 608, 0);
+    const char* mouseSetting = std::getenv("DARK_MOUSE_CAMERA_CADENCE");
+    const bool cameraEnabled = mouseSetting && mouseSetting[0] == '1' && !mouseSetting[1];
+    newEpoch();
+    for (unsigned i = 0; i < 120; ++i) {
+        input.mouseMotion(10, -1);
+        tick(0x823F9B50);
+        if (i % 3 == 2) tick();
+    }
+    check(commands.size() == (cameraEnabled ? 120 : 40) &&
+          totals() == std::array<int64_t, 2>{960, 9600},
+          "Camera must consume fresh motion once and conserve the total turn");
+    commands.clear();
+    memory->write32(client + 8976, 0);
+    input.mouseMotion(2, 0); tick(0x823F9B50);
+    check(commands.empty(), "Authored camera must not consume pending native motion");
+    tick();
+    check(totals() == std::array<int64_t, 2>{0, 16}, "Periodic mouse fallback lost pending motion");
+
     // Accumulated physical counts and individually consumed counts have the
     // same command-unit sum, including sub-unit fractions at low sensitivity.
     check(input.setMouseSensitivity(0.1f), "Low mouse sensitivity accepted");

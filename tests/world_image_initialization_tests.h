@@ -178,6 +178,23 @@ static void imageBudgetRecoveryContract(ID3D11Device* device,ID3D11DeviceContext
     renderer.beginFrame();drawColor(1);drawColor(2);
     require(Access::contains(renderer,images[0].get()) && !Access::contains(renderer,images[1].get()),
             "Direct image reuse below the pressure threshold was lost when the cache filled");
+    // Every member is drawn twice. A scan that used to fit loses its first
+    // member on shrink. Single-frame reuse must not evict the entire warm set.
+    Access::applyBudget(renderer,12);
+    auto scan=[&] {
+        renderer.beginFrame();renderer.clear(clear);
+        for(unsigned i=0;i<3;++i) { drawColor(i);drawColor(i); }
+    };
+    scan();scan();scan();
+    Access::applyBudget(renderer,8);
+    const auto beforePressure=renderer.imageUploadCount();
+    for(unsigned i=0;i<8;++i)scan();
+    require(renderer.imageUploadCount()-beforePressure<=16 && Access::residentBytes(renderer)==8,
+            "Multipass scans recycled the entire working set under pressure");
+    require(Access::contains(renderer,images[2].get()),"Consecutive frame hit lost residency");
+    // Leaving the view must retire the old priority without manual cleanup.
+    renderer.beginFrame();renderer.beginFrame();drawColor(0);drawColor(1);
+    require(!Access::contains(renderer,images[2].get()),"Old view monopolized the reduced cache");
     context->ClearState();
     std::puts("ImageBudgetRecovery passed: cyclic pressure, recovered warm residency, unchanged capacity, boundary shrink, retained binding and exact demanded pixels.");
 }

@@ -12,9 +12,10 @@ Usage: ./Launch.sh [play|mute|check|help] [extra game arguments...]
 Install umu-run using https://github.com/Open-Wine-Components/umu-launcher
 or add build_native/Release/DarkRecomp.exe to Steam and select Proton.
 See STEAM_DECK.md. WINEPREFIX, GAMEID and PROTONPATH overrides are respected.
+Use --game-dir DIR or --rom PATH/TO/default.xex for an external extracted dump.
 --audio-pack DIR, --video-pack DIR and --texture-pack DIR select optional mods.
-Setup checks require the complete game dump in Darkness beside Launch.sh.
-Additional --game-dir arguments are forwarded; check still validates Darkness.
+--user-data-dir PATH selects the game's data folder on an ordinary Wine drive.
+For an AppImage or AppRun use --install-dir DIR to place the whole install.
 EOF
 }
 
@@ -25,20 +26,48 @@ case "${1:-}" in
 esac
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-# Resolve mod paths before changing to the install directory. The preview
-# launcher forwards them to the game inside the same Wine prefix.
+game="$root/Darkness"
 args=()
+custom_profile=0
 while (( $# )); do
     case "$1" in
-        --audio-pack|--video-pack|--texture-pack|--dump-textures)
+        --rom|--game-dir|--user-data-dir|--build-dir|--audio-pack|--video-pack|--texture-pack|--dump-textures)
             if (( $# < 2 )) || [[ -z $2 || $2 == --* ]]; then
                 printf 'Missing path for %s\n' "$1" >&2
                 exit 1
             fi
             path=$2
-            if [[ ! $path =~ ^[A-Za-z]: && $path != \\\\* ]]; then
+            if [[ $1 == --build-dir || $1 == --user-data-dir ]]; then custom_profile=1; fi
+            host_path=$path
+            # Keep Wine arguments intact and validate them through their drive mapping.
+            if [[ $path =~ ^[A-Za-z]: || $path == \\\\* ]]; then
+                host_path=''
+                if [[ $path =~ ^([A-Za-z]):[\\/] ]]; then
+                    drive=${BASH_REMATCH[1],,}
+                    mount="${WINEPREFIX:-$root/proton}/dosdevices/$drive:"
+                    if [[ $drive == z && ! -d $mount ]]; then mount=/; fi
+                    if [[ -d $mount ]]; then
+                        tail=${path:3}
+                        host_path="${mount%/}/${tail//\\//}"
+                    fi
+                fi
+            else
                 [[ $path == /* ]] || path="$PWD/$path"
+                host_path=$path
                 path="Z:${path//\//\\}"
+            fi
+            if [[ $1 == --rom || $1 == --game-dir ]]; then
+                game=$host_path
+                if [[ $mode == check && -z $game ]]; then
+                    printf 'Cannot check this Wine path from Linux: %s\n' "$path" >&2; exit 1
+                fi
+                if [[ $1 == --rom && -n $game ]]; then
+                    name=${game##*/}
+                    if [[ ${name,,} != default.xex || ! -s $game ]]; then
+                        printf 'Expected an extracted default.xex: %s\n' "$game" >&2; exit 1
+                    fi
+                    game=${game%/*}
+                fi
             fi
             args+=("$1" "$path")
             shift 2 ;;
@@ -47,10 +76,10 @@ while (( $# )); do
 done
 cd -- "$root"
 binary_dir="$root/build_native/Release"
-preview="$binary_dir/DarkRecompPreview.exe"
+binary="$binary_dir/DarkRecomp.exe"
 shopt -s nocasematch
 missing=0
-for file in DarkRecomp.exe DarkRecompPreview.exe \
+for file in DarkRecomp.exe \
     avcodec-darkxma-62.dll avutil-darkxma-60.dll libwinpthread-1.dll \
     msvcp140.dll vcruntime140.dll vcruntime140_1.dll \
     CubeWnd.pc.xcr GameContext_Create.pc.xdf; do
@@ -60,7 +89,7 @@ for file in DarkRecomp.exe DarkRecompPreview.exe \
     for candidate in "$binary_dir"/*; do
         if [[ -f "$candidate" && -s "$candidate" && ${candidate##*/} == "$file" ]]; then
             found=1
-            [[ $file == DarkRecompPreview.exe ]] && preview=$candidate
+            [[ $file == DarkRecomp.exe ]] && binary=$candidate
             break
         fi
     done
@@ -69,16 +98,24 @@ for file in DarkRecomp.exe DarkRecompPreview.exe \
         missing=1
     fi
 done
-if [[ ! -s "$root/Darkness/default.xex" ]]; then
-    printf 'Missing game file: %s/Darkness/default.xex\n' "$root" >&2
-    missing=1
+if [[ -n $game ]]; then
+    for required in default.xex Content System; do
+        found=0
+        for entry in "$game"/*; do
+            [[ ${entry##*/} == "$required" ]] || continue
+            if [[ $required == default.xex ]]; then
+                [[ -f $entry && -s $entry ]] && found=1
+            else
+                [[ -d $entry ]] && found=1
+            fi
+            (( found )) && break
+        done
+        if (( ! found )); then
+            printf 'Missing game file or folder: %s/%s\n' "$game" "$required" >&2
+            missing=1
+        fi
+    done
 fi
-for directory in Content System; do
-    if [[ ! -d "$root/Darkness/$directory" ]]; then
-        printf 'Missing game folder: %s/Darkness/%s\n' "$root" "$directory" >&2
-        missing=1
-    fi
-done
 if (( missing )); then
     printf 'Extract the entire Windows release ZIP and copy your own complete game dump into Darkness. See START_HERE.txt.\n' >&2
     exit 1
@@ -94,19 +131,21 @@ if [[ $mode == check ]]; then
     exit 0
 fi
 
-if [[ -z ${WINEPREFIX:-} ]]; then
-    if [[ -n ${XDG_DATA_HOME:-} ]]; then
-        WINEPREFIX="$XDG_DATA_HOME/darkrecomp/proton"
-    elif [[ -n ${HOME:-} ]]; then
-        WINEPREFIX="$HOME/.local/share/darkrecomp/proton"
-    else
-        printf 'Set WINEPREFIX, XDG_DATA_HOME or HOME to choose a Linux Proton prefix.\n' >&2
-        exit 1
-    fi
-fi
-export WINEPREFIX
+export WINEPREFIX="${WINEPREFIX:-$root/proton}"
+export XDG_DATA_HOME="${DARKRECOMP_RUNTIME_DATA:-$root/linux-data}"
+export XDG_CACHE_HOME="${DARKRECOMP_RUNTIME_CACHE:-$root/linux-cache}"
+# UMU otherwise uses the host Steam data directory when called from Flatpak.
+export UMU_FOLDERS_PATH="${UMU_FOLDERS_PATH:-$XDG_DATA_HOME}"
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="${PROTONPATH:-UMU-Proton}"
-sound=--sound
-[[ $mode == mute ]] && sound=--mute
-exec umu-run "$preview" "$sound" "${args[@]}"
+if [[ $mode == mute ]]; then args=(--mute "${args[@]}"); fi
+# Wine can expose host mounts on Z: as reparse points. Use the ordinary C:
+# drive in the portable prefix for a new external-dump profile.
+if (( ! custom_profile )) && [[ -n $game && ! $game -ef "$root/Darkness" ]]; then
+    parent=$(dirname -- "$game")
+    if [[ ! -f $parent/DarkRecomp.settings.ini && ! -f $parent/saves/achievements.dat &&
+          ! -d $parent/saves/00000001_DEFAULT ]]; then
+        args=(--user-data-dir 'C:\DarkRecompData' "${args[@]}")
+    fi
+fi
+exec umu-run "$binary" "${args[@]}"

@@ -124,10 +124,10 @@ struct CachedColor {
     std::shared_ptr<const ColorImage> image;
     uint64_t used = 0;
     uint32_t resource = 0, pinEpoch = 0;
-    uint64_t lastHitFrame = 0;
+    TextureReuse<uint64_t> reuse;
     void hit(uint64_t serial) noexcept {
         used = serial;
-        lastHitFrame = frames.load(std::memory_order_relaxed) + 1;
+        reuse.hit(frames.load(std::memory_order_relaxed) + 1);
     }
 };
 std::unordered_map<uint32_t, CachedColor> colorTextures;
@@ -167,8 +167,7 @@ bool makeColorCacheRoom(size_t bytes) {
     // working set, in the same order, on every frame. Prefer recent cache
     // hits over a one-time admission. A budget shrink still trims oldest first.
     const auto evictionKey = [frame,bytes](const CachedColor& candidate) {
-        return std::pair{bytes && candidate.lastHitFrame && frame - candidate.lastHitFrame <= 1,
-                         candidate.used};
+        return std::pair{bytes ? candidate.reuse.priority(frame) : 0u, candidate.used};
     };
     while (colorBytes > colorBudget - bytes) {
         auto oldest = colorTextures.end();
@@ -2069,7 +2068,7 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
                             const auto frame=frames.load(std::memory_order_relaxed)+1;
                             auto& entry=colorTextures[id];
                             entry={decoded,++colorUse,draw->textureObjects[s].object};
-                            if (colorDemandHistory.repeated(frame,id)) entry.lastHitFrame=frame;
+                            if (colorDemandHistory.repeated(frame,id)) entry.reuse.hit(frame);
                             colorBytes+=decoded->bytes();bumpColorId(id);
                         }
                         draw->textures[s]=decoded;++colorImages;

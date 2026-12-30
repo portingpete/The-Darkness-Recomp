@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -269,6 +270,17 @@ class AppImageTests(unittest.TestCase):
             result = appimage.package(self.archive, self.output, self.tool, self.runtime, self.installer)
         self.assertEqual(invoked.call_count, 1)
         self.assertEqual(result.name, 'The-Darkness-Recomp-v1.2.3-steam-deck-x86_64.AppImage')
+        tarball = result.with_suffix('.tar.gz')
+        self.assertEqual(tarball.with_suffix('.gz.sha256').read_text(),
+                         f'{appimage.hash_file(tarball)}  {tarball.name}\n')
+        with tarfile.open(tarball) as tar:
+            root = 'The-Darkness-Recomp'
+            self.assertEqual(tar.getmember(f'{root}/AppRun').mode, 0o755)
+            self.assertEqual(tar.getmember(f'{root}/usr/bin/{appimage.INSTALLER}').mode, 0o755)
+            self.assertEqual(tar.extractfile(f'{root}/usr/bin/{appimage.INSTALLER}').read(),
+                             self.installer.read_bytes())
+            self.assertEqual(tar.extractfile(f'{root}/usr/share/darkrecomp/release/Launch.sh').read(),
+                             self.files['Launch.sh'])
         if os.name == 'posix':
             self.assertEqual(stat.S_IMODE(result.stat().st_mode), 0o755)
         self.assertEqual(result.with_suffix('.AppImage.sha256').read_text(),
@@ -426,11 +438,11 @@ module.package(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
         self.assertEqual(result.read_bytes(), expected)
         self.assertEqual(checksum.read_text(), expected_checksum)
 
-    def test_nonmatching_image_or_checksum_is_preserved_without_partial_partner(self):
+    def test_conflicting_output_is_preserved_before_publishing_any_partner(self):
         self.output.mkdir()
         image = self.output / 'The-Darkness-Recomp-v1.2.3-steam-deck-x86_64.AppImage'
-        checksum = image.with_suffix('.AppImage.sha256')
-        for existing in (image, image.with_suffix('.AppImage.sha256')):
+        for existing in (image, image.with_suffix('.AppImage.sha256'),
+                         image.with_suffix('.tar.gz'), image.with_suffix('.tar.gz.sha256')):
             with self.subTest(existing=existing):
                 existing.write_bytes(b'previous release')
                 def fake_appimagetool(command, *, cwd, env, check):
@@ -476,7 +488,8 @@ module.package(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
         target = self.root / 'foreign target'
         target.write_bytes(b'foreign output')
         image = self.output / 'The-Darkness-Recomp-v1.2.3-steam-deck-x86_64.AppImage'
-        for destination in (image, image.with_suffix('.AppImage.sha256')):
+        for destination in (image, image.with_suffix('.AppImage.sha256'),
+                            image.with_suffix('.tar.gz'), image.with_suffix('.tar.gz.sha256')):
             try:
                 destination.symlink_to(target)
             except (OSError, NotImplementedError) as error:

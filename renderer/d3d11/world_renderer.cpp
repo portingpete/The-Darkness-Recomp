@@ -1609,7 +1609,7 @@ bool WorldRendererD3D11::preloadImage(const std::shared_ptr<const ColorImage>& s
 void WorldRendererD3D11::recordFastImageHit(Image& entry) noexcept {
     // Record reuse before an incoming scan can fill the cache. Below the
     // pressure threshold, the first hit per frame is sufficient.
-    if(entry.lastHitFrame!=orphanSweep_ || !entry.used || imageBytes_*4>=imageBudget_*3)
+    if(entry.reuse.last!=orphanSweep_ || !entry.used || imageBytes_*4>=imageBudget_*3)
         entry.hit(++resourceUse_,orphanSweep_);
 }
 ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const ColorImage>& source) {
@@ -1645,7 +1645,7 @@ WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr
     // A draw's reference may own nothing; the cache entry must (unowned_reference.h).
     Image result;result.source=ownerOf(source);result.used=speculative?0:++resourceUse_;
     if(!speculative && imageDemandHistory_.repeated(orphanSweep_,reinterpret_cast<uintptr_t>(source.get())))
-        result.lastHitFrame=orphanSweep_;
+        result.reuse.hit(orphanSweep_);
     for(unsigned mip=0;mip<desc.MipLevels;++mip)
         result.bytes+=size_t((std::max)(1u,source->width>>mip))*(std::max)(1u,source->height>>mip)*source->faces*4;
     if(source->generatedSubtitleFont && result.bytes>imageBudget_)return nullptr;
@@ -1653,7 +1653,7 @@ WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr
     auto makeRoom=[&] {
         while(!images_.empty() && imageBytes_+result.bytes>imageBudget_) {
             const auto evictionKey=[this](const auto& entry) {
-                return std::pair{entry.lastHitFrame && orphanSweep_-entry.lastHitFrame<=1,entry.used};
+                return std::pair{entry.reuse.priority(orphanSweep_),entry.used};
             };
             auto oldest=std::min_element(images_.begin(),images_.end(),[&](const auto& l,const auto& r){
                 return evictionKey(l.second)<evictionKey(r.second);

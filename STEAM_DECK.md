@@ -3,7 +3,8 @@
 The build is a Windows x64 program that runs through Proton on Linux. The current
 source includes a Linux launcher and file I/O compatibility fixes. Older release
 ZIPs might not contain these changes. Steam Deck gameplay, performance and
-suspend/resume have **not been verified**. There is no native Linux executable.
+suspend/resume still need hardware verification. The launcher runs natively
+on Linux. The game uses Win32 and Direct3D 11 through Proton.
 
 ## AppImage installer in Desktop Mode
 
@@ -23,30 +24,35 @@ an ext4-formatted SD card.
 3. Select the folder containing your own original `default.xex`, `Content` and
    `System`, including the rest of your extracted dump. The installer copies
    these files; it does not extract an Xbox disc image or download game data.
-4. Choose an existing parent folder outside your dump. For example, selecting
-   `/home/deck/Games` installs into `/home/deck/Games/The-Darkness-Recomp`.
-5. Review the destination and confirm installation. Setup verifies the UMU and
-   GE-Proton downloads, copies the release and your dump, then shows the launcher
-   and setup log paths. It does not start the game or install system packages.
+4. Confirm the installation. The default destination is
+   `The-Darkness-Recomp-data/` beside the AppImage. Setup copies your dump,
+   installs UMU and GE-Proton, and starts the game. Reopen the AppImage to play.
+   Your saves, settings, game files, setup logs and Proton prefix stay in this folder.
 
-If setup says the destination is a **Windows-backed mount**, choose a different
-installation parent on Linux storage, such as `/home/deck/Games` or an
-ext4-formatted SD card. NTFS destinations are rejected even when mounted outside
-`/mnt`. Your source game dump may stay on that drive; select it again and choose
-the Linux destination when rerunning the installer.
+The matching **.tar.gz** contains the same launcher and release. Extract it and
+run **AppRun**. It uses **data/** in the extracted directory by default. Both
+formats accept an absolute `--install-dir` (also `--build-dir`) for a custom
+writable Linux directory. Use the same path on subsequent runs. For example:
 
-The installation remains in the selected folder after the AppImage closes.
-Open `Play-The-Darkness.desktop` there to play in Desktop Mode. Program files,
-your copied dump, saves and settings live in its `game` subfolder; the Proton
-prefix lives in `ge-prefix`. Keep the whole installation folder together.
-The installer AppImage can be moved or removed afterward.
+```sh
+./AppRun --yes --rom "/media/deck/Disc/default.xex" --install-dir "/home/deck/Games/Darkness"
+./AppRun --install-dir "/home/deck/Games/Darkness" -- --fullscreen --fps 60
+```
+
+The first command only installs. Add `--play` to install and play in one call.
+Arguments after `--` go to the game. Run `--help` for offline archive options.
+Use `--choose-install-dir` to select a custom parent graphically. Existing
+installations also have a **Play-The-Darkness.desktop** shortcut.
+
+Use a Linux filesystem such as ext4 for the installation. The source dump can
+stay on another drive.
 
 For Gaming Mode, add the installed game EXE through Steam's **Games > Add a
 Non-Steam Game > Browse**. With the example destination above, set:
 
 ```text
-Target: "/home/deck/Games/The-Darkness-Recomp/game/build_native/Release/DarkRecomp.exe"
-Start In: "/home/deck/Games/The-Darkness-Recomp/game"
+Target: "/home/deck/Games/Darkness/game/build_native/Release/DarkRecomp.exe"
+Start In: "/home/deck/Games/Darkness/game"
 Launch Options:
 ```
 
@@ -63,8 +69,9 @@ notification mode in a four-core Windows replay. Clear the option to restore
 the default yield mode. Steam Deck frame pacing still needs hardware testing.
 [Canal Street measurements](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/validation/issue-117/README.md)
 
-To update, open a newer installer AppImage and select the same dump and the same
-parent folder. Setup updates managed program files while preserving existing
+To update, run the newer launcher with `--setup` and select your original dump.
+For an existing custom installation, also pass its exact `--install-dir`.
+Setup updates managed program files while preserving existing
 saves, settings and the Proton prefix. Conflicting game assets or files you
 modified are preserved and reported as errors; consult the displayed setup log.
 
@@ -152,8 +159,8 @@ On an ordinary Linux desktop, the same installer can be run directly with Python
 3.10 or newer, using the complete extracted Windows release as its source:
 
 ```sh
-python3 tools/setup_linux.py --source "$PWD"
-bash "$HOME/.local/share/darkrecomp/play-linux.sh"
+python3 tools/setup_linux.py --source "$PWD" --install-dir "$HOME/Games/The-Darkness-Recomp"
+bash "$HOME/Games/The-Darkness-Recomp/play-linux.sh"
 ```
 
 The installer requires a supported original game dump and built Windows
@@ -222,12 +229,20 @@ extracted directory explicitly:
 PROTONPATH=/path/to/GE-Proton11-7-x86_64 bash Launch.sh
 ```
 
-The default Proton prefix is `$XDG_DATA_HOME/darkrecomp/proton`, or
-`$HOME/.local/share/darkrecomp/proton` when `XDG_DATA_HOME` is unset. Existing
-`WINEPREFIX`, `GAMEID` and `PROTONPATH` environment settings override the defaults.
-Keep the prefix on the Linux filesystem when testing from WSL. For a diagnostic
-run, use `PROTON_LOG=1 bash Launch.sh`; retain the Proton log and the game's
-`build_native/run/desktop-*/runtime.log`.
+Direct `Launch.sh` runs keep their prefix in **proton/** beside the script.
+To reuse an older prefix, set `WINEPREFIX` to its original location, commonly
+`~/.local/share/darkrecomp/proton`. The managed installation uses **ge-prefix/**.
+UMU runtime downloads and caches use **linux-data/** and **linux-cache/**.
+Set `DARKRECOMP_RUNTIME_DATA` or `DARKRECOMP_RUNTIME_CACHE` to use an existing
+runtime or cache. `GAMEID` and `PROTONPATH` overrides remain available.
+For an external dump, `Launch.sh --rom "/path/to/default.xex"` stores a new
+profile in `drive_c/DarkRecompData` under the selected prefix. To override
+the game's profile directory under Proton, use an ordinary Wine path such as
+`--user-data-dir 'C:\Profiles\Darkness'`. Proton can expose host directories
+on `Z:` as reparse points, which the game's profile isolation check rejects.
+To choose a Linux path for the entire installation, pass `--install-dir` to
+the AppImage or AppRun.
+To capture game output, run `bash Launch.sh >runtime.log 2>&1`.
 
 This launcher does not establish verified Steam Deck gameplay or performance.
 Use Steam's shortcut method above when you want Steam Input and Gaming Mode.
@@ -271,8 +286,7 @@ PROTON_LOG=1 %command%
 
 [Proton's documentation](https://github.com/ValveSoftware/Proton#runtime-config-options)
 describes the log location, normally `steam-<shortcut-id>.log` in your home
-folder. If you also reproduce through `Launch.sh`, retain its newest
-`build_native/run/desktop-*/runtime.log` inside the extracted release.
+folder. For a `Launch.sh` run, redirect its terminal output to a log.
 Report the available logs, the release version, Proton version,
 SteamOS/Linux version, and whether the failure happens in Desktop or Gaming
 Mode. Clear Launch Options after testing. Do not upload game files.
@@ -312,16 +326,11 @@ python3 tools/package_appimage.py \
 If needed, configure Cargo's `x86_64-unknown-linux-musl` linker for your toolchain.
 To reuse an already compiled Linux x86_64 musl wizard, add
 `--installer-binary /abs/darkrecomp-deck-installer`; Cargo is then unnecessary
-for packaging. The output directory receives
-`The-Darkness-Recomp-vX.Y.Z-steam-deck-x86_64.AppImage` and its `.sha256` file.
-Each completed file is published atomically without replacement; the pair is
-not a cross-file transaction. The output filesystem must support hard links,
-and packaging fails cleanly when it does not. The image is published before
-the checksum, so interruption between those steps can leave a complete image
-without its checksum. A rerun reuses an existing ordinary output only when its
-bytes exactly match the newly staged file, then publishes the missing partner.
-Conflicting files and symlinks are preserved and cause packaging to fail.
-No AppImage is published by this command.
+for packaging. The output directory receives a versioned **.AppImage** and
+**.tar.gz**, each with its own SHA-256 file. The tarball contains an executable
+**The-Darkness-Recomp/AppRun**. Each output uses an atomic hard link on the
+output filesystem. Interrupted runs can finish publishing byte-identical
+outputs. Conflicting files and symlinks cause packaging to stop.
 
 The bundle retains the Rust wizard's source project, license and build
 instructions in `usr/share/darkrecomp/installer-source`, alongside provenance

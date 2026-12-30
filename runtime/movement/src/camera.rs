@@ -34,9 +34,70 @@ pub extern "C" fn dark_movement_camera_lag_limit(previous: f32, ordinary: f32, d
     ordinary + if excess < 0.05 { 0.0 } else { excess }
 }
 
+// Each input batch contributes uniformly over 16 ms. Return the part of
+// the accumulated motion still due, so a late tick drains the exact count.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MouseSample {
+    ms: u64,
+    x: i64,
+    y: i64,
+}
+
+#[repr(C)]
+pub struct MouseCounts {
+    x: i64,
+    y: i64,
+}
+
+#[no_mangle]
+pub extern "C" fn dark_mouse_remaining(samples: &[MouseSample; 16], now: u64) -> MouseCounts {
+    let mut pending = MouseCounts { x: 0, y: 0 };
+    for sample in samples {
+        let weight = 16_u64.saturating_sub(now.saturating_sub(sample.ms)) as i64;
+        // The host bounds each one-ms bin at 2^52 counts per axis.
+        pending.x += sample.x * weight;
+        pending.y += sample.y * weight;
+    }
+    pending.x /= 16;
+    pending.y /= 16;
+    pending
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_mouse_motion_has_even_steps_between_reports_and_exact_totals() {
+        let mut history = [MouseSample::default(); 16];
+        let (mut x, mut y) = (0, 0);
+        for ms in 0..=2016 {
+            if ms < 2000 && ms % 8 == 0 {
+                history[ms as usize % 16] = MouseSample { ms, x: 20, y: -4 };
+                x += 20;
+                y -= 4;
+            }
+            let due = dark_mouse_remaining(&history, ms);
+            if (16..2000).contains(&ms) && ms % 4 == 0 {
+                assert_eq!(x - due.x, (ms as i64 - 4) * 5 / 2);
+                assert_eq!(y - due.y, -(ms as i64 - 4) / 2);
+            }
+        }
+        let due = dark_mouse_remaining(&history, 2016);
+        assert_eq!((x - due.x, y - due.y), (5000, -1000));
+    }
+
+    #[test]
+    fn mouse_reversal_and_stalls_preserve_signed_counts() {
+        let mut history = [MouseSample::default(); 16];
+        history[0] = MouseSample { ms: 32, x: -16, y: 3 };
+        history[8] = MouseSample { ms: 40, x: 16, y: -3 };
+        let due = dark_mouse_remaining(&history, 44);
+        assert_eq!((due.x, due.y), (8, -1));
+        let due = dark_mouse_remaining(&history, 1000);
+        assert_eq!((due.x, due.y), (0, 0));
+    }
 
     #[test]
     fn look_updates_survive_frame_clock_jitter_without_removing_the_rate_bound() {

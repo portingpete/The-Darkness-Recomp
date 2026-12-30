@@ -30,7 +30,7 @@ parser.add_argument("--sample-engine", action="store_true", help="Sample our eng
 parser.add_argument("--sample-workers", action="store_true", help="Sample registered guest worker threads (diagnostic only)")
 parser.add_argument("--test-start", action="store_true", help="Integration test: press Start once after the world begins")
 parser.add_argument("--test-skip-intros", action="store_true", help="Integration test: send bounded Space pulses until the world begins")
-parser.add_argument("--test-input", type=Path, help="Integration test: read up to 64 keyboard commands from this file "
+parser.add_argument("--test-input", type=Path, help="Integration test: read up to 256 keyboard commands from this file "
                     "(numeric '<key> [<holdMs 1..10000>]'; bare menu keys hold 250ms, I/J/K/L hold 2000ms; "
                     "'mouse <dx> <dy>'; 'capture'; '0' inspects; an invalid line blocks later commands until fixed). "
                     "Newline completes a command; maximum file size 256KiB. Background polling and stable snapshots "

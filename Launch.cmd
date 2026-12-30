@@ -38,6 +38,11 @@ set REST=%REST% %1
 shift /1
 goto collect_args
 :collected_args
+rem Let the primary executable handle first setup and remembered external dumps.
+rem Keep the preview/logging path for existing bundled-dump installations.
+if /i "%MODE%"=="play" if not exist "%GAME_DIR%\default.xex" goto native_play
+if /i "%MODE%"=="play" if exist "%~dp0build_native\Release\DarkRecomp.dump-path" goto native_play
+if /i "%MODE%"=="mute" if exist "%~dp0build_native\Release\DarkRecomp.dump-path" goto native_play
 call :check_setup
 if errorlevel 1 (
     pause
@@ -60,6 +65,13 @@ if /i "%MODE%"=="steady-60" goto steady_60
 if /i "%MODE%"=="stutter" goto stutter
 if /i "%MODE%"=="frame-drops" goto frame_drops
 goto usage
+
+:native_play
+if not exist "build_native\Release\DarkRecomp.exe" goto missing
+set "SOUND_MODE="
+if /i "%MODE%"=="mute" set "SOUND_MODE=--mute"
+start "" "%~dp0build_native\Release\DarkRecomp.exe" %SOUND_MODE% %REST%
+exit /b 0
 
 :preset
 set "PRESET_ARGS=--display-1080p60 --fullscreen --width 1920 --height 1080 --fps 60 --no-vsync --show-fps"

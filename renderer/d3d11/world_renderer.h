@@ -348,8 +348,8 @@ private:
         Ptr<ID3D11ShaderResourceView> view;
         uint64_t used=0;
         size_t bytes=0;
-        unsigned lastHitFrame=0;
-        void hit(uint64_t serial,unsigned frame) noexcept {used=serial;lastHitFrame=frame;}
+        TextureReuse<unsigned> reuse;
+        void hit(uint64_t serial,unsigned frame) noexcept {used=serial;reuse.hit(frame);}
     };
     std::unordered_map<const ColorImage*,Image> images_;
     TextureDemandHistory imageDemandHistory_;

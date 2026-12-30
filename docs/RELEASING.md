@@ -9,8 +9,9 @@ commands, logs, captures, exit codes, skipped checks and known failures.
 - Build a clean, committed source revision. Keep an existing release and its
   evidence until the replacement has passed validation.
 - Build and test the final optimized binaries. After PGO/profile, compiler or
-  packaging changes, validate those final binaries and verify that the ZIP and
-  AppImage contain them. Check architecture, dependencies, CRCs, manifests,
+  packaging changes, validate those final binaries in the Windows ZIP, Linux
+  AppImage and matching tarball. Extract the tarball and run its AppRun from
+  another working directory. Check architecture, dependencies, CRCs, manifests,
   source/license notices, private-file exclusions and all uploaded hashes.
 - Exercise a fresh installation and an update from the previous published
   release using its original updater. Preserve game files, settings and saves.

@@ -2,7 +2,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,29 +10,41 @@ use std::time::{SystemTime, UNIX_EPOCH};
 type Result<T> = std::result::Result<T, String>;
 const TITLE: &str = "The Darkness Recomp — Steam Deck setup";
 const HELP: &str = "The Darkness Recomp Steam Deck installer\n\n\
-Run in Desktop Mode to choose your own extracted Xbox 360 dump and installation folder.\n\
+Open to set up your extracted Xbox 360 dump and play. Open again to play the existing install.\n\
 Requires Python 3.10+, and KDialog or Zenity for the graphical wizard.\n\
 The installer downloads verified UMU/GE-Proton tools. First play may download Steam Runtime.\n\
-It never downloads game data or launches the game. Use a Linux filesystem such as ext4.\n\n\
+Use a writable Linux filesystem such as ext4. Supply your own extracted game files.\n\n\
 Options:\n\
   --source DIR          Extracted release (default: bundled AppImage payload)\n\
   --game-dir DIR        Owned dump containing default.xex, Content and System\n\
-  --install-dir DIR     Exact destination (wizard otherwise selects a parent folder)\n\
+  --rom FILE            The extracted default.xex in the owned dump\n\
+  --install-dir DIR     Portable root for setup and play (alias: --build-dir)\n\
+                        Defaults to The-Darkness-Recomp-data beside the AppImage or data under AppRun\n\
+  --setup               Run setup even for an installed game (also used for updates)\n\
+  --choose-install-dir  Pick a custom installation parent in Desktop Mode\n\
+  --play                Start the game after setup, or play the installed game\n\
+  --fullscreen / --windowed  Play with the selected display mode\n\
+  -- [ARGS...]          Play and forward game flags, e.g. -- --fullscreen --fps 60\n\
   --umu-archive FILE    Verified local UMU archive for offline setup\n\
   --proton-archive FILE Verified local GE-Proton archive for offline setup\n\
   --skip-download      Fail if pinned tool archives are unavailable\n\
-  --yes                Noninteractive; requires --game-dir and --install-dir\n\
+  --yes                Noninteractive setup with --game-dir or --rom; add --play to play afterward\n\
   --help               Show this help\n";
 
 #[derive(Default, Debug)]
 struct Options {
     source: Option<PathBuf>,
     game: Option<PathBuf>,
+    rom: Option<PathBuf>,
     install: Option<PathBuf>,
     umu: Option<PathBuf>,
     proton: Option<PathBuf>,
     skip_download: bool,
     yes: bool,
+    setup: bool,
+    play: bool,
+    choose_install: bool,
+    game_args: Vec<OsString>,
     help: bool,
 }
 
@@ -43,7 +55,30 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options> {
         let field = match arg.to_str() {
             Some("--source") => &mut options.source,
             Some("--game-dir") => &mut options.game,
-            Some("--install-dir") => &mut options.install,
+            Some("--rom") => &mut options.rom,
+            Some("--install-dir" | "--build-dir") => &mut options.install,
+            Some("--setup") => {
+                options.setup = true;
+                continue;
+            }
+            Some("--play") => {
+                options.play = true;
+                continue;
+            }
+            Some("--fullscreen" | "--windowed") => {
+                options.play = true;
+                options.game_args.push(arg);
+                continue;
+            }
+            Some("--choose-install-dir") => {
+                options.choose_install = true;
+                continue;
+            }
+            Some("--") => {
+                options.play = true;
+                options.game_args.extend(args);
+                break;
+            }
             Some("--umu-archive") => &mut options.umu,
             Some("--proton-archive") => &mut options.proton,
             Some("--skip-download") => {
@@ -74,6 +109,23 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options> {
         if field.replace(PathBuf::from(value)).is_some() {
             return Err(format!("Repeated option: {}", arg.to_string_lossy()));
         }
+    }
+    if let Some(file) = &options.rom {
+        if options.game.is_some()
+            || !file
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("default.xex"))
+        {
+            return Err(
+                "Use --rom with an extracted default.xex, or --game-dir with its directory.".into(),
+            );
+        }
+        options.game = file.parent().map(Path::to_path_buf);
+    }
+    if options.choose_install && (options.install.is_some() || options.yes) {
+        return Err(
+            "--choose-install-dir requires interactive setup without --install-dir.".into(),
+        );
     }
     Ok(options)
 }
@@ -222,8 +274,8 @@ impl Dialog {
         let _ = cmd.status();
     }
 
-    fn progress(&self, log: &Path) -> Progress {
-        let text = format!("Installing The Darkness Recomp. Downloads and copying can take several minutes.\n\nLog: {}", log.display());
+    fn progress(&self, install: &Path) -> Progress {
+        let text = format!("Installing The Darkness Recomp. Downloads and copying can take several minutes.\n\nDestination: {}", install.display());
         // Zenity stays alive until its input closes. KDialog's progressbar instead
         // returns a D-Bus address; use qdbus to close that separate dialog.
         match self {
@@ -291,10 +343,7 @@ impl Dialog {
                 }
                 // Desktop notifications can outlive kdialog's process. Keep this
                 // fallback brief; only the D-Bus progressbar is closeable below.
-                let notice = format!(
-                    "Setup has started. A result dialog will appear when it finishes.\n\nLog: {}",
-                    log.display()
-                );
+                let notice = format!("Setup has started.\n\nDestination: {}", install.display());
                 let child = self
                     .command()
                     .arg("--passivepopup")
@@ -323,7 +372,16 @@ impl Drop for Progress {
         match self {
             Self::Child(Some(child)) => {
                 // Do not wait indefinitely on a GUI process during shutdown.
-                child.stdin.take();
+                if child.stdin.take().is_some() {
+                    // Zenity --auto-close consumes EOF. Let it finish the dialog
+                    // and release its resources before falling back to termination.
+                    for _ in 0..20 {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -346,6 +404,38 @@ fn bundled_source() -> Result<PathBuf> {
         .parent()
         .ok_or("Cannot find installer directory")?;
     Ok(bin.join("../share/darkrecomp/release"))
+}
+
+fn portable_install() -> Result<PathBuf> {
+    if let Some(image) = env::var_os("APPIMAGE") {
+        let image = PathBuf::from(image);
+        require_absolute(&image, "AppImage")?;
+        return Ok(image
+            .parent()
+            .ok_or("Missing AppImage directory")?
+            .join("The-Darkness-Recomp-data"));
+    }
+    let binary = env::current_exe().map_err(|e| e.to_string())?;
+    let appdir = binary.ancestors().nth(3).ok_or("Missing AppDir")?;
+    Ok(appdir.join("data"))
+}
+
+fn play(install: &Path, args: &[OsString]) -> Result<()> {
+    let mut command = Command::new(install.join("play-linux.sh"));
+    command.current_dir(install).args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!(
+            "Cannot start the installed game: {}",
+            command.exec()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|e| e.to_string())?;
+        std::process::exit(status.code().unwrap_or(1))
+    }
 }
 
 fn require_absolute(path: &Path, label: &str) -> Result<()> {
@@ -419,13 +509,34 @@ fn python() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn log_file() -> Result<(PathBuf, File)> {
+fn private_install(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: geteuid reads the process identity and takes no arguments.
+        metadata.uid() == unsafe { geteuid() } && metadata.mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn log_file(install: &Path) -> Result<(PathBuf, File)> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos();
-    let directory =
-        env::temp_dir().join(format!("darkrecomp-setup-{}-{stamp}", std::process::id()));
+    let directory = install.join(format!("darkrecomp-setup-{}-{stamp}", std::process::id()));
     #[allow(unused_mut)]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -547,6 +658,30 @@ fn log_tail(path: &Path) -> String {
 }
 
 fn run(options: Options, gui: Option<&Dialog>) -> Result<()> {
+    let portable = match &options.install {
+        Some(path) => path.clone(),
+        None => portable_install()?,
+    };
+    require_absolute(&portable, "Installation folder")?;
+    let setup_requested = options.setup
+        || options.source.is_some()
+        || options.game.is_some()
+        || options.umu.is_some()
+        || options.proton.is_some()
+        || options.skip_download
+        || options.choose_install;
+    let play_after = options.play || (!setup_requested && !options.yes);
+    if play_after
+        && !options.setup
+        && !options.choose_install
+        && private_install(&portable)
+        && regular(&portable.join("LINUX_SETUP.json"))
+        && regular(&portable.join("game/build_native/Release/DarkRecomp.exe"))
+        && regular(&portable.join("play-linux.sh"))
+        && executable(&portable.join("play-linux.sh"))
+    {
+        return play(&portable, &options.game_args);
+    }
     let source = options
         .source
         .clone()
@@ -560,7 +695,7 @@ fn run(options: Options, gui: Option<&Dialog>) -> Result<()> {
         .unwrap_or_else(env::temp_dir);
     let game = match options.game.clone() {
         Some(path) => path,
-        None if options.yes => return Err("--yes requires --game-dir and --install-dir".into()),
+        None if options.yes => return Err("First setup needs --game-dir or --rom.".into()),
         None => match gui
             .ok_or("KDialog or Zenity is required for the folder picker")?
             .choose(
@@ -575,7 +710,7 @@ fn run(options: Options, gui: Option<&Dialog>) -> Result<()> {
     check_game(&game)?;
     let install = match options.install.clone() {
         Some(path) => path,
-        None if options.yes => return Err("--yes requires --game-dir and --install-dir".into()),
+        None if !options.choose_install && (options.source.is_none() || options.yes) => portable,
         None => match gui.ok_or("KDialog or Zenity is required for the folder picker")?
             .choose("Choose a parent folder — The-Darkness-Recomp will be created here (Linux filesystem)", &home)? {
                 Some(path) => path.join("The-Darkness-Recomp"), None => return Ok(()),
@@ -586,25 +721,37 @@ fn run(options: Options, gui: Option<&Dialog>) -> Result<()> {
         require_absolute(path, "Offline archive")?;
     }
     if !options.yes {
-        let text = format!("Install The Darkness Recomp?\n\nYour extracted dump:\n{}\n\nInstallation folder:\n{}\n\nSetup copies your dump and downloads verified UMU and GE-Proton tools (several GB of free space and an internet connection are needed). Use ext4 or another Linux filesystem. Existing saves and settings are preserved.\n\nThe game will not start during setup. Steam Runtime may download on first play.", game.display(), install.display());
+        let text = format!("Install The Darkness Recomp?\n\nYour extracted dump:\n{}\n\nInstallation folder:\n{}\n\nSetup copies your dump and downloads verified UMU and GE-Proton tools (several GB of free space and an internet connection are needed). Use ext4 or another Linux filesystem. Existing saves and settings are preserved. Steam Runtime may download on first play.", game.display(), install.display());
         if !gui.ok_or("KDialog or Zenity is required. Use --yes with explicit paths for noninteractive setup.")?.confirm(&text)? { return Ok(()); }
     }
-    let (log, file) = log_file()?;
-    println!(
-        "Installing to {}\nSetup log: {}",
-        install.display(),
-        log.display()
-    );
-    let progress = gui.map(|gui| gui.progress(&log));
+    println!("Installing to {}", install.display());
+    let progress = gui.map(|gui| gui.progress(&install));
     let mut command = setup_command(&python, &source, &game, &install, &options);
-    let status = command
-        .stdout(Stdio::from(file.try_clone().map_err(|e| e.to_string())?))
-        .stderr(Stdio::from(file))
-        .status()
-        .map_err(|e| format!("Cannot start setup: {e}\nLog: {}", log.display()))?;
+    let output = command
+        .output()
+        .map_err(|e| format!("Cannot start setup: {e}"))?;
     drop(progress);
-    if !status.success() {
-        return Err(format!("Installation failed ({}).\n\n{}\n\nFull log: {}\nResolve the error above before rerunning the installer. If the destination was rejected, choose a folder on a Linux filesystem.", status, log_tail(&log), log.display()));
+    // The backend validates the destination before creating its private root.
+    // Surface preflight errors directly when it rejected the selected folder.
+    if !private_install(&install) {
+        return Err(format!(
+            "Setup could not prepare a private installation folder.\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let (log, mut file) = log_file(&install)?;
+    file.write_all(&output.stdout)
+        .and_then(|_| file.write_all(&output.stderr))
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    println!("Setup log: {}", log.display());
+    if !output.status.success() {
+        return Err(format!(
+            "Installation failed ({}).\n\n{}\n\nFull log: {}",
+            output.status,
+            log_tail(&log),
+            log.display()
+        ));
     }
     if !regular(&install.join("play-linux.sh")) {
         return Err(format!(
@@ -613,7 +760,10 @@ fn run(options: Options, gui: Option<&Dialog>) -> Result<()> {
         ));
     }
     let launcher = shortcut(&install)?;
-    let text = format!("Installation complete.\n\nOpen this launcher in Desktop Mode:\n{}\n\nFor Steam Gaming Mode, add this file as a Non-Steam Game:\n{}\nSet Start In to:\n{}\nChoose an installed Proton tool under Properties > Compatibility and use Steam Input's Gamepad template.\n\nYour installed files stay in the chosen folder; the installer AppImage is no longer needed.\nSetup log: {}", launcher.display(), install.join("game/build_native/Release/DarkRecomp.exe").display(), install.join("game").display(), log.display());
+    if play_after {
+        return play(&install, &options.game_args);
+    }
+    let text = format!("Installation complete.\n\nOpen the same AppImage or AppRun to play. For a custom destination, pass --install-dir again or open this shortcut:\n{}\n\nFor Steam Gaming Mode, add this file as a Non-Steam Game:\n{}\nSet Start In to:\n{}\nChoose an installed Proton tool under Properties > Compatibility and use Steam Input's Gamepad template.\n\nSetup log: {}", launcher.display(), install.join("game/build_native/Release/DarkRecomp.exe").display(), install.join("game").display(), log.display());
     println!("{text}");
     if let Some(gui) = gui {
         gui.message(&text, false);

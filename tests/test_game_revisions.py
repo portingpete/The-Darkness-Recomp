@@ -11,6 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import game_revisions
+from check_game_revision import inspect_revision
 import native_imports
 from xex_image import decode_xex
 
@@ -93,6 +94,26 @@ class GameRevisionTests(unittest.TestCase):
         localized[0x607] = 0xff
         with self.assertRaisesRegex(RuntimeError, 'Unsupported default.xex revision'):
             game_revisions.validate_image(self.root, self.header + localized, self.header, localized)
+
+    def test_read_only_report_distinguishes_profile_from_approval(self):
+        stock = self.header + self.image
+        self.write_catalog([('Original', stock, self.image)])
+        before = self.catalog.read_bytes()
+        known = inspect_revision(stock, self.catalog)
+        self.assertTrue(known['approved'])
+        self.assertEqual(known['revision'], 'Original')
+        for offset, matches in ((0x607, True), (0x400, False)):
+            changed = bytearray(self.image)
+            changed[offset] ^= 1
+            report = inspect_revision(self.header + changed, self.catalog)
+            self.assertEqual(report['matches_aot_profile'], matches)
+            self.assertFalse(report['approved'])
+            self.assertIsNone(report['revision'])
+        bad = inspect_revision(b'bad', self.catalog)
+        self.assertFalse(bad['approved'])
+        self.assertEqual(bad['xex_sha256'], digest(b'bad'))
+        self.assertIn('error', bad)
+        self.assertEqual(self.catalog.read_bytes(), before)
 
     def test_moving_xex_payload_offsets_preserves_contracts(self):
         moved = bytearray(self.header)

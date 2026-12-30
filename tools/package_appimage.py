@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wrap a verified Windows release and the Steam Deck installer in an AppImage.
+"""Package a verified Windows release and its Linux launcher as an AppImage and tarball.
 
 Run on Linux. appimagetool and its x86_64 runtime must be supplied locally;
 this script never downloads packaging tools or includes an owned game dump.
@@ -7,6 +7,7 @@ this script never downloads packaging tools or includes an owned game dump.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -16,6 +17,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
@@ -238,10 +240,10 @@ def prepare_appdir(archive: Path, installer: Path, appdir: Path, root: Path = RO
     }
     (payload.parent / 'INSTALLER.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     resources = root / 'tools/appimage'
-    (appdir / 'AppRun').write_bytes((resources / 'AppRun').read_bytes().replace(b'\r\n', b'\n'))
+    for name in ('AppRun', 'darkrecomp-installer.desktop'):
+        (appdir / name).write_bytes((resources / name).read_bytes().replace(b'\r\n', b'\n'))
     (appdir / 'AppRun').chmod(0o755)
-    for name in ('darkrecomp-installer.desktop', 'darkrecomp-installer.svg'):
-        shutil.copyfile(resources / name, appdir / name)
+    shutil.copyfile(resources / 'darkrecomp-installer.svg', appdir / 'darkrecomp-installer.svg')
     # AppDir thumbnailers require a raster PNG for .DirIcon.
     shutil.copyfile(resources / 'darkrecomp-installer.png', appdir / '.DirIcon')
     return manifest
@@ -353,10 +355,25 @@ def package(archive: Path, output_dir: Path, appimagetool: Path, runtime_file: P
     output_dir.mkdir(parents=True, exist_ok=True)
     output = output_dir / f'The-Darkness-Recomp-{version}-steam-deck-x86_64.AppImage'
     checksum = output.with_suffix('.AppImage.sha256')
+    tarball = output.with_suffix('.tar.gz')
+    tar_checksum = output.with_suffix('.tar.gz.sha256')
     installer = installer or build_installer(root)
     with tempfile.TemporaryDirectory(prefix='darkrecomp-appimage-') as temporary:
         stage = Path(temporary)
         prepare_appdir(archive, installer, stage / 'AppDir', root)
+        # Snapshot the portable AppDir before appimagetool can change it.
+        # Stable metadata lets an interrupted publish reuse identical outputs.
+        def portable_member(info: tarfile.TarInfo) -> tarfile.TarInfo:
+            info.uid = info.gid = info.mtime = 0
+            info.uname = info.gname = ''
+            info.mode = 0o755 if info.isdir() or info.name.rsplit('/', 1)[-1] in (
+                'AppRun', INSTALLER, 'Launch.sh') else 0o644
+            return info
+
+        with (stage / tarball.name).open('xb') as raw:
+            with gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0, compresslevel=6) as gz:
+                with tarfile.open(fileobj=gz, mode='w|') as tar:
+                    tar.add(stage / 'AppDir', arcname='The-Darkness-Recomp', filter=portable_member)
         generated = stage / output.name
         environment = os.environ | {'ARCH': 'x86_64', 'APPIMAGE_EXTRACT_AND_RUN': '1', 'VERSION': version}
         subprocess.run([str(appimagetool), '--runtime-file', str(runtime_file),
@@ -373,16 +390,16 @@ def package(archive: Path, output_dir: Path, appimagetool: Path, runtime_file: P
             with staged_checksum.open('x', encoding='utf-8', newline='\n') as stream:
                 stream.write(f'{hash_file(staged_output)}  {output.name}\n')
 
-            # Refuse known conflicts before publishing either name. A crash
-            # between these two links can leave a complete image without its
-            # checksum; a later run may reuse only byte-identical regular files
-            # and requires the AppImage to remain executable on POSIX.
-            check_existing_output(staged_output, output, require_executable=True)
-            check_existing_output(staged_checksum, checksum)
-            # Each link is atomic and no-replace on its own; the pair is not a
-            # cross-file transaction. Publish the image before its checksum.
-            publish_no_replace(staged_output, output, require_executable=True)
-            publish_no_replace(staged_checksum, checksum)
+            staged_tar = publication / tarball.name
+            shutil.copyfile(stage / tarball.name, staged_tar)
+            (publication / tar_checksum.name).write_text(
+                f'{hash_file(staged_tar)}  {tarball.name}\n', encoding='ascii', newline='\n')
+
+            outputs = (output, checksum, tarball, tar_checksum)
+            for path in outputs:
+                check_existing_output(publication / path.name, path, require_executable=path == output)
+            for path in outputs:
+                publish_no_replace(publication / path.name, path, require_executable=path == output)
     return output
 
 
@@ -408,8 +425,10 @@ def main(argv=None) -> int:
             prepare_appdir(args.release_zip, args.installer_binary or build_installer(), args.appdir_only)
             print(args.appdir_only)
         else:
-            print(package(args.release_zip, args.output_dir, args.appimagetool,
-                          args.runtime_file, args.installer_binary))
+            output = package(args.release_zip, args.output_dir, args.appimagetool,
+                             args.runtime_file, args.installer_binary)
+            print(output)
+            print(output.with_suffix('.tar.gz'))
     except (OSError, PackageError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         parser.exit(1, f'AppImage packaging failed: {error}\n')
     return 0

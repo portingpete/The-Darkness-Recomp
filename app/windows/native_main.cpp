@@ -9,6 +9,7 @@
 #include "native_shutdown.h"
 #include "startup_message_pump.h"
 #include "native_launch_paths.h"
+#include "game_setup.h"
 #include "resource.h"
 #include "developer_tools_window.h"
 #include "achievements_window.h"
@@ -48,6 +49,7 @@
 #include "renderer/d3d11/engine_preview.h"
 #include "ppc_recomp_shared.h"
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <thread>
@@ -161,8 +163,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 #endif
     std::filesystem::path gameDir, userDataDirectory;
-    bool useDxvk = false;
-    bool overrideGameDirectory = false;
+    bool setup = false, useDxvk = false;
     uint32_t timeout = 0;
     unsigned targetFps = 60;
     bool rendererSmoke = false;
@@ -189,15 +190,23 @@ int wmain(int argc, wchar_t** argv) {
     bool overrideFps = false, overrideFullscreen = false, overrideRenderHeight = false;
     bool overrideVsync = false, verticalSync = false;
     bool overrideShowFps = false, showFps = false;
-    bool disableBloom = false;
-    uint32_t overrideAnisotropy = 0;
+    std::optional<bool> bloom, motionBlur, reduceLightFlicker;
+    std::optional<unsigned> brightness, subtitleScale, anisotropy;
+    std::optional<AntialiasingMode> antialiasing;
+    std::optional<DisplayAspectMode> aspect;
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
-        if (arg == L"--game-dir" && i + 1 < argc) {
-            gameDir = argv[++i];
-            overrideGameDirectory = true;
+        if ((arg == L"--game-dir" || arg == L"--rom") && i + 1 < argc) {
+            std::filesystem::path path = argv[++i];
+            if (path.empty() || path.native().starts_with(L"--")) { fputs("Missing game path.\n", stderr); return 1; }
+            if (arg == L"--rom" && _wcsicmp(path.filename().c_str(), L"default.xex")) {
+                fputs("--rom requires the extracted default.xex.\n", stderr); return 1;
+            }
+            gameDir = std::filesystem::absolute(path);
+            if (arg == L"--rom") gameDir = gameDir.parent_path();
         }
-        else if (arg == L"--user-data-dir") {
+        else if (arg == L"--setup") setup = true;
+        else if (arg == L"--user-data-dir" || arg == L"--build-dir") {
             if (i + 1 >= argc) { fputs("--user-data-dir requires a directory.\n", stderr); return 1; }
             try { userDataDirectory = userDataDirectoryArgument(argv[++i]); }
             catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
@@ -268,17 +277,38 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--engine-preview") enginePreview = true;
         else if (arg == L"--no-engine-preview") enginePreview = false;
         else if (arg == L"--mute") muted = true;
+        else if (arg == L"--sound") muted = false;
         else if (arg == L"--fullscreen") { fullscreen = true; overrideFullscreen = true; }
         else if (arg == L"--windowed") { fullscreen = false; overrideFullscreen = true; }
         else if (arg == L"--vsync") { verticalSync = true; overrideVsync = true; }
         else if (arg == L"--no-vsync") { verticalSync = false; overrideVsync = true; }
         else if (arg == L"--show-fps") { showFps = true; overrideShowFps = true; }
         else if (arg == L"--no-show-fps") { showFps = false; overrideShowFps = true; }
-        else if (arg == L"--no-bloom") disableBloom = true;
-        else if (arg == L"--anisotropy" && i + 1 < argc) {
-            if (!parseDisplayDimension(argv[++i], overrideAnisotropy) || !validAnisotropyLevels(overrideAnisotropy)) {
-                fputs("Anisotropy must be 1 (Original), 2, 4, 8 or 16.\n", stderr); return 1;
+        else if (arg == L"--bloom" || arg == L"--no-bloom") bloom = arg == L"--bloom";
+        else if (arg == L"--motion-blur" || arg == L"--no-motion-blur") motionBlur = arg == L"--motion-blur";
+        else if (arg == L"--reduce-light-flicker" || arg == L"--no-reduce-light-flicker")
+            reduceLightFlicker = arg == L"--reduce-light-flicker";
+        else if ((arg == L"--brightness" || arg == L"--subtitle-scale" || arg == L"--anisotropy") && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseDisplayDimension(argv[++i], value) ||
+                (arg == L"--anisotropy" ? !validAnisotropyLevels(value) : value < 50 || value > 200)) {
+                std::fwprintf(stderr, L"Invalid value for %ls.\n", arg.c_str()); return 1;
             }
+            if (arg == L"--brightness") brightness = value;
+            else if (arg == L"--subtitle-scale") subtitleScale = value;
+            else anisotropy = value;
+        }
+        else if (arg == L"--antialiasing" && i + 1 < argc) {
+            static constexpr std::wstring_view modes[] = {L"off", L"fxaa", L"smaa", L"msaa2x", L"msaa4x", L"msaa8x"};
+            const auto match = std::find(std::begin(modes), std::end(modes), argv[++i]);
+            if (match == std::end(modes)) { fputs("Unknown antialiasing mode.\n", stderr); return 1; }
+            antialiasing = AntialiasingMode(match - modes);
+        }
+        else if (arg == L"--aspect" && i + 1 < argc) {
+            const std::wstring_view mode = argv[++i];
+            if (mode == L"auto") aspect = DisplayAspectMode::Auto;
+            else if (mode == L"stretch-4x3") aspect = DisplayAspectMode::Stretch4x3;
+            else { fputs("Aspect must be auto or stretch-4x3.\n", stderr); return 1; }
         }
         else if (arg == L"--language" && i + 1 < argc) {
             if (!parseGameLanguage(argv[++i], commandLineLanguage)) {
@@ -327,16 +357,18 @@ int wmain(int argc, wchar_t** argv) {
         else {
             fputs("Usage: DarkRecomp [--game-dir <directory>] [--timeout-ms N (default 0, no deadline)] [--renderer-smoke] [--trace-renderer <new directory>] [--engine-preview | --no-engine-preview] [--mute] [--fps 60 (default; 0 uncapped)] [--profile-engine] [--sample-engine] [--mouse-sensitivity 1.0] [--language auto|en|de|fr|es|it] [--preview-frame <new BMP path>] [--test-input <file>] [--test-quit-file <new file>] [--test-start] [--test-skip-intros]\n", stderr);
             fputs("  --user-data-dir <directory> isolates settings, saves and application caches; omitted preserves installed paths.\n", stderr);
-            fputs("  Starts with gameplay rendering and sound. Without --game-dir, finds Darkness beside the installed EXE or its parent folders.\n", stderr);
-            fputs("  --test-input accepts 'ring up|right|down|left|center' with the default V binding.\n", stderr);
-            fputs("  --test-input file lines (max 64, own-process diagnostics only): numeric '<key> [<holdMs 1..10000>]' (bare menu keys hold 250ms, I/J/K/L hold 2000ms; gameplay keys WASD/E/R/F/X/Z/C/Q/G/1-4/Tab/Back/Shift/Ctrl plus arrows/Space/Return/Esc/IJKL; 116=F5 panel,117=gated F6); 'mouse <dx> <dy>' (+/-10000, held 2000ms); 'capture' game screenshots; '0' inspects; 'dev open|close|status|defaults', 'dev mission <ID>', 'dev speed <preset>', 'dev invincible|noclip|ammo|ignore|lights|resolution on|off', 'dev darkness unlock|max', 'dev weapons unlock', 'dev capture <absolute BMP path>'; an invalid line blocks later commands until that line is fixed.\n", stderr);
+            fputs("  --rom <extracted default.xex> selects a dump. --setup remembers the selection for later launches. --build-dir is an alias for --user-data-dir.\n", stderr);
+            fputs("  --brightness 50..200 --subtitle-scale 50..200 --anisotropy 1|2|4|8|16 --aspect auto|stretch-4x3\n"
+                  "  --antialiasing off|fxaa|smaa|msaa2x|msaa4x|msaa8x --[no-]bloom --[no-]motion-blur --[no-]reduce-light-flicker\n", stderr);
+            fputs("  --test-input file lines (max 256, own-process diagnostics only): numeric '<key> [<holdMs 1..10000>]' (bare menu keys hold 250ms, I/J/K/L hold 2000ms; gameplay keys WASD/E/R/F/X/Z/C/Q/G/1-4/Tab/Back/Shift/Ctrl plus arrows/Space/Return/Esc/IJKL; 116=F5 panel,117=gated F6); 'mouse <dx> <dy>' (+/-10000, held 2000ms); 'capture' game screenshots; '0' inspects; 'dev open|close|status|defaults', 'dev mission <ID>', 'dev speed <preset>', 'dev invincible|noclip|ammo|ignore|lights|resolution on|off', 'dev darkness unlock|max', 'dev weapons unlock', 'dev capture <absolute BMP path>'; an invalid line blocks later commands until that line is fixed.\n", stderr);
             fputs("  A recording is such a file written in advance: 'wait <ms 1..600000>', 'wait world|menu|player' ('menu' and 'player' need the developer panel open), '#' comment lines and 'quit' (normal shutdown) let it play unattended; waits ahead of the first command keep --test-skip-intros active.\n", stderr);
             fputs("  Complete each --test-input command with a newline; an owned worker reads at 250ms intervals and publishes after two matching reads. Dispatch checks every 250ms (normally about 750ms total latency). Maximum file size: 256KiB.\n", stderr);
             fputs("  --test-quit-file: the path must not exist at startup. Create it with exactly quit followed by LF or CRLF to request normal window shutdown after two matching background reads. This works independently of --test-input.\n", stderr);
-            fputs("  --audio-pack DIR and --video-pack DIR select optional local replacement packs.\n", stderr);
             fputs("  --texture-pack <directory> opts into content-keyed RGBA8 DDS world texture replacements. --dump-textures <new directory> exports eligible originals for authoring (bounded to256 files/128MiB). Omitted leaves original textures.\n",stderr);
-            fputs("  --graphics d3d11|dxvk selects ordinary D3D11 or an optional local dxvk/ pair on Windows.\n", stderr);
             fputs("  --app-poll yield|notify|original selects the application queue wait mode (default yield, experimental notify).\n", stderr);
+            fputs("  --graphics d3d11|dxvk selects ordinary D3D11 or an optional local dxvk/ pair on Windows.\n", stderr);
+            fputs("  --audio-pack DIR and --video-pack DIR select optional local replacement packs.\n", stderr);
+            fputs("  --test-input also accepts 'mouse125 <dx> <dy>' (250 samples at 8 ms intervals), 'ring up|right|down|left|center' (default V binding) and 'summon' (Q+F).\n", stderr);
             fputs("  Display: --fullscreen or --windowed; --width W --height H selects window/aspect size; --render-height H controls internal resolution (180..2160, default 720). Alt+Enter toggles borderless fullscreen; enable the F6 resolution shortcut in the F5 developer panel to switch live 720p/1440p when started with a 720-high guest mode (disabled by default).\n", stderr);
             fputs("  Options > Video Settings contains native PC graphics controls. Saved settings apply unless explicitly overridden. --vsync / --no-vsync overrides vertical sync; --show-fps / --no-show-fps overrides the on-screen FPS counter (F3 toggles it live); --fov 0 (Original) or 60..120 overrides horizontal FOV at 16:9 for this run.\n", stderr);
             fputs("  --draw-distance N skips generic and physics objects beyond N world units for this run (0 = Original; default 1500; saved as [Display] DrawDistance).\n", stderr);
@@ -346,7 +378,7 @@ int wmain(int argc, wchar_t** argv) {
             fputs("  --frame-timeline <new CSV path> records one row per presented frame (display stages, engine frame timing, GPU time, uploads, file reads); F9 adds a marker. See Launch.cmd frame-drops.\n", stderr);
             fputs("  --shadow-capture <new directory> enables two F8 captures of complete rendered frames, shadow resources and matching screenshots.\n",stderr);
             fputs("  --scene-workers N opts into experimental parallel geometry/texture jobs (up to N helpers); default 0, serial.\n",stderr);
-            return 1;
+            return (arg == L"--help" || arg == L"-h") ? 0 : 1;
         }
     }
     if ((windowWidth == 0) != (windowHeight == 0) ||
@@ -365,13 +397,33 @@ int wmain(int argc, wchar_t** argv) {
     }
     puts("DarkRecomp native Windows AOT runtime - development build, gameplay incomplete");
     try {
-        if (useDxvk || !overrideGameDirectory) {
-            wchar_t executable[32768]{};
-            const DWORD length = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
-            if (!length || length >= std::size(executable))
-                throw std::runtime_error("Cannot locate DarkRecomp.exe; specify --game-dir <directory>.");
-            if (useDxvk) DarkRecomp::selectDxvk(std::filesystem::path(executable).parent_path());
-            if (!overrideGameDirectory) gameDir = DarkRecomp::findInstalledGameDirectory(executable);
+        wchar_t executable[32768]{};
+        const DWORD length = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
+        if (!length || length >= std::size(executable)) throw std::runtime_error("Cannot locate DarkRecomp.exe.");
+        const auto bin = std::filesystem::path(executable).parent_path();
+        if (useDxvk) DarkRecomp::selectDxvk(bin);
+        const auto locationFile = bin / L"DarkRecomp.dump-path";
+        if (gameDir.empty() && !setup) {
+            gameDir = DarkRecomp::rememberedDump(locationFile);
+            if (gameDir.empty()) {
+                try { gameDir = DarkRecomp::findInstalledGameDirectory(executable); }
+                catch (const std::runtime_error&) { if (argc != 1) throw; }
+            }
+        }
+        if (gameDir.empty()) {
+            auto selected = DarkRecomp::chooseDump();
+            if (!selected) return 0;
+            gameDir = *selected;
+            setup = true;
+        }
+        if (setup && !DarkRecomp::completeDump(gameDir))
+            throw std::runtime_error("The dump requires default.xex, Content and System.");
+        const auto releaseRoot = bin.parent_path().filename() == L"build_native" ? bin.parent_path().parent_path() : bin;
+        const auto portableData = releaseRoot / L"user-data";
+        if (userDataDirectory.empty() && !std::filesystem::equivalent(gameDir.parent_path(), releaseRoot)) {
+            // Previous versions kept profiles beside a dump supplied with --game-dir.
+            if (DarkRecomp::hasGameProfile(portableData) || !DarkRecomp::hasGameProfile(gameDir.parent_path()))
+                userDataDirectory = portableData;
         }
         const auto dataPaths = resolveUserDataPaths(std::filesystem::absolute(gameDir), userDataDirectory);
         if (dataPaths.isolated) {
@@ -396,8 +448,14 @@ int wmain(int argc, wchar_t** argv) {
         if (overrideRenderHeight) activeGraphics.renderHeight = renderHeight;
         if (overrideVsync) activeGraphics.verticalSync = verticalSync;
         if (overrideShowFps) activeGraphics.showFps = showFps;
-        if (disableBloom) activeGraphics.bloom = false;
-        if (overrideAnisotropy) activeGraphics.anisotropyLevels = overrideAnisotropy;
+        if (bloom) activeGraphics.bloom = *bloom;
+        if (motionBlur) activeGraphics.motionBlur = *motionBlur;
+        if (reduceLightFlicker) activeGraphics.reduceLightFlicker = *reduceLightFlicker;
+        if (brightness) activeGraphics.brightnessPercent = *brightness;
+        if (subtitleScale) activeGraphics.subtitleScalePercent = *subtitleScale;
+        if (anisotropy) activeGraphics.anisotropyLevels = *anisotropy;
+        if (antialiasing) activeGraphics.antialiasing = *antialiasing;
+        if (aspect) activeGraphics.aspectMode = *aspect;
         const bool stretchToFill = activeGraphics.aspectMode == DarkRecomp::Native::DisplayAspectMode::Stretch4x3;
         setGraphicsSettings(activeGraphics);
         std::printf("[GraphicsSettings] bloom=%u motionBlur=%u anisotropy=%u antialiasing=%u\n",
@@ -426,6 +484,7 @@ int wmain(int argc, wchar_t** argv) {
         Memory addressSpace;
         memory = &addressSpace;
         addressSpace.load(gameDir, userDataDirectory);
+        if (setup) DarkRecomp::rememberDump(locationFile, gameDir);
         PPCContext ctx{};
         addressSpace.initThread(ctx);
         initializeKernel();
@@ -585,7 +644,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!testInputPath.empty() || testStart || testSkipIntros)
             QueryPerformanceFrequency(&inputTestFrequency);
         ULONGLONG nextIntroSkip=inputTestEpoch+3000,worldInputStart=0,keyRelease=0;
-        unsigned testKey=0;bool startSent=false;
+        unsigned testKey=0;bool startSent=false, testSummon=false, testRedirect=false;
         ULONGLONG testKeyHoldMs=kTestInputMenuHoldMs;
         InputCounters testKeyBase{};
         unsigned testInputInvalidLogs=0;
@@ -603,6 +662,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!testQuitPath.empty())
             std::puts("[InputTest] Opt-in quit-file worker active; create the new file with one complete 'quit' line to request normal window shutdown.");
         bool testMouse=false;LONG testMouseX=0,testMouseY=0;
+        std::jthread mouseSamples;
         bool testRing=false;
         InputCounters testMouseBase{};
         ULONGLONG testMouseUntil=0,nextMouseSample=0;
@@ -935,7 +995,15 @@ int wmain(int argc, wchar_t** argv) {
             const auto inputNow=GetTickCount64();
             {
             StallProfiler::Scope diagnostic(StallProfiler::Section::Other, "native diagnostic input");
+            if (testSummon && !testRedirect && inputNow + 250 >= keyRelease) {
+                nativeInput().windowMessage(window, WM_KEYDOWN, 'F', 0);
+                testRedirect = true;
+            }
             if(testKey && inputNow>=keyRelease) {
+                if (testRedirect) {
+                    nativeInput().windowMessage(window, WM_KEYUP, 'F', 0);
+                    testRedirect = testSummon = false;
+                }
                 MSG keyMessage{window, WM_KEYUP, WPARAM(testKey), 0};
                 if (!nativeInput().windowMessage(window,WM_KEYUP,testKey,0) &&
                     !resolutionShortcut.handle(WM_KEYUP, testKey, 0)) developerTools.handleMessage(keyMessage);
@@ -998,6 +1066,11 @@ int wmain(int argc, wchar_t** argv) {
                         PostMessageW(window, WM_CLOSE, 0, 0);
                         break;
                     }
+                    if (command == "summon") {
+                        testKey = 'Q'; testKeyHoldMs = 750; liveInputCount = count;
+                        liveKey = testSummon = true;
+                        break;
+                    }
                     if(command.starts_with("ring ")) {
                         std::string token, direction, extra;
                         if (!(fields >> token >> direction) || (fields >> extra)) break;
@@ -1014,15 +1087,33 @@ int wmain(int argc, wchar_t** argv) {
                         liveInputCount = count;
                         break;
                     }
-                    if(command.starts_with("mouse ")) {
-                        std::string token,extra;LONG dx=0,dy=0;
-                        if(!(fields>>token>>dx>>dy) || (fields>>extra) || dx< -10000 || dx>10000 || dy< -10000 || dy>10000)break;
+                    if(command.starts_with("mouse ") || command.starts_with("mouse125 ")) {
+                        const auto motion = parseTestMouseMotion(command);
+                        if (!motion) break;
+                        const auto [dx, dy, fixedRate] = *motion;
                         nativeInput().windowMessage(window,WM_SETFOCUS,0,0);
                         nativeInput().setMouseLookEnabled(true);
                         testMouse=true;testMouseX=dx;testMouseY=dy;testMouseUntil=inputNow+2000;nextMouseSample=inputNow;
                         testMouseBase=nativeInput().counters();
                         liveInputCount=count;
-                        std::printf("[InputTest] native mouse dx=%ld dy=%ld elapsed=%llu\n",dx,dy,inputNow-inputTestEpoch);
+                        LARGE_INTEGER time{}, hz{};
+                        QueryPerformanceCounter(&time);
+                        QueryPerformanceFrequency(&hz);
+                        std::printf("[InputTest] native mouse dx=%ld dy=%ld elapsed=%llu qpc=%llu hz=%llu sampleHz=%u\n",
+                            dx,dy,inputNow-inputTestEpoch,time.QuadPart,hz.QuadPart,fixedRate ? 125u : 0u);
+                        if (fixedRate) {
+                            // Feed the same accumulator as raw input without depending on
+                            // presentation. Leave time to consume the last sample on release.
+                            testMouseUntil += 100;
+                            mouseSamples = std::jthread([dx, dy](std::stop_token stop) {
+                                const auto start = std::chrono::steady_clock::now();
+                                for (int i = 0; i < 250; ++i) {
+                                    std::this_thread::sleep_until(start + std::chrono::milliseconds(8 * i));
+                                    if (stop.stop_requested()) break;
+                                    nativeInput().mouseMotion(dx, dy);
+                                }
+                            });
+                        }
                         break;
                     }
                     if(command=="capture") {liveInputCount=count;captureInputCount=count;inputCaptureAt=inputNow;break;}
@@ -1097,13 +1188,14 @@ int wmain(int argc, wchar_t** argv) {
                     nextMouseSample = testMouseUntil;
                 }
                 if(inputNow>=testMouseUntil) {
+                    mouseSamples = {};
                     nativeInput().setMouseLookEnabled(false);
                     nativeInput().windowMessage(window,WM_ACTIVATEAPP,GetForegroundWindow()==window,0);
                     testMouse=false;inputCaptureAt=inputNow+1000;captureInputCount=liveInputCount;
                     const auto mouseReleased=nativeInput().counters();
                     std::printf("[InputTest] released native mouse elapsed=%llu polls=+%llu nonneutral=+%llu changes=+%llu\n",inputNow-inputTestEpoch,
                         mouseReleased.polls-testMouseBase.polls,mouseReleased.nonneutral-testMouseBase.nonneutral,mouseReleased.changes-testMouseBase.changes);
-                } else if(!testRing && inputNow>=nextMouseSample) {
+                } else if(!testRing && !mouseSamples.joinable() && inputNow>=nextMouseSample) {
                     nativeInput().mouseMotion(testMouseX,testMouseY);nextMouseSample=inputNow+16;
                 }
             }
@@ -1494,6 +1586,7 @@ int wmain(int argc, wchar_t** argv) {
         return canceled.exitCode;
     } catch (const std::exception& error) {
         fprintf(stderr, "[ERROR] %s\n", error.what());
+        if (argc == 1 || (argc == 2 && setup)) MessageBoxA(nullptr, error.what(), "DarkRecomp", MB_OK | MB_ICONERROR);
         StallProfiler::shutdown();
         return 1;
     }

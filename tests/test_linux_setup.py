@@ -57,7 +57,7 @@ if capture:
     pathlib.Path(capture).write_text(json.dumps({
         "argv": sys.argv[1:], "cwd": os.getcwd(),
         "environment": {key: value for key, value in os.environ.items()
-                        if key in ("WINEPREFIX", "GAMEID", "PROTONPATH", "WINEDLLOVERRIDES",
+                        if key in ("WINEPREFIX", "GAMEID", "PROTONPATH", "WINEDLLOVERRIDES", "UMU_FOLDERS_PATH",
                                    "LD_LIBRARY_PATH", "LIBGL_DRIVERS_PATH", "MESA_D3D12_DEFAULT_ADAPTER_NAME",
                                    "GALLIUM_DRIVER", "SETUP_TEST_GRAPHICS", "PRESSURE_VESSEL_BWRAP",
                                    "DARKRECOMP_REAL_BWRAP", "DARKRECOMP_RUNTIME_PARENT",
@@ -650,8 +650,9 @@ class InstalledLauncherTests(SetupFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(captured["cwd"], str(self.install / "game"))
         self.assertEqual(captured["argv"], [
-            str(self.install / "game/build_native/Release/DarkRecompPreview.exe"), "--sound", *arguments])
+            str(self.install / "game/build_native/Release/DarkRecomp.exe"), *arguments])
         self.assertEqual(captured["environment"]["WINEPREFIX"], str(self.install / "ge-prefix"))
+        self.assertEqual(captured["environment"]["UMU_FOLDERS_PATH"], str(self.install / "linux-data"))
         self.assertEqual(captured["environment"]["PROTONPATH"], str(self.install / self.proton.root))
         self.assertEqual(captured["environment"]["GAMEID"], "umu-default")
         self.assertNotIn("PRESSURE_VESSEL_BWRAP", captured["environment"])
@@ -672,7 +673,7 @@ class InstalledLauncherTests(SetupFixture):
         self.setup(wsl=True)
         result, captured = self.launch("play", "--width", "800", "--height", "600", "--fps", "45")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(captured["argv"][1:], ["--sound", "--width", "640", "--height", "360", "--fps", "30",
+        self.assertEqual(captured["argv"][1:], ["--width", "640", "--height", "360", "--fps", "30",
                                                "--width", "800", "--height", "600", "--fps", "45"])
         env = captured["environment"]
         self.assertEqual(env["PRESSURE_VESSEL_BWRAP"], str(self.install / "wsl_graphics.py"))

@@ -44,6 +44,13 @@ bool controllerLookCadenceEnabled() {
     }();
     return enabled;
 }
+bool mouseCameraCadenceEnabled() {
+    static const bool enabled = [] {
+        const char* setting = std::getenv("DARK_MOUSE_CAMERA_CADENCE");
+        return setting && setting[0] == '1' && setting[1] == '\0';
+    }();
+    return enabled;
+}
 struct ScopedMathMode {
     unsigned saved = _mm_getcsr();
     ScopedMathMode() { _mm_setcsr(saved & ~(_MM_ROUND_MASK | _MM_FLUSH_ZERO_MASK | _MM_DENORMALS_ZERO_MASK)); }
@@ -100,33 +107,40 @@ PPC_FUNC(sub_823FC650) {
         ctx.f1.f64 = dark_controller_look_minimum(ctx.f1.f64,
             std::bit_cast<float>(PPC_LOAD_U32(client + 424)));
     __imp__sub_823FC650(ctx, base);
-    // This periodic call is independent of changed XInput packets and of the
-    // original function's neutral-stick early-out. Never consume for another
-    // client/caller (for example a menu-only or diagnostic invocation).
-    if (caller != 0x823FC9A0 || !DarkRecomp::Native::memory ||
+    // Drain fresh physical motion before the original camera samples its pose.
+    // Only the periodic call establishes the active client, menu state and
+    // capture. Both callers share one accumulator and fractional remainder.
+    const bool camera = caller == 0x823F9B50;
+    if ((!camera && caller != 0x823FC9A0) || !DarkRecomp::Native::memory ||
         base != DarkRecomp::Native::memory->base() || !client ||
-        uint64_t(client) + 8844 > PPC_MEMORY_SIZE) return;
+        uint64_t(client) + 8980 > PPC_MEMORY_SIZE) return;
+    if (camera && (!mouseCameraCadenceEnabled() || stream.base != base || stream.client != client ||
+                   !nativeInput().mouseLookPending() || static_cast<int32_t>(PPC_LOAD_U32(client + 8976)) >= 0 ||
+                   PPC_LOAD_U32(client + 608) || PPC_LOAD_U32(client + 520) != 3)) return;
     const uint32_t vtable = PPC_LOAD_U32(client);
     if (vtable != 0x820807E0 && vtable != 0x82081BF0) return;
-    // Original player OnMessage 821570E8 checks state+4296 (choice count) at
-    // 8215B34C; +4297 is the selected choice. These HUD choices do not open
-    // client+7360. Give their vertical input priority over wheel weapon binds.
-    const auto dialogue = playerDialogueState(ctx, base, client);
-    const auto choiceCount = dialogue ? PPC_LOAD_U8(dialogue + 4296) : 0;
-    DarkRecomp::Native::nativeInput().setGuestMenuActive(PPC_LOAD_U32(client + 7360) != 0, choiceCount != 0);
     const bool normalView = !(PPC_LOAD_U8(client + 8816) & 6) && !(PPC_LOAD_U32(client + 516) & 0x60);
-    nativeInput().observePowers(*memory, normalView ? dialogue : 0);
-    if (probeEnabled()) {
-        const auto selected = dialogue ? PPC_LOAD_U8(dialogue + 4297) : 0;
-        const auto context = (uint64_t(dialogue) << 16) | (uint64_t(choiceCount) << 8) | selected;
-        static thread_local uint64_t previous = ~uint64_t(0);
-        if (context != previous) {
-            previous = context;
-            std::fprintf(stderr, "[MouseDialogue] client=%08X state=%08X choices=%u selected=%u gui=%08X\n",
-                client, dialogue, unsigned(choiceCount), unsigned(selected), PPC_LOAD_U32(client + 7360));
+    if (!camera) {
+        // Original player OnMessage 821570E8 checks state+4296 (choice count) at
+        // 8215B34C; +4297 is the selected choice. These HUD choices do not open
+        // client+7360. Give their vertical input priority over wheel weapon binds.
+        const auto dialogue = playerDialogueState(ctx, base, client);
+        const auto choiceCount = dialogue ? PPC_LOAD_U8(dialogue + 4296) : 0;
+        DarkRecomp::Native::nativeInput().setGuestMenuActive(PPC_LOAD_U32(client + 7360) != 0, choiceCount != 0);
+        nativeInput().observePowers(*memory, normalView ? dialogue : 0);
+        if (probeEnabled()) {
+            const auto selected = dialogue ? PPC_LOAD_U8(dialogue + 4297) : 0;
+            const auto context = (uint64_t(dialogue) << 16) | (uint64_t(choiceCount) << 8) | selected;
+            static thread_local uint64_t previous = ~uint64_t(0);
+            if (context != previous) {
+                previous = context;
+                std::fprintf(stderr, "[MouseDialogue] client=%08X state=%08X choices=%u selected=%u gui=%08X\n",
+                    client, dialogue, unsigned(choiceCount), unsigned(selected), PPC_LOAD_U32(client + 7360));
+            }
         }
     }
-    const auto delta = DarkRecomp::Native::nativeInput().consumeMouseLook();
+    const bool gameplay = normalView && PPC_LOAD_U32(client + 7360) == 0;
+    const auto delta = nativeInput().consumeMouseLook(gameplay);
     if (stream.base != base || stream.client != client || stream.epoch != delta.epoch) {
         stream.quantizer.reset();
         stream.base = base; stream.client = client; stream.epoch = delta.epoch;
@@ -136,11 +150,11 @@ PPC_FUNC(sub_823FC650) {
     // The original update marks an active GUI (7360) in flag 0x40; the
     // command enqueue path rejects flag 0x20. Clear fractions even on an empty
     // tick so opening a menu cannot carry old motion into resumed gameplay.
-    if (!normalView || PPC_LOAD_U32(client + 7360) != 0) {
+    if (!gameplay) {
         stream.quantizer.reset();
         return;
     }
-    if (DarkRecomp::Native::nativeInput().completeLoadingMouseCapture() && probeEnabled())
+    if (!camera && nativeInput().completeLoadingMouseCapture() && probeEnabled())
         std::fprintf(stderr, "[MouseCaptureClientReady] tick=%llu client=%08X\n", GetTickCount64(), client);
     if (!delta.x && !delta.y) return;
     const ScopedMathMode mathMode;
@@ -167,9 +181,9 @@ PPC_FUNC(sub_823FC650) {
     if (probeEnabled()) {
         static std::atomic<unsigned> reports{0};
         if (reports.fetch_add(1, std::memory_order_relaxed) < 2048)
-            std::fprintf(stderr, "[MouseLook] client=%08X dx=%lld dy=%lld sensitivity=%.6g invert=%u packets=%u submitted=%u rejected=%u pitchUnits=%lld yawUnits=%lld\n",
+            std::fprintf(stderr, "[MouseLook] client=%08X dx=%lld dy=%lld sensitivity=%.6g invert=%u packets=%u submitted=%u rejected=%u pitchUnits=%lld yawUnits=%lld source=%s\n",
                 client, static_cast<long long>(delta.x), static_cast<long long>(delta.y),
                 delta.sensitivity, vertical < 0, packets.count, submitted, packets.rejected,
-                static_cast<long long>(pitchUnits), static_cast<long long>(yawUnits));
+                static_cast<long long>(pitchUnits), static_cast<long long>(yawUnits), camera ? "camera" : "periodic");
     }
 }

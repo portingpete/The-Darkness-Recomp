@@ -143,8 +143,25 @@ function Open-DarkRecompUpdateLock([string]$Root) {
         $item = Get-Item -LiteralPath $lockPath -Force
         if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe update lock path.' }
     }
-    try { return [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    # Coordinate with older updaters at their existing lock name. For a new
+    # lock Windows removes this transient file when the last handle closes.
+    try {
+        if (!(Test-Path -LiteralPath $lockPath)) {
+            return [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
+                [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        }
+        return [IO.File]::Open($lockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    }
     catch { throw 'Another updater is using this installation. Wait for it to finish before updating or launching.' }
+}
+
+function New-DarkRecompUpdateWork([string]$Root, [string]$Kind) {
+    $work = Join-Path $Root ('build_native\updates\' + $Kind + '-' + [Guid]::NewGuid().ToString('N'))
+    Assert-NoReparseTree $Root
+    [IO.Directory]::CreateDirectory($work) | Out-Null
+    Assert-NoReparseTree $work
+    Write-Host "Update files, logs and recovery backups: $work"
+    return $work
 }
 
 function Read-ReleaseManifest([string]$Path, [string]$ExpectedVersion = '') {
@@ -346,13 +363,10 @@ function Invoke-DarkRecompUpdate([string]$Root, [switch]$CheckOnly, [switch]$Acc
         Assert-NoRunningGame $Root
         # The retained work directory holds the verified archive and recovery copy.
         # Never recursively delete it: manual cleanup can inspect its contents first.
-        $work = Join-Path ([IO.Path]::GetTempPath()) ('DarkRecomp-update-' + [Guid]::NewGuid().ToString('N'))
-        [IO.Directory]::CreateDirectory($work) | Out-Null
-        Assert-NoReparseTree $work
+        $work = New-DarkRecompUpdateWork $Root 'release'
         $stage = Join-Path $work 'stage'; $backup = Join-Path $work 'backup'
         [IO.Directory]::CreateDirectory($stage) | Out-Null
         [IO.Directory]::CreateDirectory($backup) | Out-Null
-        Write-Host "Update files and recovery backups: $work"
         $archiveName = "The-Darkness-Recomp-$($release.tag_name)-windows-x64.zip"
         $archiveUri = Get-OfficialAsset $release $archiveName
         $checksumUri = Get-OfficialAsset $release ($archiveName + '.sha256')

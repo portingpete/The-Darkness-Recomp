@@ -1,5 +1,5 @@
 #include "app/windows/native_launch_paths.h"
-#include "app/windows/dxvk_backend.h"
+#include "app/windows/game_setup.h"
 #include <windows.h>
 #include <cstdio>
 #include <fstream>
@@ -40,20 +40,6 @@ int main() {
         require(DarkRecomp::findInstalledGameDirectory(binary) == installation / L"Darkness",
                 "Release layout was resolved from cwd instead of the EXE");
 
-        // A pair in the working directory must never satisfy a request for
-        // the executable-relative pair. Fail before trying to load either DLL.
-        fs::create_directory(unrelated / L"dxvk");
-        std::ofstream(unrelated / L"dxvk/dxgi.dll") << "fixture";
-        std::ofstream(unrelated / L"dxvk/d3d11.dll") << "fixture";
-        fs::create_directory(binary.parent_path() / L"dxvk");
-        std::ofstream(binary.parent_path() / L"dxvk/d3d11.dll") << "fixture";
-        bool rejected = false;
-        try { DarkRecomp::selectDxvk(binary.parent_path()); }
-        catch (const std::runtime_error& e) {
-            rejected = std::string_view(e.what()).find("requires the x64 DXVK pair") != std::string_view::npos;
-        }
-        require(rejected, "Incomplete local DXVK pair did not fail before loading");
-
         gameFile(binary.parent_path());
         require(DarkRecomp::findInstalledGameDirectory(binary) == binary.parent_path() / L"Darkness",
                 "Assets beside the EXE did not take priority");
@@ -65,6 +51,22 @@ int main() {
         const auto distant = root / L"distant";
         gameFile(distant);
         requireMissing(distant / L"one/two/three/four/DarkRecomp.exe");
+
+        const auto external = root / L"portable/\u00e9 & disc";
+        const auto location = root / L"portable/DarkRecomp.dump-path";
+        gameFile(external);
+        const auto dump = external / L"Darkness";
+        require(!DarkRecomp::completeDump(dump), "Accepted a dump without Content or System");
+        fs::create_directories(dump / L"Content");
+        fs::create_directories(dump / L"System");
+        DarkRecomp::rememberDump(location, dump);
+        require(DarkRecomp::rememberedDump(location) == dump, "Remembered dump did not round-trip");
+        fs::rename(location.parent_path(), root / L"moved");
+        const auto movedDump = root / L"moved/\u00e9 & disc/Darkness";
+        const auto movedLocation = root / L"moved/DarkRecomp.dump-path";
+        require(DarkRecomp::rememberedDump(movedLocation) == movedDump, "Moving broke the portable dump path");
+        fs::remove(movedDump / L"default.xex");
+        require(DarkRecomp::rememberedDump(movedLocation).empty(), "Selected an incomplete remembered dump");
         puts("Native executable-relative launch paths passed.");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

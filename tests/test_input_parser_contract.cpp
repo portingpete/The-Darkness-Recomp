@@ -81,9 +81,9 @@ void testScriptReader() {
             "CRLF or empty-line indexing changed");
     require(completeTestInputLines("32").empty(), "Unterminated command was published");
     std::string many;
-    for (unsigned i = 0; i < 65; ++i) many += std::to_string(i) + '\n';
+    for (unsigned i = 0; i < 257; ++i) many += std::to_string(i) + '\n';
     const auto bounded = completeTestInputLines(many);
-    require(bounded.size() == 64 && bounded.front() == "0" && bounded.back() == "63",
+    require(bounded.size() == 256 && bounded.front() == "0" && bounded[64] == "64" && bounded.back() == "255",
             "Reader command bound or indexes changed");
 
     TestScript file;
@@ -283,6 +283,13 @@ int main() {
         testScriptReader();
         testQuitFileReader();
         testWaitLines();
+        const auto fixed = parseTestMouseMotion("mouse125 -10000 10000");
+        const auto legacy = parseTestMouseMotion("mouse 60 0");
+        require(fixed && fixed->fixedRate && fixed->dx == -10000 && fixed->dy == 10000 &&
+                legacy && !legacy->fixedRate && legacy->dx == 60 && !legacy->dy, "Mouse replay mode");
+        for (const char* bad : {"mouse125 1", "mouse125 1 2 3", "mouse125 10001 0", "mouse125 0 -10001",
+                               "mouse250 1 2", "mouse 9999999999999 0", "mouse 1 bad"})
+            require(!parseTestMouseMotion(bad), "Invalid mouse replay command accepted");
         puts("Test input parser contract: historical holds, explicit 1/10000, "
              "rejected bad/trailing/sign/overflow, unchanged outputs, and "
              "gameplay keys plus F5/F6; asynchronous script snapshots preserve "

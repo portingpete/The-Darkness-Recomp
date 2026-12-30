@@ -84,7 +84,7 @@ Path(os.environ["DECK_SETUP_CAPTURE"]).write_text(
     json.dumps({"argv": args, "cwd": os.getcwd()}), encoding="utf-8"
 )
 install = Path(args[args.index("--install-dir") + 1])
-install.mkdir(parents=True, exist_ok=True)
+install.mkdir(mode=0o700, parents=True, exist_ok=True)
 # This is an inert test fixture, and the installer must never execute it.
 (install / "play-linux.sh").write_text("#!/bin/sh\nexit 93\n", encoding="utf-8")
 (install / "play-linux.sh").chmod(0o755)
@@ -273,6 +273,24 @@ class DeckInstallerProcessTests(unittest.TestCase):
         self.assert_no_backend_or_install_change(snapshot)
         self.assertEqual(len(self.dialog_calls()), 1)
         self.assertIn("--getexistingdirectory", self.dialog_calls()[0]["args"])
+
+    def test_relaunch_uses_portable_install_without_setup_or_dialog(self):
+        image = self.root / "package name.AppImage"
+        install = image.parent / "The-Darkness-Recomp-data"
+        install.mkdir(mode=0o700)
+        (install / "LINUX_SETUP.json").write_text("{}", encoding="ascii")
+        binary = install / "game/build_native/Release/DarkRecomp.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"fixture")
+        capture = self.root / "play argv"
+        executable(install / "play-linux.sh",
+                   '#!/bin/sh\nprintf "%s\\0" "$@" > "$PLAY_CAPTURE"\nexit 37\n')
+        result = self.run_installer("--rom", self.game / "default.xex", "--fullscreen", "--", "one & two",
+                                    extra_env={"APPIMAGE": str(image), "PLAY_CAPTURE": str(capture)})
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(capture.read_bytes(), b"--fullscreen\0one & two\0")
+        self.assertFalse(self.setup_capture.exists())
+        self.assertFalse(self.dialog_records.exists())
 
     def test_destination_picker_cancellation_has_no_install_side_effects(self):
         self.install_dialog("kdialog")

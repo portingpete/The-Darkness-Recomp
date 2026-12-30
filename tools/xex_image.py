@@ -1,4 +1,4 @@
-"""Read the supported retail XEX using the host's built-in AES provider."""
+"""Read the supported retail XEX with host AES or Python cryptography on Linux."""
 import ctypes
 from pathlib import Path
 import struct
@@ -11,6 +11,13 @@ MAX_IMAGE = 64 * 1024 * 1024
 def decrypt(data: bytes, key: bytes) -> bytes:
     if not data or len(data) % 16:
         raise ValueError('Invalid encrypted XEX length')
+    if sys.platform.startswith('linux'):
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        except ImportError as exc:
+            raise RuntimeError('Linux XEX inspection requires the Python cryptography package') from exc
+        decoder = Cipher(algorithms.AES(key), modes.CBC(bytes(16))).decryptor()
+        return decoder.update(data) + decoder.finalize()
     if sys.platform == 'darwin':
         # CommonCrypto is part of macOS. CBC, a zero IV, and no padding match
         # the XEX format and the Windows CNG implementation below.

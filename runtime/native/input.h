@@ -46,6 +46,7 @@ struct MouseLookDelta {
     float sensitivity = kDefaultMouseSensitivity;
     uint64_t epoch = 0;
 };
+struct MouseSample { uint64_t ms; int64_t x, y; };
 
 struct MenuCursorSnapshot {
     int x = 0, y = 0;
@@ -96,7 +97,8 @@ public:
     // observed root. Afterwards an inactive GUI proves gameplay ownership.
     bool guestMenuAllowsPointer();
     void mouseMotion(LONG dx, LONG dy);
-    MouseLookDelta consumeMouseLook();
+    MouseLookDelta consumeMouseLook(bool gameplay = true);
+    bool mouseLookPending() const { return mousePending_.load(std::memory_order_relaxed); }
     PowerRingView powerRingView();
     void observePowers(Memory& owner, uint32_t state);
     DWORD getState(Memory& owner, uint32_t user, uint32_t flags, uint32_t output);
@@ -167,8 +169,9 @@ private:
     bool guestMenuContextKnown_ = false;
     float mouseSensitivity_ = kDefaultMouseSensitivity;
     int64_t mouseX_ = 0, mouseY_ = 0;
+    std::array<MouseSample, 16> mouseHistory_{};
     uint64_t mouseEpoch_ = 0;
-    bool mousePending_ = false;
+    std::atomic<bool> mousePending_{false};
     int wheelRemainder_ = 0, wheelPending_ = 0;
     uint16_t wheelKey_ = 0;
     ULONGLONG wheelNext_ = 0;

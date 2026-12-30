@@ -17,6 +17,11 @@ refs/
 build/
 build_native/
 build_macos/
+/user-data/
+/proton/
+/linux-cache/
+/linux-data/
+/DarkRecomp.dump-path
 build_clang/
 out/
 $canaryDir/

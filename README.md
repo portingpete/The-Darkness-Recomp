@@ -30,11 +30,18 @@ or separate audio setup is needed to play.
    Under **Assets**, choose `The-Darkness-Recomp-v...-windows-x64.zip`, then
    right-click it and choose **Extract All**. GitHub's **Source code** downloads
    are for building the project yourself.
-2. Copy **all files and folders** from your extracted Xbox 360 dump into the
-   included `Darkness/` folder: `default.xex`, `Content`, `System`, and the rest
-   of your dump. No XexTool preparation is required.
-3. Double-click **Launch.cmd** to play with sound, or **LaunchWithSettings.cmd**
-   to choose settings and language first.
+2. Open **build_native/Release/DarkRecomp.exe**. On first launch, select
+   **default.xex** in your complete extracted dump. The game remembers that
+   folder. If you already copied your dump into **Darkness/**, it starts directly.
+3. Open the same executable to play again. Use **Options > Video Settings**
+   to change graphics and language.
+
+From a terminal, use `DarkRecomp.exe --setup --rom "D:\Games\Darkness\default.xex"`
+to remember a dump, or omit `--setup` for a single run. Use `--fullscreen`,
+`--build-dir DIR` and `--help` for unattended launches. An external dump
+uses **user-data/** in the release folder for new saves, settings and caches.
+Existing profiles beside a dump remain available. **--build-dir** selects an
+explicit profile directory.
 
 Keep the whole release folder together. See [START_HERE.txt](START_HERE.txt) for
 the expected folder layout and help with startup problems.
@@ -150,15 +157,14 @@ retarget them automatically.
 For releases that provide a `The-Darkness-Recomp-vX.Y.Z-steam-deck-x86_64.AppImage`
 asset, download it from [Releases](https://github.com/portingpete/The-Darkness-Recomp/releases)
 in Steam Deck Desktop Mode. Mark it executable in Dolphin's **Properties >
-Permissions**, then open it to select your own extracted game dump and a parent
-folder for installation. The wizard creates `The-Darkness-Recomp` there and
-installs the Windows release with verified UMU and GE-Proton downloads.
-It requires Python 3.10+, KDialog or Zenity, internet access, and room for another
-copy of the game and Proton on a Linux filesystem, such as an ext4 SD card.
-Setup finishes without starting the game. Open `Play-The-Darkness.desktop` in
-the chosen installation folder to play in Desktop Mode; see
-[the AppImage instructions](STEAM_DECK.md#appimage-installer-in-desktop-mode)
-for Steam shortcuts, updates, and the FUSE fallback.
+Permissions**, then open it and select your extracted game dump. The wizard
+installs the Windows release with verified UMU and GE-Proton downloads into
+**The-Darkness-Recomp-data/** beside the AppImage. It requires Python 3.10+,
+KDialog or Zenity, and writable Linux storage.
+
+Open the same AppImage to play again. You can also extract the matching
+**.tar.gz** and run **AppRun**. Both formats accept the same setup and game
+options. [Linux setup, CLI examples and updates](STEAM_DECK.md#appimage-installer-in-desktop-mode)
 
 The Windows build can run through Proton on Linux. `Launch.sh` and the file I/O
 compatibility fixes were tested with GE-Proton11-7 in Ubuntu 24.04 under WSL2.
@@ -199,14 +205,16 @@ and a complete supported game dump.
 <summary>Commit updates and source checkouts</summary>
 
 Close the game before updating. For downloaded installations, the updater keeps
-a separate source/build copy outside your installation and copies your dump
-there. Allow space for another game copy and compiler outputs; the first build
+a source clone in **build_native/updates/source-build/source/** and copies
+your selected dump there. To reuse a previous external cache, pass its full
+source directory to **-SourceRoot** in **tools/update_commits.ps1**.
+Allow space for another game copy and compiler outputs. The first build
 can take several minutes.
 
 The updater preserves game files, saves, achievements, and settings. It tests the
 build and verifies the resulting package and files with SHA-256 hashes before
-installing. Recovery copies and build logs are kept in the folder printed by the
-updater. Network failures still
+installing. Recovery copies and build logs are kept under **build_native/updates/**.
+Network failures still
 let you play the installed version; build failures stop the update and leave the
 previous program files available through **Launch.cmd**.
 
@@ -418,7 +426,13 @@ AppImage tools.
   executable. Include your disc revision and the newest
   `build_native/run/desktop-*/runtime.log` when
   [reporting an issue](https://github.com/portingpete/The-Darkness-Recomp/issues).
-  Do not post game files.
+  From a source checkout, run `python tools/check_game_revision.py /path/to/default.xex`
+  with Python 3.11 or newer. Linux also needs the Python `cryptography` package
+  for encrypted files. Share the resulting JSON, keeping game files private.
+  `matches_aot_profile` compares translated code and loader requirements.
+  `approved` also requires the exact executable and decoded image pair in
+  [the catalog](config/game_revisions.toml). The check only reads the file
+  and exits with status 1 for unapproved revisions.
 - **Stutters or hitches:** use the optional diagnostic launchers described above
   and include the resulting runtime log.
 
@@ -444,7 +458,7 @@ updated executable needs a separate verified translation before it can be used.
   diagnostics, and validation scope.
 - [Rendering](RENDERING.md) — renderer internals and frame pacing.
 - [Translation guide](assets/localization/README.md) — edit and rebuild PC menus.
-- [XWC audio tool](tools/xwc_audio/README.md) — read-only bank inspection, original XMA export and header timing diagnostics
+- [XWC audio tool](tools/xwc_audio/README.md) — bank inspection, XMA export, timing checks and experimental PCM replacement packs
 - [DDS texture tool](tools/texture_mods/README.md) — RGBA8 DDS helper and experimental world texture packs; one 2x wall replacement verified in-game
 - [Video pack tool](tools/video_mods/README.md) — imports timed WMV3/Theora replacements for the optional read-only video loader; playback qualification is in progress
 

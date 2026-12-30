@@ -210,6 +210,14 @@ to pause and release the cursor. Alt-Tab, loss of focus, and closing the window
 also release it. Click again after returning to the game.
 
 - **WASD:** move; **mouse:** look.
+  Set `DARK_MOUSE_CAMERA_CADENCE=1` before launching to try sampling fresh
+  mouse movement at camera updates as well as regular input updates. This
+  experimental option reduces batching but may make camera motion less even.
+  Unset it to restore the default timing. Sensitivity stays the same.
+  To try mouse smoothing, set `DARK_MOUSE_SMOOTHING=1` before launching.
+  It spreads movement over 16 ms and preserves the total turn during
+  continuous gameplay. This can add a slight delay. Leave it unset for
+  unsmoothed input.
 - **Space:** jump while the mouse is captured; confirm or skip intros when released.
 - **E:** use / confirm; **R:** reload; **Ctrl** or **C:** crouch.
 - **Left click:** fire the right weapon; **right click:** fire the left weapon.
@@ -339,7 +347,7 @@ exactly `quit` followed by LF or CRLF. After two matching background reads,
 the display loop requests the normal window shutdown path.
 
 The quit file has its own worker and works without `--test-input`, including
-when that script has an invalid command, reaches its 64-line limit, or has a
+when that script has an invalid command, reaches its 256-line limit, or has a
 blocked file read. Incomplete or extra bytes do not request shutdown. This
 opt-in signal is checked by the display loop after startup; `--timeout-ms`
 retains its separate diagnostic process-termination behavior.

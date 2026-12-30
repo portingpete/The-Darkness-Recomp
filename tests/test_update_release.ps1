@@ -196,6 +196,7 @@ $heldLock = Open-DarkRecompUpdateLock $root
 try { Assert-True ((Invoke-DarkRecompUpdate -Root $root -AcceptUpdate) -eq 20) 'Release updater honors the shared commit/release installation lock' }
 finally { $heldLock.Dispose() }
 Assert-True ((Invoke-DarkRecompUpdate -Root $root -AcceptUpdate) -eq 0) 'Verified update succeeds'
+Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $root 'build_native\updates') -Filter 'release-*' -Directory).Count -gt 0) 'Retained release backups stay inside the installation'
 Assert-True ((Read-ReleaseManifest (Join-Path $root 'RELEASE.json')).version -eq 'v1.1.0') 'Updated manifest installed'
 Assert-True ([IO.File]::ReadAllText((Join-Path $root 'README.md')) -eq 'updated readme') 'Updated file installed'
 foreach ($pair in @(@('build_native/Release/CubeWnd.pc.ru.xcr', 'Russian menu payload'),

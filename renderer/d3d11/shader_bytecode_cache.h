@@ -157,8 +157,6 @@ inline const Cache& defaultCache() {
                 auto directory=std::filesystem::path(executable.data()).parent_path()/"DarkRecompShaderCache";
                 std::error_code status;std::filesystem::create_directories(directory,status);if(!status)return directory;
             }
-            auto directory=std::filesystem::temp_directory_path()/"DarkRecompShaderCache";
-            std::error_code status;std::filesystem::create_directories(directory,status);if(!status)return directory;
         } catch(...) {}
         return std::filesystem::path{};
     }(), defaultDirectoryOverride.has_value());
