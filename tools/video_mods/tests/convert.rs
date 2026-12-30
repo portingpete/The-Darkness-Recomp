@@ -232,7 +232,9 @@ fn bonus_tv_preserves_its_own_timing_and_encodes_independent_frames() {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=64x48:r=25",
+            // At this size testsrc2 can repeat pictures. FFmpeg 6 can omit
+            // their packets, leaving the template shorter than its timeline.
+            "testsrc2=s=64x48:r=25,negate=enable='mod(n,2)'",
             "-frames:v",
             "25",
             "-c:v",
@@ -282,7 +284,12 @@ fn bonus_tv_preserves_its_own_timing_and_encodes_independent_frames() {
         stream.truncate(stream.len() - END.len());
         fs::write(&input, &stream).unwrap();
     }
-    assert!(!convert().status.success());
+    let truncated = convert();
+    let error = String::from_utf8_lossy(&truncated.stderr);
+    assert!(
+        !truncated.status.success() && error.contains("incomplete MPEG-2 video"),
+        "{error}"
+    );
     assert!(!output.exists());
     stream.extend_from_slice(END);
     fs::write(&input, stream).unwrap();
