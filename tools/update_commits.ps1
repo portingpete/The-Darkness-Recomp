@@ -311,6 +311,10 @@ function Invoke-SourceUpdateBuild([string]$Root, [string]$Commit, [string]$Work)
 }
 
 function Invoke-DarkRecompCommitUpdate([string]$Root, [string]$Game = '', [string]$CacheSource = '', [switch]$CheckOnly, [switch]$AcceptUpdate, [switch]$NonInteractive) {
+    if ($env:RECOMPLAUNCHER -eq '1') {
+        Write-Host 'RecompLauncher manages updates for this installation.'
+        return 0
+    }
     $lock = $null
     try {
         $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')

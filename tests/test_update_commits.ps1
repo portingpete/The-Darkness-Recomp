@@ -32,6 +32,12 @@ function Assert-Throws([scriptblock]$Action, [string]$Message) {
     try { & $Action | Out-Null } catch { $threw = $true }
     Assert-True $threw $Message
 }
+$managed = $env:RECOMPLAUNCHER
+try {
+    $env:RECOMPLAUNCHER = '1'
+    Assert-True ((Invoke-DarkRecompCommitUpdate -Root $testRoot -AcceptUpdate) -eq 0) 'Managed installs skip self-updates'
+    Assert-True (@(Get-ChildItem -LiteralPath $testRoot -Force).Count -eq 0) 'Managed update created files'
+} finally { $env:RECOMPLAUNCHER = $managed }
 function Write-TestFile([string]$Root, [string]$Relative, [string]$Content) {
     $path = Join-Path $Root $Relative.Replace('/', '\')
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path)) | Out-Null

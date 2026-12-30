@@ -68,7 +68,7 @@ function Assert-ManagedPath([string]$Relative) {
             $segment -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)' -or
             $segment -match '[<>"|?*]') { throw "Unsafe Windows path: $Relative" }
     }
-    $rootFiles = @('RELEASE.json', 'Launch.cmd', 'LaunchFrameDrops.cmd', 'LaunchWithUpdates.cmd', 'LaunchWithSettings.cmd',
+    $rootFiles = @('RELEASE.json', 'recomplauncher.json', 'Launch.cmd', 'LaunchFrameDrops.cmd', 'LaunchWithUpdates.cmd', 'LaunchWithSettings.cmd',
         'LaunchStallProfiler.cmd', 'LaunchShadowCapture.cmd', 'Launch.sh', 'SetupLinux.cmd',
         'PlayLinux.cmd', 'START_HERE.txt', 'README.md', 'CONTROLS.md', 'RENDERING.md', 'STEAM_DECK.md', 'COPYING')
     $toolsFiles = @('tools/update_release.ps1', 'tools/add_steam_shortcut.py', 'tools/setup_linux.ps1',
@@ -336,6 +336,10 @@ function Install-VerifiedRelease([string]$Root, [string]$Stage, [string]$Backup,
 }
 
 function Invoke-DarkRecompUpdate([string]$Root, [switch]$CheckOnly, [switch]$AcceptUpdate, [switch]$NonInteractive) {
+    if ($env:RECOMPLAUNCHER -eq '1') {
+        Write-Host 'RecompLauncher manages updates for this installation.'
+        return 0
+    }
     $lock = $null
     $work = $null
     try {

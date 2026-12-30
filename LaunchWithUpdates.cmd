@@ -1,5 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
+if "%RECOMPLAUNCHER%"=="1" goto managed
 set "DARKRECOMP_INSTALL_ROOT=%~dp0"
 rem This entire block is parsed before updating, so replacing this CMD is safe.
 (
@@ -15,3 +16,7 @@ rem This entire block is parsed before updating, so replacing this CMD is safe.
     )
     call exit /b %%errorlevel%%
 )
+goto :eof
+:managed
+call "%~dp0Launch.cmd" %*
+exit /b %errorlevel%

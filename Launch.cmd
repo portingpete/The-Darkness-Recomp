@@ -33,6 +33,12 @@ set "REST="
 :collect_args
 if "%~1"=="" goto collected_args
 if "%~1"=="--game-dir" if not "%~2"=="" set "GAME_DIR=%~2"
+if "%~1"=="--game" if not "%~2"=="" set "GAME_DIR=%~2"
+if "%~1"=="--game" if /i "%~nx2"=="default.xex" set "GAME_DIR=%~dp2."
+if "%~1"=="--rom" if /i not "%~nx2"=="default.xex" goto invalid_rom
+if "%~1"=="--rom" set "GAME_DIR=%~dp2."
+if "%~1"=="--game-dir" if "%~2"=="" goto missing_path
+if "%~1"=="--game" if "%~2"=="" goto missing_path
 rem Preserve each argument's original quotes, including paths containing ampersands.
 set REST=%REST% %1
 shift /1
@@ -41,6 +47,7 @@ goto collect_args
 rem Let the primary executable handle first setup and remembered external dumps.
 rem Keep the preview/logging path for existing bundled-dump installations.
 if /i "%MODE%"=="play" if not exist "%GAME_DIR%\default.xex" goto native_play
+if /i "%MODE%"=="mute" if not exist "%GAME_DIR%\default.xex" goto native_play
 if /i "%MODE%"=="play" if exist "%~dp0build_native\Release\DarkRecomp.dump-path" goto native_play
 if /i "%MODE%"=="mute" if exist "%~dp0build_native\Release\DarkRecomp.dump-path" goto native_play
 call :check_setup
@@ -235,6 +242,14 @@ echo Send the whole folder "%~dp0%DROP_DIR%" for analysis.
 pause
 exit /b %DROP_EXIT%
 
+:invalid_rom
+echo --rom requires the extracted default.xex.
+exit /b 1
+
+:missing_path
+echo Missing game path.
+exit /b 1
+
 :missing
 echo The game program is missing from this folder.
 echo Extract the ENTIRE Windows release ZIP, then run Launch.cmd again.
@@ -268,6 +283,7 @@ exit /b 1
 
 :usage
 echo Usage: Launch.cmd [mode] [extra game arguments...]
+echo Select an extracted copy with --game-dir DIR, --rom FILE, or --game DIR_OR_FILE.
 echo.
 echo   play ^(default^)  Play with sound.
 echo   low-native      Low-end: native 1080p with reduced detail.

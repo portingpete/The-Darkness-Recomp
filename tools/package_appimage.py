@@ -31,10 +31,10 @@ INSTALLER = 'darkrecomp-deck-installer'
 _spec = importlib.util.spec_from_file_location('darkrecomp_package_release', ROOT / 'tools/package_release.py')
 _release = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_release)
-# Older published ZIPs predate frame-drop capture. New ZIPs include these
+# Older published ZIPs predate frame-drop capture and Easy Setup. New ZIPs include these
 # files, but their absence must not invalidate an otherwise complete old ZIP.
-OPTIONAL_DIAGNOSTICS = frozenset(('LaunchFrameDrops.cmd', 'tools/analyze_frame_drops.py'))
-REQUIRED_FILES = frozenset((*(name for name in _release.DOCUMENTS if name not in OPTIONAL_DIAGNOSTICS),
+OPTIONAL_FILES = frozenset(('LaunchFrameDrops.cmd', 'tools/analyze_frame_drops.py', 'recomplauncher.json'))
+REQUIRED_FILES = frozenset((*(name for name in _release.DOCUMENTS if name not in OPTIONAL_FILES),
     *(f'build_native/Release/{name}' for name in (*_release.BINARIES, *_release.CRT_REQUIRED)),
     'tools/update_release.ps1', 'tools/update_commits.ps1', 'tools/add_steam_shortcut.py',
     *(f'tools/{name}' for name in _release.LINUX_SETUP_TOOLS),
@@ -42,9 +42,8 @@ REQUIRED_FILES = frozenset((*(name for name in _release.DOCUMENTS if name not in
     'ThirdParty/audio/COPYING.winpthreads', 'ThirdParty/audio/LICENSE.md',
     'ThirdParty/audio/PROVENANCE.json', 'ThirdParty/audio/ffmpeg-darkxma-upstream.tar.gz',
     'ThirdParty/audio/ffmpeg-darkxma.patch', 'ThirdParty/audio/build_xma_codec.py'))
-ALLOWED_FILES = REQUIRED_FILES | OPTIONAL_DIAGNOSTICS | frozenset(f'build_native/Release/{name}' for name in (
-    'concrt140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'msvcp140_atomic_wait.dll',
-    'msvcp140_codecvt_ids.dll', 'vccorlib140.dll', 'vcruntime140_threads.dll'))
+ALLOWED_FILES = REQUIRED_FILES | OPTIONAL_FILES | frozenset(
+    f'build_native/Release/{name}' for name in _release.CRT_OPTIONAL)
 PLACEHOLDER = 'Darkness/PUT_GAME_FILES_HERE.txt'
 ALLOWED_DIRS = {str(parent) for name in (*ALLOWED_FILES, PLACEHOLDER)
                 for parent in PurePosixPath(name).parents if str(parent) != '.'}
@@ -121,11 +120,17 @@ def validate_release(bundle: zipfile.ZipFile) -> dict:
         raise PackageError('RELEASE.json is unexpectedly large.')
     try:
         manifest = json.loads(bundle.read(files['RELEASE.json']), object_pairs_hook=unique_json)
-    except (ValueError, UnicodeError) as error:
+    except (ValueError, RecursionError) as error:
         raise PackageError(f'Invalid RELEASE.json: {error}') from error
     if not isinstance(manifest, dict):
         raise PackageError('RELEASE.json must be an object.')
     version_name(manifest.get('version'))
+    # Match the standalone setup preflight; older Windows ZIPs omit this list.
+    if 'game_xex_sha256' in manifest:
+        revisions = manifest['game_xex_sha256']
+        if (not isinstance(revisions, list) or not 1 <= len(revisions) <= 256 or
+                not all(isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) for value in revisions)):
+            raise PackageError('Invalid default.xex revision list in RELEASE.json (game_xex_sha256).')
     hashes = manifest.get('sha256')
     if not isinstance(hashes, dict):
         raise PackageError('RELEASE.json is missing its sha256 file manifest.')
@@ -240,6 +245,11 @@ def prepare_appdir(archive: Path, installer: Path, appdir: Path, root: Path = RO
     }
     (payload.parent / 'INSTALLER.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
     resources = root / 'tools/appimage'
+    # Easy Setup can start the bundled game with the launcher's own Proton
+    # runtime. Keep standalone AppRun for players using the Deck installer.
+    # Do not advertise switches that older Windows payloads cannot understand.
+    if 'recomplauncher.json' in manifest['sha256']:
+        shutil.copyfile(payload / 'recomplauncher.json', appdir / 'recomplauncher.json')
     for name in ('AppRun', 'darkrecomp-installer.desktop'):
         (appdir / name).write_bytes((resources / name).read_bytes().replace(b'\r\n', b'\n'))
     (appdir / 'AppRun').chmod(0o755)
