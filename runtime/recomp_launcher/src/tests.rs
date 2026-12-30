@@ -118,10 +118,41 @@ fn local_listener(slot: u8) -> (String, impl FnOnce() -> std::fs::File) {
 
 #[cfg(unix)]
 fn local_listener(slot: u8) -> (String, impl FnOnce() -> std::os::unix::net::UnixStream) {
-    let dir = std::env::temp_dir().join(format!("dr{}-{slot}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    listener_in(&std::env::temp_dir(), slot)
+}
+
+#[cfg(unix)]
+fn listener_in(
+    temp: &std::path::Path,
+    slot: u8,
+) -> (String, impl FnOnce() -> std::os::unix::net::UnixStream) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // macOS has 104 bytes, including the NUL, for the entire socket path.
+    // Keep the launcher's endpoint format and use a short private directory
+    // when a build or test runner supplies a long TMPDIR.
+    const SOCKET: &str = "RecompLauncher/0123456789ab.sock";
+    let mut base = temp;
+    let name = |n| format!("dr{}-{slot}-{n}", std::process::id());
+    let longest = base.join(name(31)).join(SOCKET);
+    if !longest
+        .to_str()
+        .is_some_and(|s| s.len() < 104 && channel::local_socket(s))
+    {
+        base = std::path::Path::new("/tmp");
+    }
+    let dir = (0..32)
+        .find_map(|n| {
+            let dir = base.join(name(n));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => Some(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("could not create test socket directory: {e}"),
+            }
+        })
+        .expect("no unused test socket directory");
     std::fs::create_dir(dir.join("RecompLauncher")).unwrap();
-    let path = dir.join("RecompLauncher/0123456789ab.sock");
+    let path = dir.join(SOCKET);
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     (path.to_str().unwrap().to_string(), move || {
         let stream = listener.accept().unwrap().0;
@@ -130,6 +161,17 @@ fn local_listener(slot: u8) -> (String, impl FnOnce() -> std::os::unix::net::Uni
         std::fs::remove_dir(dir).unwrap();
         stream
     })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_long_temp_path_still_allows_a_local_launcher_connection() {
+    let temp = std::env::temp_dir().join("long".repeat(40));
+    let (name, accept) = listener_in(&temp, 2);
+    assert!(name.len() < 104);
+    let _client = channel::connect(&name).unwrap();
+    let _server = accept();
+    assert!(!std::path::Path::new(&name).exists());
 }
 
 #[test]
