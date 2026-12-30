@@ -71,6 +71,13 @@ into a fresh **recompdata** directory. Check the release folder, **user-data/**
 or the parent of your external dump for the old profile. If both profiles have
 progress, keep them separate and select the desired one with `--user-data-dir`.
 
+**Moving saves to Linux or Steam Deck.** Keep the original backup. In the
+new profile, use a regular folder named `saves` and a settings file named
+`DarkRecomp.settings.ini`. Match the capitalization exactly. Proton can
+read a folder called `Saves` while the launcher's backup misses it. If you
+find both spellings, keep separate copies of each before choosing which
+progress to use. Check the new backup for your checkpoints and settings.
+
 On a laptop the game tries the high-performance GPU first.
 Use `--gpu system` to follow the system preference or `--gpu power-saving`
 to prefer the low-power GPU. Use **Gamepad** in Steam Input with

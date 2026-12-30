@@ -324,7 +324,10 @@ Use `--setup` to run setup again.
 
 RecompLauncher can launch the bundled Windows game with its own Proton.
 Choose your complete extracted game folder. Its profile supplies the
-`recompdata` path explicitly. With a Steam Controller or Deck controls,
+`recompdata` path explicitly. When moving a Windows profile, keep the
+names `saves` and `DarkRecomp.settings.ini` exactly as shown so Linux
+backups include both. Follow the [profile transfer steps](README.md#recomplauncher).
+With a Steam Controller or Deck controls,
 use the Gamepad layout and select XInput in the launcher.
 To capture game output, run `bash Launch.sh >runtime.log 2>&1`.
 
