@@ -818,10 +818,18 @@ void DarkRecomp::Native::traceOwnedWorldDraw(const WorldDraw& draw,unsigned insp
                     out<<",\"width\":"<<image->width<<",\"height\":"<<image->height<<",\"faces\":"<<image->faces
                        <<",\"sourceCodec\":"<<image->sourceCodec<<",\"promptOrigin\":"<<unsigned(image->promptOrigin)
                        <<",\"authoredMips\":"<<unsigned(image->authoredMips)<<",\"firstMip\":"<<image->firstMip;
-                    if(image->bytes()<=imageLimit-dump.imageBytes) {
-                        out<<",\"levelsRGBA8\":[";blob(image->pixels.data(),image->pixels.size());
-                        for(const auto& mip:image->mips){out<<',';blob(mip.data(),mip.size());}out<<']';
-                        dump.imageBytes+=image->bytes();
+                    const auto rgbaBytes=image->rgbaBytes();
+                    const auto* rgba=image.get();
+#if defined(_WIN32)
+                    DarkRecomp::ColorImage decoded;
+                    if(image->blocksOnly && rgbaBytes<=imageLimit-dump.imageBytes)
+                        rgba=DarkRecomp::Native::expandWorldImage(*image,decoded)?&decoded:nullptr;
+#endif
+                    if(!rgba)out<<",\"omitted\":\"image-decode\"";
+                    else if(rgbaBytes<=imageLimit-dump.imageBytes) {
+                        out<<",\"levelsRGBA8\":[";blob(rgba->pixels.data(),rgba->pixels.size());
+                        for(const auto& mip:rgba->mips){out<<',';blob(mip.data(),mip.size());}out<<']';
+                        dump.imageBytes+=rgbaBytes;
                     } else out<<",\"omitted\":\"image-budget\"";
                 }
                 out<<'}';
@@ -2253,13 +2261,21 @@ PPC_FUNC(sub_82258BA0) {
     const unsigned faces=((metadata>>8)&255u)==1?6:1,count=ctx.r10.u32;
     if(!count) {__imp__sub_82258BA0(ctx,base);return;}
     const unsigned levels=((word(base,resource+44)>>6)&15)+1;
-    auto seed=DarkRecomp::Native::previewCapturedTexture(metadata>>16,resource);
+    std::shared_ptr<const DarkRecomp::ColorImage> seed;
     // The original caller supplies the previously skipped prefix length.
     // A CPU-cache eviction must not discard the untouched resident tail.
-    if(!seed && count && count<levels)try {
-        auto tail=std::make_shared<DarkRecomp::ColorImage>();
-        if(!DarkRecomp::Native::decodeWorldTextureImage(base,resource,*tail,count))seed=std::move(tail);
-    } catch(...) {}
+    if (count < levels) try {
+#if defined(_WIN32)
+        seed = DarkRecomp::Native::previewUploadSeed(metadata >> 16, resource);
+#else
+        seed = DarkRecomp::Native::previewCapturedTexture(metadata >> 16, resource);
+#endif
+        if (!seed) {
+            auto tail = std::make_shared<DarkRecomp::ColorImage>();
+            if (!DarkRecomp::Native::decodeWorldTextureImage(base, resource, *tail, count))
+                seed = std::move(tail);
+        }
+    } catch (...) { /* Optional capture cannot prevent the original upload. */ }
     DarkRecomp::Native::TextureUpload upload(metadata>>16,levels,0,faces,std::move(seed),count);
     ScopedImageUpload scope(upload,faces);
     __imp__sub_82258BA0(ctx,base);

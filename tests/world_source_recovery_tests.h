@@ -98,6 +98,42 @@ static void testWorldSourceRecovery(Memory& memory,const StoredDraw& world,uint3
     capture("WModel_FXBlackHole",0,6);++passes;
     capture("GUIRGB2Grey",0,1);++passes;
 
+    // Two simultaneous cold misses for the same completed binding must
+    // retain just one generation, including after the next draw replaces it.
+    setup(false);
+    put16(base,attributes+8+2*2,0x781);
+    bind(2,objects[1]);
+    const auto shared = queue("XREngine_RadialBlurInvert",0,true);
+    require(shared->textureIds[1] == shared->textureIds[2] &&
+            shared->textureObjects[1] == shared->textureObjects[2] &&
+            shared->textures[1] && shared->textures[1]->pixels == expected[1],
+            "Missing aliased world mask fixture");
+    require(shared->textures[1] == shared->textures[2] &&
+            shared->textures[1] == previewCapturedTexture(0x781,objects[1]),
+            "Cold sampler aliases decoded the same texture twice in one draw");
+    bind(2,objects[2]);
+    const auto rebound = queue("XREngine_RadialBlurInvert",0,true);
+    require(rebound->textureIds[1] == rebound->textureIds[2] &&
+            rebound->textureObjects[1].object != rebound->textureObjects[2].object &&
+            rebound->textures[1] && rebound->textures[2] && rebound->textures[1] != rebound->textures[2] &&
+            rebound->textures[1]->pixels == expected[1] && rebound->textures[2]->pixels == expected[2] &&
+            shared->textures[1] != rebound->textures[1] && shared->textures[2]->pixels == expected[1],
+            "Rebinding the same ID shared different resources or changed an earlier draw");
+    auto changed = shared->textureObjects[1];
+    ++changed.firstMip;
+    require(changed != shared->textureObjects[1], "Recovery identity ignored the first resident mip");
+    changed = shared->textureObjects[1];
+    changed.storage ^= 0x1000;
+    require(changed != shared->textureObjects[1], "Recovery identity ignored a storage change");
+    setup(false);
+    put16(base,attributes+8+4*2,0x781);
+    bind(4,objects[1]);
+    const auto refraction = queue("VBOp_FP20_Water",0,true);
+    require((refraction->textureMask & (1u<<4)) && refraction->textures[1] &&
+            refraction->textureObjects[1] == refraction->textureObjects[4] && !refraction->textures[4],
+            "Recovered water normal leaked into the GPU refraction slot");
+    passes += 3;
+
     setup(false);
     auto voice=[&](bool cold) {return queue("XREngine_RadialBlurInvert",0,cold);};
     auto verifyVoice=[&](const auto& draw,uint16_t authoredMask) {

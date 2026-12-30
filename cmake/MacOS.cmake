@@ -84,6 +84,7 @@ target_compile_definitions(DarkRuntime PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN
 target_link_libraries(DarkRuntime PUBLIC DarkRecompPPC DarkMacPlatform DarkXmaRaw)
 
 include("${CMAKE_SOURCE_DIR}/cmake/RustMovement.cmake")
+include("${CMAKE_SOURCE_DIR}/cmake/RustRecompLauncher.cmake")
 
 set(DARK_MENU_TEXT_HEADER "${CMAKE_BINARY_DIR}/native_assets/native_menu_text.generated.h")
 set(DARK_MAC_ICON "${CMAKE_BINARY_DIR}/native_assets/darkrecomp.icns")

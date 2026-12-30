@@ -5,6 +5,7 @@
 #include "texture_mip_layout.h"
 #include "texture_linearize.h"
 #include "texture_demand_history.h"
+#include "texture_victims.h"
 #include "texture_pixel_decode.h"
 #include "texture_block_rows.h"
 #include "texture_pixel_storage.h"
@@ -34,6 +35,7 @@
 #include <deque>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -106,18 +108,16 @@ std::atomic<uint64_t> decodedBatches{}, decodedIndices{}, decodedAccepted{}, dec
 std::array<std::atomic<uint64_t>, 10> rejectionReasons{};
 std::mutex queueMutex;
 std::condition_variable frameConsumed,frameAvailable;
-bool frameBackpressure=false;
+bool frameBackpressure=false,paceWorldFrames=false,fullPacedSlots=false;
 bool streamLargeFrames=false,pendingFirst=true;
 std::atomic<int> frameMotionBlur{-1};
-// A live frame may contain many lighting passes. Bound the in-flight batch,
-// not the logical frame: the producer and consumer own one batch each and up
-// to readyPartDepth published batches wait between them, so momentary
-// differences in part cost do not stall either thread. Constants/commands are
-// bounded by 512 entries; immutable world buffers and images have independent
-// byte limits and are charged once.
-constexpr size_t livePartCommands=512,worldGeometryByteLimit=64*1024*1024;
-constexpr size_t readyPartDepth=previewReadyPartDepth;
-constexpr size_t worldImageByteLimit=256*1024*1024;
+// The producer and consumer each own one batch. Published batches in the
+// queue have separate resource limits. Charge shared geometry and images
+// once per batch, even when several lighting passes use the same data.
+constexpr size_t livePartCommands=512,readyPartDepth=previewReadyPartDepth;
+constexpr size_t worldGeometryByteLimit=64*1024*1024,worldImageByteLimit=256*1024*1024;
+constexpr size_t worldVertexLimit=4*1024*1024,guiVertexLimit=262144;
+constexpr size_t videoByteLimit=32*1024*1024,guiColorByteLimit=64*1024*1024;
 std::unordered_map<uint32_t, std::shared_ptr<const AlphaImage>> textures;
 std::unordered_map<uint32_t, std::shared_ptr<const ColorImage>> alphaColors;
 struct CachedColor {
@@ -125,12 +125,24 @@ struct CachedColor {
     uint64_t used = 0;
     uint32_t resource = 0, pinEpoch = 0;
     TextureReuse<uint64_t> reuse;
+    std::weak_ptr<const ColorImage> decoded;
+    // A 2D draw can need CPU pixels. Share that
+    // conversion while its consumer is alive, without pinning a second cache.
+    std::shared_ptr<const ColorImage> rgba() {
+        if(!image->blocksOnly)return image;
+        if(auto existing=decoded.lock())return existing;
+        auto result=std::make_shared<ColorImage>();
+        if(!expandWorldImage(*image,*result))return {};
+        decoded=result;
+        return result;
+    }
     void hit(uint64_t serial) noexcept {
         used = serial;
         reuse.hit(frames.load(std::memory_order_relaxed) + 1);
     }
 };
 std::unordered_map<uint32_t, CachedColor> colorTextures;
+TextureVictims colorVictims;
 TextureDemandHistory colorDemandHistory;
 // NATIVE_LAYER: per-ID generation of colorTextures entries (guarded by queueMutex). An insert,
 // replacement or erase of an ID advances only that ID's generation; other entries' node pointers
@@ -156,6 +168,14 @@ size_t colorBudget = 256 * 1024 * 1024;
 bool colorBudgetReported = false;
 size_t colorBytes = 0, pendingColorBytes = 0;
 uint64_t colorUse = 0;
+// Called under queueMutex after removing any old generation of this ID.
+void admitColorImage(uint32_t id, CachedColor color) {
+    auto& entry = colorTextures[id];
+    entry = std::move(color);
+    colorBytes += entry.image->bytes();
+    bumpColorId(id);
+    colorVictims.admitted(id, entry, frames.load(std::memory_order_relaxed) + 1);
+}
 // Called with queueMutex held. Ordinary textures can be reconstructed from
 // resident guest pixels after eviction; verified GUI prompts also carry the
 // selected original button name, which a pixel-only decode cannot recover.
@@ -166,15 +186,8 @@ bool makeColorCacheRoom(size_t bytes) {
     // A traversal just beyond the budget can otherwise evict its entire
     // working set, in the same order, on every frame. Prefer recent cache
     // hits over a one-time admission. A budget shrink still trims oldest first.
-    const auto evictionKey = [frame,bytes](const CachedColor& candidate) {
-        return std::pair{bytes ? candidate.reuse.priority(frame) : 0u, candidate.used};
-    };
     while (colorBytes > colorBudget - bytes) {
-        auto oldest = colorTextures.end();
-        for (auto it = colorTextures.begin(); it != colorTextures.end(); ++it) {
-            if (it->second.image->promptOrigin) continue;
-            if (oldest == colorTextures.end() || evictionKey(it->second) < evictionKey(oldest->second)) oldest = it;
-        }
+        const auto oldest = colorVictims.oldest(colorTextures, frame, bytes != 0);
         // Keep the cache bounded even if retained prompts fill its budget.
         if (oldest == colorTextures.end()) return false;
         colorBytes -= oldest->second.image->bytes();
@@ -202,7 +215,11 @@ void returnRecycledFrameLocked(std::vector<SimpleMesh>&& frame) {
     if (smallest != recycledFrames.end() && frame.capacity() > smallest->capacity())
         frame.swap(*smallest);
 }
-struct ReadyPreviewPart { std::vector<SimpleMesh> commands; PreviewFramePart part; };
+struct ReadyPreviewPart {
+    std::vector<SimpleMesh> commands;
+    PreviewFramePart part;
+    unsigned units=2;
+};
 std::deque<ReadyPreviewPart> readyParts; // published, not yet taken; frameReady == !empty()
 std::atomic<uint64_t> frameBufferReuses{};
 bool frameReady = false;
@@ -269,6 +286,7 @@ const int recordRepeatMode = [] {
     return value && *value == '0' ? 0 : value && *value == '2' ? 2 : 1;
 }();
 uint64_t pendingPartSerial=1; // queueMutex: the part `pending` is building.
+uint64_t firstPartSerial=1;   // first part of the same logical frame
 // The world draw queueCapturedWorldLocked just queued, if later draws may
 // repeat it: where it sits in `pending`, valid while that part is pending.
 struct QueuedWorld {
@@ -311,7 +329,7 @@ std::atomic<uint64_t> worldVertexBudgetDrops{},worldCommandBudgetDrops{};
 std::atomic<uint64_t> worldImageBudgetDrops{},streamedParts{};
 struct QueueFrameCounts {
     size_t worldDraws=0, commandDrops=0, vertexDrops=0, clearDrops=0, resolveDrops=0, guiDrops=0;
-    size_t commands=0,parts=0,imageDrops=0;
+    size_t commands=0,parts=0,imageDrops=0,intermediateUnits=0;
     std::array<size_t,5> passes{};
 };
 QueueFrameCounts pendingCounts;
@@ -353,7 +371,7 @@ Detail::PreviewProducerBoundary previewTimelineBoundary() noexcept {
 }
 std::atomic<size_t> queueHighWater{0}, oversizedFrames{0};
 unsigned queueFrameReports=0;
-void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last);
+uint64_t publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last);
 bool liveStreaming() {return frameBackpressure && streamLargeFrames;}
 bool reservePreviewCommand(std::unique_lock<std::mutex>& lock) {
     if(liveStreaming() && pending.size()>=livePartCommands)publishPreviewPart(lock,false);
@@ -760,7 +778,7 @@ static void allocateBlockOutput(ColorImage& image, uint32_t width, uint32_t heig
     else image.pixels.resize(bytes);
 }
 
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool reuseStorage);
+static const char* decodeColorBlocks(std::span<const uint8_t> blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& decoded,bool reuseStorage);
 const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) {
     uint8_t header[48], stream[16];
     if (!copyRenderMemory(base, image, header, sizeof(header))) return "unreadable color CImage";
@@ -770,12 +788,12 @@ const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) 
     // Other streams and linear color layouts require separate reconstruction.
     if (u32(header) != 0x82097610 || u32(header + 28) != 4 || u32(header + 32) != 0x800 ||
         (flags & 0x15200) != 0x5000) return "unsupported color image layout";
-    if (!width || !height || width > 2048 || height > 2048) return "invalid color image dimensions";
     const uint32_t allocation = u32(header + 8), storage = u32(header + 12);
     if (storage < 16 || !copyRenderMemory(base, allocation, stream, sizeof(stream))) return "unreadable block header";
     auto le32 = [](const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 |
                                            uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
     const uint32_t codec = le32(stream), length = le32(stream + 4), offset = le32(stream + 12);
+    if (!validAuthoredColorExtent(width, height, codec == 0)) return "invalid color image dimensions";
     // Only observed non-premultiplied codecs are accepted. Original switch
     // maps 0 to DXT1 (8-byte blocks), 1/2 to DXT3, and 3/4 to DXT5.
     if (codec != 0 && codec != 4) return "unsupported block codec";
@@ -786,28 +804,55 @@ const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) 
         uint64_t(allocation) + offset + length > 0x100000000ull) return "invalid compressed image extent";
     std::vector<uint8_t> blocks(length);
     if (!copyRenderMemory(base, allocation + offset, blocks.data(), blocks.size())) return "unreadable compressed pixels";
-    return decodeColorBlocks(blocks,width,height,codec,result,false);
+    ColorImage decoded;
+    if(const auto error=decodeColorBlocks(blocks,width,height,codec,decoded,false))return error;
+    // Retain the exact pre-swap stream for the upload's completion checks.
+    // Never infer a compressed representation from decoded RGBA pixels.
+    if(captureOriginalBC())try {
+        OriginalBCTextureBuilder original;
+        original.texture.format=codec==0?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
+        original.texture.width=width;original.texture.height=height;
+        original.texture.levels.resize(1);
+        if(original.append(0,blocks))decoded.originalBC.value=original.finish();
+    } catch(...) { /* Optional storage. The RGBA decode is complete. */ }
+    result=std::move(decoded);
+    return nullptr;
 }
-static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& result,bool reuseStorage) {
+// All callers own a private destination and publish it only after success.
+// Its pixel buffer can hold scratch data. A complete decode overwrites it.
+static const char* decodeColorBlocks(std::span<const uint8_t> blocks,uint32_t width,uint32_t height,uint32_t codec,ColorImage& decoded,bool reuseStorage) {
     const uint32_t blockSize=codec==0?8:16,blocksX=(width+3)/4,blocksY=(height+3)/4;
     if((codec!=0 && codec!=4) || blocks.size()!=uint64_t(blocksX)*blocksY*blockSize)return "invalid block image size";
     auto le32=[](const uint8_t* p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;};
-    ColorImage decoded;
     decoded.width = width; decoded.height = height; decoded.sourceCodec = codec;
     allocateBlockOutput(decoded, width, height, reuseStorage);
-    const bool fastRows=width && !(width%4) && !(height%4) && TextureBlockRows::supported();
+    const bool vectorRows=width>=4 && height>=4 && TextureBlockRows::supported();
+    const bool fastRows=vectorRows && !(width%4) && !(height%4);
     // BC1/BC3 bit layout and interpolation follow the Direct3D block-compression contract:
     // https://learn.microsoft.com/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources-block-compression
     // Decode before the original uploader's temporary byte swap. Cropping only
     // unused edge texels preserves the original non-multiple-of-four dimensions.
     if(!parallelSceneRange(size_t(blocksX)*blocksY,1024,[&](size_t first,size_t end) {
+    const auto expand=[&](const uint8_t* in,size_t begin,size_t stop,uint8_t* out) {
+        if(codec==4) TextureBlockRows::expand<true>(in,width,begin,stop,out);
+        else TextureBlockRows::expand<false>(in,width,begin,stop,out);
+    };
     if(fastRows) {
-        if(codec==4) TextureBlockRows::expand<true>(blocks.data(),width,first,end,decoded.pixels.data());
-        else TextureBlockRows::expand<false>(blocks.data(),width,first,end,decoded.pixels.data());
+        expand(blocks.data(),first,end,decoded.pixels.data());
         return true;
     }
     for(size_t blockIndex=first;blockIndex<end;++blockIndex) {
         const auto by=uint32_t(blockIndex/blocksX),bx=uint32_t(blockIndex%blocksX);
+        if(vectorRows && by<height/4 && bx<width/4) {
+            // A cropped row has ceil(width/4) source blocks but only
+            // floor(width/4) full blocks. Keep the true destination pitch
+            // and stop at either the clipped edge or this worker's boundary.
+            const size_t row=blockIndex-bx;
+            const size_t stop=(std::min)(end-row,size_t(width/4));
+            expand(blocks.data()+row*blockSize,bx,stop,decoded.pixels.data()+size_t(by)*16*width);
+            blockIndex=row+stop-1;
+            continue;
+        }
         const uint8_t* block = blocks.data() + (size_t(by) * blocksX + bx) * blockSize;
         const uint8_t* color = block + (codec == 4 ? 8 : 0);
         const uint16_t c0 = uint16_t(color[0]) | uint16_t(color[1]) << 8;
@@ -855,27 +900,178 @@ static const char* decodeColorBlocks(const std::vector<uint8_t>& blocks,uint32_t
     }
     return true;
     }))return "block image decode failed";
-    result = std::move(decoded);
     return nullptr;
 }
 
-const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& result,unsigned firstMip) {
+std::shared_ptr<const ColorImage> compactWorldImage(std::shared_ptr<const ColorImage> image) {
+    if(!image || !image->originalBC.value || !image->valid())return image;
+    const auto* blocks=image->nativeBlocks();
+    if(!blocks || blocks->bytes()>=image->bytes())return image;
+    // Do not mutate the published image. A previous frame, a mod or an
+    // incremental upload can still own its complete RGBA generation.
+    auto packed=std::make_shared<ColorImage>();
+    packed->width=image->width;packed->height=image->height;
+    packed->faces=image->faces;packed->sourceCodec=image->sourceCodec;
+    packed->authoredMips=true;packed->blocksOnly=true;
+    packed->mips.resize(image->mips.size());
+    packed->originalBC.value=image->originalBC.value;
+    return packed;
+}
+
+bool expandWorldMip(const ColorImage& source, unsigned mip, std::vector<uint8_t>& rgba,
+                    uint64_t available) {
+    if (!source.blocksOnly || !source.worldValid() || mip > source.mips.size()) return false;
+    const auto& blocks = *source.originalBC.value;
+    const auto width = (std::max)(1u, source.width >> mip);
+    const auto height = (std::max)(1u, source.height >> mip);
+    const auto level = std::span<const uint8_t>(blocks.levels[mip]);
+    const auto bytes = blocks.levelFaceBytes(mip);
+    const uint64_t faceBytes = uint64_t(width) * height * 4;
+    if (faceBytes * (source.faces + (source.faces > 1)) > available) return false;
+    std::vector<uint8_t> pixels;
+    if (source.faces > 1) pixels.reserve(size_t(faceBytes * source.faces));
+    for (unsigned face = 0; face < source.faces; ++face) {
+        ColorImage part;
+        if (decodeColorBlocks(level.subspan(face * bytes, bytes), width, height, source.sourceCodec,
+                              part, false)) return false;
+        if (source.faces == 1) pixels = std::move(part.pixels);
+        else pixels.insert(pixels.end(), part.pixels.begin(), part.pixels.end());
+    }
+    rgba = std::move(pixels);
+    return true;
+}
+
+bool expandWorldImage(const ColorImage& source,ColorImage& rgba) {
+    if(!source.blocksOnly || !source.worldValid())return false;
+    const auto& blocks=*source.originalBC.value;
+    ColorImage result;
+    result.width=source.width;result.height=source.height;
+    result.faces=source.faces;result.sourceCodec=source.sourceCodec;
+    result.authoredMips=true;result.mips.resize(source.mips.size());
+    for(unsigned mip=0;mip<blocks.levels.size();++mip) {
+        auto& pixels=mip?result.mips[mip-1]:result.pixels;
+        if (!expandWorldMip(source, mip, pixels, UINT64_MAX)) return false;
+    }
+    result.originalBC.value=source.originalBC.value;
+    if(!result.valid())return false;
+    rgba=std::move(result);
+    return true;
+}
+
+static const char* readWorldTextureFace(uint8_t* base,const TextureMipLayout& layout,unsigned face,
+                                        bool tiled,unsigned endian,std::span<uint8_t> linear) {
+    const unsigned bw=layout.blocksWide,bh=layout.blocksHigh,bytes=layout.bytesPerBlock;
+    if(face>=layout.faces || uint64_t(layout.faceStrideBytes)*layout.faces>32*1024*1024 ||
+       uint64_t(bw)*bh*bytes!=linear.size())return "streamed texture extent mismatch";
+    // Fast path: copy the whole face once (single SEH guard) and swizzle
+    // from that snapshot without further kernel transitions. Padding gaps
+    // can be uncommitted in sparse suballocations; on failure fall back
+    // to per-block reads that touch only addressed blocks.
+    const uint64_t faceBase=uint64_t(layout.allocationAddress)+layout.surfaceOffsetBytes+
+        uint64_t(face)*layout.faceStrideBytes;
+    std::vector<uint8_t> faceSnapshot;
+    // A successful snapshot overwrites every byte. Reuse the existing
+    // bounded free list so large faces avoid allocating fresh pages per mip.
+    struct ReturnSnapshot {
+        std::vector<uint8_t>& bytes;
+        ~ReturnSnapshot() { TexturePixelStorage::retire(bytes); }
+    } release{faceSnapshot};
+    bool haveSnapshot=false;
+    if(layout.faceStrideBytes && layout.faceStrideBytes<=8*1024*1024 &&
+       faceBase+layout.faceStrideBytes<=0x100000000ull) {
+        TexturePixelStorage::acquire(layout.faceStrideBytes,faceSnapshot);
+        if(copyRenderMemory(base,uint32_t(faceBase),faceSnapshot.data(),faceSnapshot.size()))
+            haveSnapshot=true;
+        else
+            faceSnapshot.clear();
+    }
+    auto readSpan=[&](uint32_t alignedOffset,unsigned span,uint8_t* output)->bool {
+        if(uint64_t(alignedOffset)+span>layout.faceStrideBytes || faceBase+alignedOffset+span>0x100000000ull)return false;
+        if(haveSnapshot) {
+            std::memcpy(output,faceSnapshot.data()+alignedOffset,span);
+            return true;
+        }
+        return copyRenderMemory(base,uint32_t(faceBase+alignedOffset),output,span);
+    };
+    const bool transferred=haveSnapshot && linearizeTextureSnapshot(layout,tiled,endian,
+        faceSnapshot.data(),faceSnapshot.size(),linear.data(),linear.size());
+    if (!transferred) for(unsigned y=0;y<bh;++y)for(unsigned x=0;x<bw;++x) {
+        const unsigned sx=x+layout.originBlockX,sy=y+layout.originBlockY;
+        const uint32_t offset=tiled?worldTextureTiledOffset(sx,sy,layout.pitchBlocks,bytes):
+            sy*layout.rowPitchBytes+sx*bytes;
+        if(uint64_t(offset)+bytes>layout.faceStrideBytes)return "texture block escaped face allocation";
+        // Read only addressed blocks. Original suballocation can leave
+        // gaps in padded faces; accessibility of a neighboring page is
+        // not evidence that its padding belongs to this texture.
+        const unsigned swap=endian==1?1:endian==2?3:endian==3?2:0;
+        const unsigned span=(std::max)(bytes,1u<<std::bit_width(swap));
+        const unsigned alignedOffset=offset&~(span-1);
+        uint8_t input[16]{};
+        if(!readSpan(alignedOffset,span,input))
+            return "unreadable streamed texture pixels";
+        for(unsigned lane=0;lane<bytes;++lane) {
+            const unsigned swapped=(offset+lane)^swap;
+            if(swapped>=layout.faceStrideBytes)return "endian-swapped byte escaped texture extent";
+            linear[(size_t(y)*bw+x)*bytes+lane]=input[swapped-alignedOffset];
+        }
+    }
+    return nullptr;
+}
+
+static const char* decodeTextureResource(uint8_t* base,uint32_t object,ColorImage& result,
+                                         unsigned firstMip,bool worldOnly) {
     uint8_t header[64]{};
     if(!copyRenderMemory(base,object,header,sizeof(header)))return "unreadable texture resource";
     uint32_t fetch[6]{};for(unsigned i=0;i<6;++i)fetch[i]=u32(header+28+i*4);
     const uint32_t baseWidth=(fetch[2]&8191)+1,baseHeight=((fetch[2]>>13)&8191)+1;
-    if(baseWidth>2048 || baseHeight>2048)return "unsupported streamed texture dimensions";
     const uint32_t format=fetch[1]&63,endian=(fetch[1]>>6)&3,swizzle=fetch[3];
+    if(!validAuthoredColorExtent(baseWidth,baseHeight,format==18 && ((fetch[5]>>9)&3)==1))
+        return "unsupported streamed texture dimensions";
     const std::array<unsigned,4> selectors{
         (swizzle>>1)&7, (swizzle>>4)&7, (swizzle>>7)&7, (swizzle>>10)&7};
     for (unsigned selector : selectors)
         if (selector >= 6) return "unsupported texture component selector";
-    const bool remapChannels = selectors != std::array<unsigned,4>{0,1,2,3};
+    const bool bc5LumaAlpha = format==49 && selectors==std::array<unsigned,4>{0,0,0,1};
+    const bool remapChannels = !bc5LumaAlpha && selectors != std::array<unsigned,4>{0,1,2,3};
     const bool compressed=format==18 || format==20 || format==49,tiled=(fetch[0]&0x80000000u)!=0;
     const unsigned lastMip=(std::min)((fetch[4]>>6)&15,unsigned(std::bit_width((std::max)(baseWidth,baseHeight)))-1u);
     if(firstMip>lastMip)return "resident mip range exceeds resource";
     ColorImage image;image.width=baseWidth;image.height=baseHeight;image.authoredMips=true;
     image.firstMip=firstMip;image.mips.resize(lastMip);
+    std::optional<OriginalBCTextureBuilder> original;
+    if(captureOriginalBC() && (format==18 || format==20) && !remapChannels)try {
+        original.emplace();
+        original->texture.format=format==18?OriginalBCFormat::bc1:OriginalBCFormat::bc3;
+        original->texture.width=baseWidth;original->texture.height=baseHeight;
+        original->texture.faces=((fetch[5]>>9)&3)==3?6:1;
+        original->texture.firstMip=firstMip;original->texture.levels.resize(lastMip+1);
+    } catch(...) {original.reset();}
+    if(worldOnly && original && !firstMip && !(baseWidth&3) && !(baseHeight&3)) {
+        // A recovered world texture has no CPU consumer yet. Keep the original
+        // blocks instead of decoding and immediately discarding all pixels.
+        TextureMipLayout layout{};
+        const char* error=nullptr;
+        const auto faces=original->texture.faces;
+        image.originalBC.value=original->fill([&](unsigned mip,unsigned face,std::span<uint8_t> output) {
+            if(!face) {
+                error=getTextureMipLayout(fetch,0,mip,layout);
+                if(!error && layout.faces!=faces)error="streamed texture face count mismatch";
+                if(error)return false;
+            }
+            error=readWorldTextureFace(base,layout,face,tiled,endian,output);
+            return !error;
+        });
+        if(error)return error;
+        if(image.originalBC.value) {
+            image.faces=faces;image.sourceCodec=format==18?0:4;image.blocksOnly=true;
+            if(!image.worldValid())return "incomplete original texture";
+            result=std::move(image);
+            return nullptr;
+        }
+        // Reservation or allocation failed before any reads. Use the original
+        // decoding path without charging the optional block budget again.
+        original.reset();
+    }
     for(unsigned mip=firstMip;mip<=lastMip;++mip) {
         TextureMipLayout layout;
         if(const auto error=getTextureMipLayout(fetch,0,mip,layout))return error;
@@ -883,57 +1079,21 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
         const unsigned bw=layout.blocksWide,bh=layout.blocksHigh,bytes=layout.bytesPerBlock;
         const uint64_t sourceBytes=uint64_t(layout.faceStrideBytes)*faces;
         if(sourceBytes>32*1024*1024)return "streamed texture extent overflow";
-        std::vector<uint8_t> linear(size_t(bw)*bh*bytes);
+        // The next mip's RGBA buffer can double as input for this level.
+        // The decoder consumes the blocks before touching the next output.
+        const size_t blockBytes = size_t(bw)*bh*bytes;
+        const size_t nextBytes = size_t((std::max)(1u,width/2)) * (std::max)(1u,height/2) * 4;
+        const bool reuseNext = compressed && faces == 1 && mip < lastMip && blockBytes <= nextBytes;
+        std::vector<uint8_t> scratch;
+        auto& storage = reuseNext ? image.mips[mip] : scratch;
+        storage.resize(reuseNext ? nextBytes : blockBytes);
+        std::span<uint8_t> linear(storage.data(),blockBytes);
         std::vector<uint8_t> combined;
         if (faces > 1) combined.reserve(size_t(width)*height*4*faces);
         for(unsigned face=0;face<faces;++face) {
-            // Fast path: copy the whole face once (single SEH guard) and swizzle
-            // from that snapshot without further kernel transitions. Padding gaps
-            // can be uncommitted in sparse suballocations; on failure fall back
-            // to per-block reads that touch only addressed blocks.
-            const uint64_t faceBase=uint64_t(layout.allocationAddress)+layout.surfaceOffsetBytes+
-                uint64_t(face)*layout.faceStrideBytes;
-            std::vector<uint8_t> faceSnapshot;
-            bool haveSnapshot=false;
-            if(layout.faceStrideBytes && layout.faceStrideBytes<=8*1024*1024 &&
-               faceBase+layout.faceStrideBytes<=0x100000000ull) {
-                faceSnapshot.resize(layout.faceStrideBytes);
-                if(copyRenderMemory(base,uint32_t(faceBase),faceSnapshot.data(),faceSnapshot.size()))
-                    haveSnapshot=true;
-                else
-                    faceSnapshot.clear();
-            }
-            auto readSpan=[&](uint32_t alignedOffset,unsigned span,uint8_t* output)->bool {
-                if(uint64_t(alignedOffset)+span>layout.faceStrideBytes) return false;
-                if(haveSnapshot) {
-                    std::memcpy(output,faceSnapshot.data()+alignedOffset,span);
-                    return true;
-                }
-                return copyRenderMemory(base,uint32_t(faceBase+alignedOffset),output,span);
-            };
-            const bool transferred=haveSnapshot && linearizeTextureSnapshot(layout,tiled,endian,
-                faceSnapshot.data(),faceSnapshot.size(),linear.data(),linear.size());
-            if (!transferred) for(unsigned y=0;y<bh;++y)for(unsigned x=0;x<bw;++x) {
-                const unsigned sx=x+layout.originBlockX,sy=y+layout.originBlockY;
-                const uint32_t offset=tiled?worldTextureTiledOffset(sx,sy,layout.pitchBlocks,bytes):
-                    sy*layout.rowPitchBytes+sx*bytes;
-                if(uint64_t(offset)+bytes>layout.faceStrideBytes)return "texture block escaped face allocation";
-                // Read only addressed blocks. Original suballocation can leave
-                // gaps in padded faces; accessibility of a neighboring page is
-                // not evidence that its padding belongs to this texture.
-                const unsigned swap=endian==1?1:endian==2?3:endian==3?2:0;
-                const unsigned span=(std::max)(bytes,1u<<std::bit_width(swap));
-                const unsigned alignedOffset=offset&~(span-1);
-                uint8_t input[16]{};
-                if(!readSpan(alignedOffset,span,input))
-                    return "unreadable streamed texture pixels";
-                for(unsigned lane=0;lane<bytes;++lane) {
-                    const unsigned swapped=(offset+lane)^swap;
-                    if(swapped>=layout.faceStrideBytes)return "endian-swapped byte escaped texture extent";
-                    linear[(size_t(y)*bw+x)*bytes+lane]=input[swapped-alignedOffset];
-                }
-            }
+            if(const auto error=readWorldTextureFace(base,layout,face,tiled,endian,linear))return error;
             ColorImage decoded;
+            if (mip && faces == 1) decoded.pixels.swap(image.mips[mip-1]);
             if(format==2) {
                 decoded.width=width;decoded.height=height;decoded.sourceCodec=2;decoded.pixels.resize(size_t(width)*height*4);
                 for(size_t i=0;i<linear.size();++i) {decoded.pixels[i*4]=linear[i];decoded.pixels[i*4+3]=255;}
@@ -952,13 +1112,16 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
             } else if(format==49) {
                 decoded.width=width;decoded.height=height;decoded.sourceCodec=49;
                 allocateBlockOutput(decoded, width, height, mip==0 && faces==1);
-                decodeBc5Rgba(linear.data(), decoded.pixels.data(), width, height);
+                if(bc5LumaAlpha)decodeBc5LumaAlpha(linear.data(), decoded.pixels.data(), width, height);
+                else decodeBc5Rgba(linear.data(), decoded.pixels.data(), width, height);
             } else if(compressed) {
+                // The same untiled, endian-correct bytes feed both decoders.
+                if(original && !original->append(mip,linear))original.reset();
                 if(const auto error=decodeColorBlocks(linear,width,height,format==18?0:4,decoded,mip==0 && faces==1))return error;
             } else {
                 decoded.width=width;decoded.height=height;decoded.sourceCodec=format;
-                if (face+1==faces) decoded.pixels=std::move(linear);
-                else decoded.pixels=linear;
+                if (face+1==faces) decoded.pixels=std::move(scratch);
+                else decoded.pixels=scratch;
             }
             // The original resource's component selectors include constants0/1.
             if (remapChannels) {
@@ -977,7 +1140,15 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
         image.faces=faces;
         if(!mip)image.pixels=std::move(combined);else image.mips[mip-1]=std::move(combined);
     }
+    if(original)image.originalBC.value=original->finish();
     result=std::move(image);return nullptr;
+}
+
+const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& result,unsigned firstMip) {
+    return decodeTextureResource(base,object,result,firstMip,false);
+}
+const char* recoverWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& result,unsigned firstMip) {
+    return decodeTextureResource(base,object,result,firstMip,true);
 }
 
 const char* decodeVideoFrame(uint8_t* base, uint32_t frame, VideoFrame& result) {
@@ -1052,10 +1223,17 @@ void previewPrepareTexture(uint32_t id) {
         colorBytes -= it->second.image->bytes(); bumpColorId(it->first);colorTextures.erase(it);
     }
 }
+std::shared_ptr<const ColorImage> previewUploadSeed(uint32_t id, uint32_t resource) {
+    // Hold only the immutable generation. The guest may replace the top
+    // levels, so expanding the entire chain here wastes work under the lock.
+    std::lock_guard lock(queueMutex);
+    const auto it = colorTextures.find(id);
+    return it != colorTextures.end() && it->second.resource == resource ? it->second.image : nullptr;
+}
 std::shared_ptr<const ColorImage> previewCapturedTexture(uint32_t id,uint32_t resource) {
     std::lock_guard lock(queueMutex);
     const auto it=colorTextures.find(id);
-    return it!=colorTextures.end() && it->second.resource==resource?it->second.image:nullptr;
+    return it!=colorTextures.end() && it->second.resource==resource?it->second.rgba():nullptr;
 }
 void previewTouchTextureGeneration(uint32_t id) {
     if (!active || !id) return;
@@ -1064,11 +1242,13 @@ void previewTouchTextureGeneration(uint32_t id) {
 }
 void previewPublishTexture(uint32_t id,uint32_t resource,std::shared_ptr<const ColorImage> image) {
     if(!active || !id || !resource || !image || !image->valid())return;
+    image=compactWorldImage(std::move(image));
     std::lock_guard lock(queueMutex);
     if(image->bytes()>colorBudget)return;
     if(auto it=colorTextures.find(id);it!=colorTextures.end()) {colorBytes-=it->second.image->bytes();bumpColorId(it->first);colorTextures.erase(it);}
     if (!makeColorCacheRoom(image->bytes())) return;
-    colorBytes+=image->bytes();colorTextures[id]={image,++colorUse,resource};bumpColorId(id);++colorImages;
+    admitColorImage(id, {image, ++colorUse, resource});
+    ++colorImages;
     if(image->authoredMips && !image->firstMip) {
         if(texturePreloads.size()==texturePreloadLimit) {
             texturePreloads.pop_front();++texturePreloadCounts.overflow;
@@ -1183,7 +1363,8 @@ void previewObserveImage(uint8_t* base, uint32_t address, uint32_t id, uint32_t 
             colorBytes -= it->second.image->bytes(); bumpColorId(it->first);colorTextures.erase(it);
         }
         if (!makeColorCacheRoom(color->bytes())) { ++rejectedImages; return; }
-        colorBytes += color->bytes(); colorTextures[id] = {color, ++colorUse};bumpColorId(id); ++colorImages;
+        admitColorImage(id, {color, ++colorUse});
+        ++colorImages;
         if (TextureUploadTraceEnabled())
             std::printf("[EnginePreview] Copied original color texture id=%u size=%ux%u codec=%u\n",
                         id, color->width, color->height, color->sourceCodec);
@@ -1204,10 +1385,14 @@ std::shared_ptr<const AlphaImage> previewAlphaImageForSubtitleFont(uint32_t id) 
     } catch (...) { return {}; }
 }
 std::shared_ptr<const ColorImage> previewColorImageForSubtitleFont(uint32_t id) noexcept {
+    return previewColorImageForSubtitleFont(id,nullptr);
+}
+std::shared_ptr<const ColorImage> previewColorImageForSubtitleFont(uint32_t id,const ColorImage* generation) noexcept {
     try {
         std::lock_guard lock(queueMutex);
         const auto found = colorTextures.find(id);
-        return found == colorTextures.end() ? nullptr : found->second.image;
+        if(found==colorTextures.end() || (generation && found->second.image.get()!=generation))return {};
+        return found->second.rgba();
     } catch (...) { return {}; }
 }
 const char* decodeUploadImage(uint8_t* base,uint32_t address,uint32_t pixels,ColorImage& result) {
@@ -1263,24 +1448,8 @@ const char* decodeUploadImage(uint8_t* base,uint32_t address,uint32_t pixels,Col
             const size_t i=size_t(y)*width+x;image.pixels[i*4]=image.pixels[i*4+1]=image.pixels[i*4+2]=input[size_t(y)*pitch+x];image.pixels[i*4+3]=255;
         }
     } else {
-        auto block=[](const uint8_t* p,std::array<uint8_t,16>& values) {
-            uint8_t table[8]{p[0],p[1]};
-            if (p[0]>p[1]) for (unsigned k=1;k<=6;++k) table[k+1]=uint8_t(((7-k)*p[0]+k*p[1])/7);
-            else {for (unsigned k=1;k<=4;++k)table[k+1]=uint8_t(((5-k)*p[0]+k*p[1])/5);table[6]=0;table[7]=255;}
-            uint64_t indices=0;for(unsigned k=0;k<6;++k)indices|=uint64_t(p[k+2])<<(8*k);
-            for(unsigned k=0;k<16;++k)values[k]=table[(indices>>(3*k))&7];
-        };
-        const unsigned blocksX=(width+3)/4;
-        for (unsigned by=0;by<(height+3)/4;++by) for(unsigned bx=0;bx<blocksX;++bx) {
-            const auto* p=input.data()+(size_t(by)*blocksX+bx)*16;
-            std::array<uint8_t,16> luma{},alpha{};block(p,luma);block(p+8,alpha);
-            // Original82257450 chooses0x08000171: DXN/BC5 with component
-            // selectors0,0,0,1 (bits18,21,24,27). Match its L,L,L,A view.
-            for(unsigned y=0;y<4;++y)for(unsigned x=0;x<4;++x)if(bx*4+x<width && by*4+y<height) {
-                auto* out=image.pixels.data()+(size_t(by*4+y)*width+bx*4+x)*4;const auto k=y*4+x;
-                out[0]=out[1]=out[2]=luma[k];out[3]=alpha[k];
-            }
-        }
+        // Original 82257450 selects DXN 0x08000171 with the L,L,L,A view.
+        decodeBc5LumaAlpha(input.data(),image.pixels.data(),width,height);
     }
     result=std::move(image);return nullptr;
 }
@@ -1345,7 +1514,7 @@ static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles)
             if (textMaterial && it != textures.end()) texture = it->second;
             auto color = colorTextures.find(u16(attributes + 8));
             if (!texture && color != colorTextures.end() && color->second.image->faces==1) {
-                colorTexture = color->second.image; color->second.hit(++colorUse);
+                colorTexture = color->second.rgba(); color->second.hit(++colorUse);
             }
         }
     }
@@ -1380,12 +1549,12 @@ static bool submitTriangles(uint8_t* base, uint32_t indices, uint32_t triangles)
         [&](const auto& queued) { return queued.colorTexture == colorTexture; }) ? colorTexture->bytes() : 0;
     // World commands must not exhaust the separate UI draw allowance.
     if(liveStreaming() && !pending.empty() && (pending.size()>=livePartCommands ||
-       pendingVertices+mesh.vertices.size()>262144 || pendingVideoBytes+videoBytes>32*1024*1024 ||
-       pendingColorBytes+newColorBytes>64*1024*1024)) {
+       pendingVertices+mesh.vertices.size()>guiVertexLimit || pendingVideoBytes+videoBytes>videoByteLimit ||
+       pendingColorBytes+newColorBytes>guiColorByteLimit)) {
         publishPreviewPart(lock,false);newColorBytes=colorTexture?colorTexture->bytes():0;
     }
-    if ((!liveStreaming() && pendingGuiDraws >= 512) || !reservePreviewCommand(lock) || pendingVertices + mesh.vertices.size() > 262144 ||
-        pendingVideoBytes + videoBytes > 32 * 1024 * 1024 || pendingColorBytes + newColorBytes > 64 * 1024 * 1024) {
+    if ((!liveStreaming() && pendingGuiDraws >= 512) || !reservePreviewCommand(lock) || pendingVertices + mesh.vertices.size() > guiVertexLimit ||
+        pendingVideoBytes + videoBytes > videoByteLimit || pendingColorBytes + newColorBytes > guiColorByteLimit) {
         ++pendingCounts.guiDrops;return reject(9);
     }
     pendingVideoBytes += videoBytes;
@@ -1938,12 +2107,12 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
             publishPreviewPart(lock,false);
         };
         bool geometryMeasured = false;
-        if(streaming || pendingWorldVertices+maxAddVertices>4*1024*1024 ||
+        if(streaming || pendingWorldVertices+maxAddVertices>worldVertexLimit ||
            pendingGeometryBytes+maxAddBytes>worldGeometryByteLimit) {
             measureGeometry();
             geometryMeasured = true;
             if(streaming && !pending.empty() && (pending.size()>=livePartCommands ||
-               pendingWorldVertices+additionalVertices>4*1024*1024 ||
+               pendingWorldVertices+additionalVertices>worldVertexLimit ||
                pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)) {
                 publishPart();measureGeometry();
             }
@@ -1951,7 +2120,7 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
         // As reservePreviewCommand(), publishing through publishPart().
         if(liveStreaming() && pending.size()>=livePartCommands)publishPart();
         if (pending.size()>=4096 ||
-            (geometryMeasured && (pendingWorldVertices+additionalVertices>4*1024*1024 ||
+            (geometryMeasured && (pendingWorldVertices+additionalVertices>worldVertexLimit ||
                                   pendingGeometryBytes+additionalBytes>worldGeometryByteLimit))) {
             if(pending.size()>=4096)++pendingCounts.commandDrops;else ++pendingCounts.vertexDrops;
             const auto dropped=pending.size()>=4096?++worldCommandBudgetDrops:++worldVertexBudgetDrops;
@@ -2010,6 +2179,7 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
             }
             recordImage(memo.entry->image.get());
         }
+        uint32_t recoveredSlots = 0;
         for (uint32_t slots=unresolvedSlots;slots;slots&=slots-1) {
             const unsigned s=std::countr_zero(slots);
             if(auto it=textures.find(draw->textureIds[s]);draw->textureIds[s] && it!=textures.end()) {
@@ -2054,8 +2224,25 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
                    // Other World's grain uses authored noise at slot1; its
                    // scene0/depth2 and final OW1_2 inputs stay GPU resolves.
                    (draw->fragmentName=="WClientMod_OW1_1" && s==1)) {
+                    // Two samplers can miss before either has populated the cache.
+                    // Share only a successful decode from this locked draw, after
+                    // each slot has independently passed the CPU recovery rules.
+                    const auto id = draw->textureIds[s];
+                    for (auto prior = recoveredSlots; prior && id;) {
+                        const auto other = std::bit_width(prior) - 1;
+                        prior &= ~(1u << other);
+                        if (draw->textureIds[other] != id) continue;
+                        if (draw->textureObjects[other] == draw->textureObjects[s]) {
+                            draw->textures[s] = draw->textures[other];
+                            const auto it = colorTextures.find(id);
+                            if (it != colorTextures.end() && it->second.image == draw->textures[s])
+                                it->second.hit(++colorUse);
+                        }
+                        break; // A different binding for this ID supersedes earlier ones.
+                    }
+                    if (draw->textures[s]) continue; // The earlier slot already charged it.
                     auto decoded=std::make_shared<ColorImage>();
-                    if(!decodeWorldTextureImage(base,draw->textureObjects[s].object,*decoded,draw->textureObjects[s].firstMip)) {
+                    if(!recoverWorldTextureImage(base,draw->textureObjects[s].object,*decoded,draw->textureObjects[s].firstMip)) {
                         // Original82256008 fills video storage directly with
                         // decoder V,U bytes, without the initial upload's
                         // temporary pair swap. Fetch10 endian/selector decoding
@@ -2063,34 +2250,31 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
                         if(auto old=colorTextures.find(draw->textureIds[s]);old!=colorTextures.end()) {
                             colorBytes-=old->second.image->bytes();bumpColorId(old->first);colorTextures.erase(old);
                         }
-                        if (makeColorCacheRoom(decoded->bytes())) {
-                            const auto id=draw->textureIds[s];
+                        auto stored=compactWorldImage(std::move(decoded));
+                        if (makeColorCacheRoom(stored->bytes())) {
                             const auto frame=frames.load(std::memory_order_relaxed)+1;
-                            auto& entry=colorTextures[id];
-                            entry={decoded,++colorUse,draw->textureObjects[s].object};
+                            CachedColor entry{stored, ++colorUse, draw->textureObjects[s].object};
                             if (colorDemandHistory.repeated(frame,id)) entry.reuse.hit(frame);
-                            colorBytes+=decoded->bytes();bumpColorId(id);
+                            admitColorImage(id, std::move(entry));
                         }
-                        draw->textures[s]=decoded;++colorImages;
-                        recordImage(decoded.get());
+                        draw->textures[s]=stored;++colorImages;
+                        recoveredSlots |= 1u << s;
+                        recordImage(stored.get());
                         if (TextureUploadTraceEnabled())
-                            std::fprintf(stderr,"[EngineStreamedTexture] owned id=%u size=%ux%u format=%u\n",draw->textureIds[s],decoded->width,decoded->height,draw->textureObjects[s].format);
+                            std::fprintf(stderr,"[EngineStreamedTexture] owned id=%u size=%ux%u format=%u\n",draw->textureIds[s],stored->width,stored->height,draw->textureObjects[s].format);
                     }
                 }
             }
         }
-        size_t additionalImageBytes=0;
-        auto measureImages=[&] {
-            additionalImageBytes=0;
-            for(size_t i=0;i<imageCount;++i)
-                if(!pendingWorldImages.contains(images[i]))additionalImageBytes+=images[i]->bytes();
-        };
-        if(streaming || pendingWorldImageBytes+maxAddImageBytes>worldImageByteLimit) {
-            measureImages();
+        FrameResourceCharge imageCharge(pendingWorldImages,images,imageCount);
+        const bool measureImages=streaming || pendingWorldImageBytes+maxAddImageBytes>worldImageByteLimit;
+        if(measureImages) {
+            size_t additionalImageBytes=imageCharge.measure();
             if(streaming && !pending.empty() && pendingWorldImageBytes+additionalImageBytes>worldImageByteLimit) {
-                publishPart();measureGeometry();geometryMeasured=true;measureImages();
+                publishPart();measureGeometry();geometryMeasured=true;
+                additionalImageBytes=imageCharge.measure();
             }
-            if(geometryMeasured && (pendingWorldVertices+additionalVertices>4*1024*1024 ||
+            if(geometryMeasured && (pendingWorldVertices+additionalVertices>worldVertexLimit ||
                pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)) {
                 ++pendingCounts.vertexDrops;++worldVertexBudgetDrops;return;
             }
@@ -2106,9 +2290,13 @@ __attribute__((hot)) static void queueCapturedWorldLocked(uint8_t* base,std::sha
             pendingGeometryBytes+=resources[1]->bytes();
             pendingWorldVertices+=resources[1]->vertexCount;
         }
-        for(size_t i=0;i<imageCount;++i) {
-            if(pendingWorldImages.insert(images[i]))
-                pendingWorldImageBytes+=images[i]->bytes();
+        if(measureImages) {
+            imageCharge.commit(pendingWorldImageBytes);
+        } else {
+            for(size_t i=0;i<imageCount;++i) {
+                if(pendingWorldImages.insert(images[i]))
+                    pendingWorldImageBytes+=images[i]->bytes();
+            }
         }
         if(pinsBeforePublish && pinsBeforePublish!=framePins) [[unlikely]] {
             // The epoch ended while this draw waited to be queued. What it
@@ -2181,7 +2369,7 @@ static bool queueRepeatedWorld(StoredDraw& geometry) {
                 additionalVertices+=resources[i]->vertexCount;additionalBytes+=resources[i]->bytes();
             }
         }
-        if(pendingWorldVertices+additionalVertices>4*1024*1024 || pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)return false;
+        if(pendingWorldVertices+additionalVertices>worldVertexLimit || pendingGeometryBytes+additionalBytes>worldGeometryByteLimit)return false;
         const WorldDraw& state=*repeatAnchor.draw;
         if(!screenFogObserveRepeat(state,screenFogGeometryKey(resources[0]->id,resources[1]->id,geometry.firstIndex,geometry.indexCount)))
             return false;
@@ -2276,7 +2464,7 @@ size_t screenFogEmitterTryRepeatBatch(uint8_t* base, const ScreenFogQueuedElemen
         bool vInserted = pendingGeometry.contains(firstV);
         const size_t vExtraVerts = vInserted ? 0 : firstV->vertexCount;
         const size_t vExtraBytes = vInserted ? 0 : firstV->bytes();
-        if (pendingWorldVertices + vExtraVerts > 4 * 1024 * 1024 ||
+        if (pendingWorldVertices + vExtraVerts > worldVertexLimit ||
             pendingGeometryBytes + vExtraBytes > worldGeometryByteLimit) return 0;
         if (pending.capacity() < pending.size() + maxProcess) pending.reserve(pending.size() + maxProcess);
         const auto* stateAttr = state.attributes.data();
@@ -2297,7 +2485,7 @@ size_t screenFogEmitterTryRepeatBatch(uint8_t* base, const ScreenFogQueuedElemen
                 additionalBytes += iPtr->bytes();
                 needInsertI = true;
             }
-            if (pendingWorldVertices + additionalVertices > 4 * 1024 * 1024 ||
+            if (pendingWorldVertices + additionalVertices > worldVertexLimit ||
                 pendingGeometryBytes + additionalBytes > worldGeometryByteLimit) break;
             if (needFogObserve && !screenFogObserveRepeat(state, screenFogGeometryKey(firstV->id, iPtr->id,
                                                                                         item.firstIndex, item.indexCount)))
@@ -2805,9 +2993,16 @@ PreviewRetireWorker& previewRetireWorker() {
     return worker;
 }
 }
-void setPreviewFrameBackpressure(bool enabled,bool streaming) {
-    {std::lock_guard lock(queueMutex);frameBackpressure=enabled;streamLargeFrames=enabled && streaming;}
-    if(!enabled)frameConsumed.notify_all();
+void setPreviewFrameBackpressure(bool enabled,bool streaming,PreviewFrameQueue mode) {
+    {
+        std::lock_guard lock(queueMutex);
+        frameBackpressure=enabled;
+        streamLargeFrames=enabled && streaming;
+        paceWorldFrames=streamLargeFrames && mode==PreviewFrameQueue::Paced;
+        fullPacedSlots=false;
+        pendingCounts.intermediateUnits=0;
+    }
+    frameConsumed.notify_all();
     if(!enabled || !streaming)previewRetireWorker().drain();
 }
 void setPreviewFrameTimelineEnabled(bool enabled) {
@@ -2897,14 +3092,39 @@ void checkDrawPins() {
     }
     if((++counts.parts&8191)==4096)printDrawPinCheck();
 }
-void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
+// Paced waits for the first dequeue at frame end. A fourth intermediate
+// batch can still block the producer for a whole display interval before
+// it reaches the final batch. Let light batches share slots without
+// raising the aggregate byte or vertex limits. The command
+// count remains bounded by previewPacedPartDepth * livePartCommands.
+unsigned pendingPartUnits() {
+    return pendingVertices<=guiVertexLimit/2 && pendingWorldVertices<=worldVertexLimit/2 &&
+           pendingGeometryBytes<=worldGeometryByteLimit/2 && pendingWorldImageBytes<=worldImageByteLimit/2 &&
+           pendingColorBytes<=guiColorByteLimit/2 && pendingVideoBytes<=videoByteLimit/2 ? 1 : 2;
+}
+bool canPublishPreviewPart() {
+    if(!frameBackpressure || readyParts.size()<readyPartDepth)return true;
+    if(!paceWorldFrames || fullPacedSlots || readyParts.size()>=previewPacedPartDepth ||
+       !worldActive.load(std::memory_order_relaxed))return false;
+    unsigned units=pendingPartUnits();
+    for(const auto& part:readyParts)units+=part.units;
+    return units<=previewPacedPartDepth;
+}
+// If the intermediate batches cannot all fit, the producer has to wait
+// for this frame's first dequeue. Keep that timing for subsequent large
+// frames even when their image or vertex counts fluctuate. A frame with
+// at most three intermediate batches fits under either policy.
+bool needFullPacedSlots(size_t parts,size_t intermediateUnits,bool previous) {
+    return parts>readyPartDepth+1 && (previous || intermediateUnits>previewPacedPartDepth);
+}
+uint64_t publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
     const auto publishStart=frameTimelineEnabled?previewTimelineNowNs():0;
     {
         const auto* ctx=currentContext;
         StallProfiler::Scope stallWait(StallProfiler::Section::Wait, "preview frame producer backpressure",
             ctx ? ctx->lastFunction : 0, ctx ? uint32_t(ctx->lr) : 0,
             reinterpret_cast<uint64_t>(&frameConsumed), "frameConsumed condition variable");
-        frameConsumed.wait(lock,[]{return !frameBackpressure || readyParts.size()<readyPartDepth;});
+        frameConsumed.wait(lock,canPublishPreviewPart);
     }
     if(frameTimelineEnabled) {
         const auto afterWait=previewTimelineNowNs();
@@ -2931,9 +3151,16 @@ void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
         }
     }
     pendingCounts.commands+=pending.size();++pendingCounts.parts;
+    unsigned units=2;
+    if(paceWorldFrames && worldActive.load(std::memory_order_relaxed)) {
+        units=pendingPartUnits();
+        if(last)fullPacedSlots=needFullPacedSlots(pendingCounts.parts,pendingCounts.intermediateUnits,fullPacedSlots);
+        else pendingCounts.intermediateUnits+=units;
+    }
     for(const auto& command:pending)if(command.world)++pendingCounts.passes[size_t(command.world->material)];
     if(!last)++streamedParts;
     if(frameTimelineEnabled && last) {
+        pendingTimeline.producerReadyNs=publishStart;
         pendingTimeline.logicalFrame=frames.load()+1;
         pendingTimeline.commands=pendingCounts.commands;pendingTimeline.worldAttempts=pendingCounts.worldDraws;
         pendingTimeline.parts=pendingCounts.parts;
@@ -2975,6 +3202,9 @@ void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
     // Without backpressure the newest publication replaces unconsumed ones.
     if(!frameBackpressure)readyParts.clear();
     auto& readyPart=readyParts.emplace_back();
+    readyPart.units=units;
+    if(pendingFirst)firstPartSerial=pendingPartSerial;
+    const uint64_t first=firstPartSerial;
     readyPart.part={pendingFirst,last,previewMotionBlurEnabled()};pendingFirst=last;
     readyPart.commands=std::move(pending); pending.clear();
     ++pendingPartSerial;
@@ -3005,6 +3235,7 @@ void publishPreviewPart(std::unique_lock<std::mutex>& lock,bool last) {
     lock.unlock();frameAvailable.notify_one();
     retiredPins.reset();
     lock.lock();
+    return first;
 }
 }
 void previewEndFrame() {
@@ -3019,8 +3250,30 @@ void previewEndFrame() {
             0,0,reinterpret_cast<uint64_t>(&queueMutex),"preview queue mutex");
         lock.lock();
     }
-    publishPreviewPart(lock,true);
+    const uint64_t first=publishPreviewPart(lock,true);
     frameMotionBlur.store(-1,std::memory_order_release);
+
+    // In paced mode release the producer once the display has taken this
+    // frame's first part. Publish the tail before waiting so a
+    // single-part frame can always be consumed. No Present or GPU wait here.
+    const auto started=[first] {
+        // Outstanding parts form the contiguous suffix ending just before
+        // pendingPartSerial. Unsigned subtraction also works across wrap.
+        return !paceWorldFrames || pendingPartSerial-first>readyParts.size();
+    };
+    if(!started() && worldActive.load(std::memory_order_relaxed)) {
+        const auto begin=frameTimelineEnabled?previewTimelineNowNs():0;
+        StallProfiler::Scope stallWait(StallProfiler::Section::Wait, "preview frame start",
+            0,0,reinterpret_cast<uint64_t>(&frameConsumed),"frameConsumed condition variable");
+        frameConsumed.wait(lock,started);
+        // The finished frame's timing has already travelled with its tail.
+        // This wait belongs to the next producer interval.
+        if(frameTimelineEnabled) {
+            const auto elapsed=uint64_t((std::max)(int64_t(0),previewTimelineNowNs()-begin));
+            pendingTimeline.publishWaitNs+=elapsed;
+            pendingTimeline.publishWallNs+=elapsed;
+        }
+    }
 }
 bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,PreviewFramePart* part) {
     StallProfiler::Scope stallRender(StallProfiler::Section::Rendering, "takePreviewFrame");
@@ -3037,10 +3290,13 @@ bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds,P
     }
     if (readyParts.empty()) return false;
     const bool asyncRetire = frameBackpressure && streamLargeFrames;
+    const bool startsPacedFrame=paceWorldFrames && readyParts.front().part.first;
     if(part)*part=std::move(readyParts.front().part);
     auto completed=std::move(readyParts.front().commands);
     readyParts.pop_front();frameReady=!readyParts.empty();
-    lock.unlock();frameConsumed.notify_one();
+    lock.unlock();
+    if(startsPacedFrame)frameConsumed.notify_all();
+    else frameConsumed.notify_one();
     // Retiring thousands of draw snapshots must not hold the producer's
     // queue lock. Their immutable shared resources outlive either frame.
     frame.swap(completed);

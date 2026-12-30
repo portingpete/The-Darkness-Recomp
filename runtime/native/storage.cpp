@@ -2,13 +2,13 @@
 #include "stall_profiler.h"
 #include "storage.h"
 #include "runtime.h"
+#include "user_data_paths.h"
+#include "save_write.h"
 #include <algorithm>
-#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <mutex>
-#include <random>
 #include <system_error>
 #include <unordered_map>
 
@@ -21,8 +21,10 @@ namespace {
 std::mutex mutex;
 std::mutex opMutex;
 std::unordered_map<std::string, std::filesystem::path> mounts;
+// The title mounts one savedrive per file. opMutex protects this lease
+// across the two guest handles, including the gap between them.
+std::shared_ptr<SaveWrite> saveWrite;
 std::optional<std::filesystem::path> overrideRoot;
-std::atomic<uint32_t> tempCounter{0};
 
 std::string lowerOf(std::string_view value) {
     std::string out(value);
@@ -58,7 +60,7 @@ bool containedDirLocked(const std::filesystem::path& root, const std::filesystem
 
 // Confinement for the metadata files themselves, not just the container:
 // the meta/tmp path must not be a symlink/reparse point and its canonical
-// parent must equal the canonical container directory.
+// parent must equal the intended container or staging directory.
 bool confinedMetaLocked(const std::filesystem::path& canonicalDir, const std::filesystem::path& dir,
                         const char* fileName) {
     std::error_code ec;
@@ -86,20 +88,86 @@ void eraseMountsForDirLocked(const std::filesystem::path& dir) {
     }
 }
 
-bool clearContainer(const std::filesystem::path& dir) {
+// CREATE_ALWAYS and TRUNCATE_EXISTING promise a fresh container immediately.
+// Prepare its metadata before moving any old files. Keep the previous contents
+// outside the enumerated namespace for recovery if the guest exits before it
+// supplies a replacement. The normal OPEN_ALWAYS save path never archives.
+bool replaceContainer(const std::filesystem::path& root, const std::filesystem::path& dir,
+                      const ContentInfo& content) {
+    namespace fs = std::filesystem;
+    if (!ordinaryUserDataAttributes(GetFileAttributesW(dir.wstring().c_str()))) return false;
     std::error_code ec;
-    std::filesystem::directory_iterator it(dir, ec);
+    fs::directory_iterator it(dir, ec);
     if (ec) return false;
-    bool ok = true;
-    for (const auto& entry : it) {
-        if (ec) {
-            ok = false;
+    if (it != fs::directory_iterator() && it->path().filename() == "_xcontent.meta") {
+        it.increment(ec);
+        if (ec) return false;
+    }
+    if (it == fs::directory_iterator()) return WriteContentMeta(dir, content);
+    it = fs::directory_iterator();
+
+    fs::path recovery, staged, previous;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const auto tag = saveScratchTag();
+        auto candidate = root / ("_xcontent.replaced." + tag);
+        previous = candidate / dir.filename();
+        staged = candidate / "new";
+#ifdef _WIN32
+        // Do not make the retained save inaccessible by nesting it past
+        // MAX_PATH. Both sibling names fit even the shortest container.
+        if ((previous / "_xcontent.meta").native().size() >= MAX_PATH) {
+            previous = root / ("_old" + tag);
+            if (fs::exists(previous, ec)) continue;
+            if (ec) return false;
+            candidate = root / ("_new" + tag);
+            staged = candidate;
+        }
+#endif
+        if (fs::create_directory(candidate, ec)) {
+            recovery = std::move(candidate);
             break;
         }
-        std::filesystem::remove_all(entry.path(), ec);
-        if (ec) ok = false;
+        if (ec && ec != std::errc::file_exists) return false;
     }
-    return ok;
+    if (recovery.empty() || !containedDirLocked(root, recovery, nullptr)) return false;
+    const bool nested = staged != recovery;
+    if (nested && !fs::create_directory(staged, ec)) {
+        fs::remove(recovery, ec);
+        return false;
+    }
+    auto discard = [&]() {
+        fs::remove(staged, ec); // Non-recursive. A non-empty directory stays put.
+        if (nested) fs::remove(recovery, ec);
+    };
+    if (!WriteContentMeta(staged, content)) {
+        discard();
+        return false;
+    }
+    auto moveNew = [](const fs::path& from, const fs::path& to) {
+#ifdef _WIN32
+        // A concurrent writer may have taken a sibling name since the check.
+        return MoveFileExW(from.c_str(), to.c_str(), 0) != FALSE;
+#else
+        std::error_code error;
+        fs::rename(from, to, error);
+        return !error;
+#endif
+    };
+    if (moveNew(dir, previous)) {
+        if (moveNew(staged, dir)) {
+            std::fprintf(stderr, "[NativeStorage] Retained previous content at '%ls'\n",
+                         previous.wstring().c_str());
+            return true;
+        }
+        if (!moveNew(previous, dir)) {
+            std::fprintf(stderr, "[NativeStorage] Failed to restore old content. Recover from '%ls'\n",
+                         previous.wstring().c_str());
+            return false;
+        }
+    }
+    fs::remove(staged / "_xcontent.meta", ec);
+    discard();
+    return false;
 }
 }  // namespace
 
@@ -185,23 +253,17 @@ bool WriteContentMeta(const std::filesystem::path& dir, const ContentInfo& conte
     uint32_t flen = static_cast<uint32_t>(content.fileName.size());
     blob.append(reinterpret_cast<const char*>(&flen), 4);
     blob.append(content.fileName.data(), flen);
-    // Unique temp with real fail-if-exists creation: CreateFileW(CREATE_NEW)
-    // never truncates or follows a preexisting file; absent is the expected
-    // creation case, other errors abort. Cleanup touches only this temp.
-    uint32_t pid = GetCurrentProcessId();
+    // Keep the temporary on the same volume, outside guest mounts. A
+    // suffixed sibling of _xcontent.meta can exceed the Windows path limit
+    // even when the final metadata fits. CREATE_NEW protects stale files.
+    const auto canonicalRoot = std::filesystem::weakly_canonical(root, ec);
+    if (ec) return false;
     HANDLE handle = INVALID_HANDLE_VALUE;
     std::filesystem::path tmp;
     for (int attempt = 0; attempt < 64; ++attempt) {
-        uint32_t n = tempCounter.fetch_add(1);
-        char name[64]{};
-        snprintf(name, sizeof(name), "_xcontent.meta.tmp.%lu.%lu", static_cast<unsigned long>(pid),
-                 static_cast<unsigned long>(n));
-        std::filesystem::path candidate = dir / name;
-        std::error_code linkEc;
-        bool isLink = std::filesystem::is_symlink(candidate, linkEc);
-        if (linkEc && linkEc != std::errc::no_such_file_or_directory) return false;
-        if (isLink) return false;
-        if (!confinedMetaLocked(canonicalDir, dir, name)) return false;
+        const auto name = "_xcontent.meta.tmp." + saveScratchTag();
+        const auto candidate = root / name;
+        if (!confinedMetaLocked(canonicalRoot, root, name.c_str())) return false;
         handle = CreateFileW(candidate.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle != INVALID_HANDLE_VALUE) {
@@ -405,6 +467,7 @@ uint32_t CreateContent(std::string_view rootAlias, const ContentInfo& content, u
     if (root.empty()) return 0x48F;
     std::filesystem::path dir = root / (std::string(prefix) + content.fileName);
     if (!containedDirLocked(root, dir, nullptr)) return 0x57;
+    if (saveWrite && alias == "savedrive") return 0x20;
     std::error_code ec;
     std::filesystem::create_directories(root, ec);
     if (ec) return 0x48F;
@@ -431,6 +494,9 @@ uint32_t CreateContent(std::string_view rootAlias, const ContentInfo& content, u
         if (!containedDirLocked(root, dir, &canonicalDir)) return 0x57;
         std::error_code dirEc;
         if (std::filesystem::is_symlink(dir, dirEc) || dirEc) return 0x57;
+        if (saveWrite && (mode == 2 || mode == 5) &&
+            (std::filesystem::equivalent(canonicalDir, saveWrite->target.parent_path(), dirEc) || dirEc))
+            return 0x20;
         if (mode == 3 || mode == 4) {
             ContentInfo meta;
             if (!ReadContentMeta(dir, meta) || meta.fileName != content.fileName ||
@@ -487,8 +553,7 @@ uint32_t CreateContent(std::string_view rootAlias, const ContentInfo& content, u
         std::fprintf(stderr, "[NativeStorage] Created content '%s' type=0x%08X at '%ls'\n",
                      content.fileName.c_str(), content.contentType, dir.wstring().c_str());
     } else if (mode == 2 || mode == 5) {
-        if (!clearContainer(dir)) return 0x05;
-        if (!WriteContentMeta(dir, content)) return 0x05;
+        if (!replaceContainer(root, dir, content)) return 0x05;
         std::fprintf(stderr, "[NativeStorage] Overwrote content '%s' (mode=%u)\n",
                      content.fileName.c_str(), mode);
     }
@@ -549,13 +614,40 @@ uint32_t OpenExisting(std::string_view rootAlias, const ContentInfo& content) {
     return 0;
 }
 
+std::shared_ptr<SaveWrite> OpenSaveWrite(const std::filesystem::path& target, bool start) {
+    auto opLock = StallProfiler::lock(opMutex, "storage-operation-mutex");
+    auto mounted = LookupMount("savedrive");
+    std::error_code ec;
+    if (!mounted || !std::filesystem::equivalent(*mounted, target.parent_path(), ec) || ec) return {};
+    if (start) {
+        if (saveWrite) return {};
+        auto candidate = std::make_shared<SaveWrite>(target);
+        if (!candidate->prepare()) return {};
+        saveWrite = std::move(candidate);
+    } else if (!saveWrite || saveWrite->target != target || saveWrite.use_count() != 1) {
+        return {};
+    }
+    return saveWrite;
+}
+
 uint32_t CloseContent(std::string_view rootAlias) {
     StallProfiler::Scope profile(StallProfiler::Section::FileIO, "Storage::CloseContent",
         currentContext ? currentContext->lastFunction : 0, currentContext ? uint32_t(currentContext->lr) : 0);
     if (!ValidRootName(rootAlias)) return 0x57;
     auto opLock = StallProfiler::lock(opMutex, "storage-operation-mutex");
-    std::lock_guard lock(mutex);
-    mounts.erase(lowerOf(rootAlias));
+    const auto alias = lowerOf(rootAlias);
+    {
+        std::lock_guard lock(mutex);
+        mounts.erase(alias);
+    }
+    if (alias == "savedrive" && saveWrite) {
+        auto write = std::move(saveWrite);
+        if (write.use_count() != 1 || !write->publish()) {
+            std::fprintf(stderr, "[NativeStorage] Save '%ls' incomplete. Previous file preserved.\n",
+                         write->target.filename().wstring().c_str());
+            return 0x1D; // ERROR_WRITE_FAULT
+        }
+    }
     return 0;
 }
 
@@ -581,6 +673,8 @@ uint32_t DeleteContent(const ContentInfo& content) {
     std::error_code ec;
     if (std::filesystem::is_symlink(dir, ec) || ec) return 0x57;
     if (!std::filesystem::exists(canonicalDir, ec) || ec) return 0x02;
+    if (saveWrite && (std::filesystem::equivalent(canonicalDir, saveWrite->target.parent_path(), ec) || ec))
+        return 0x20;
     {
         std::lock_guard lock(mutex);
         eraseMountsForDirLocked(canonicalDir);
@@ -599,6 +693,8 @@ std::optional<std::filesystem::path> LookupMount(std::string_view aliasLower) {
 }
 
 void ClearMounts() {
+    auto opLock = StallProfiler::lock(opMutex, "storage-operation-mutex");
+    saveWrite.reset();
     std::lock_guard lock(mutex);
     mounts.clear();
 }

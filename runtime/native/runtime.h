@@ -17,6 +17,7 @@
 #endif
 #include "native_menu_assets.h"
 #include "developer_weapon_assets.h"
+#include "scene_texture_cache.h"
 #include "user_data_paths.h"
 #include "video_mods.h"
 
@@ -26,6 +27,9 @@ namespace DarkRecomp::Native {
 class XmaBridge;
 class XmaSourceProbe;
 class AudioModPack;
+// Run the same file and decoded-image checks as Memory::load without
+// allocating a guest address space, starting audio or opening a window.
+const char* verifyGameRevision(const std::filesystem::path& gameDir);
 constexpr uint64_t kTimebaseFrequency = 49875000;
 class Memory {
 public:
@@ -36,6 +40,7 @@ public:
     uint8_t* base() const { return base_; }
     const std::filesystem::path& gameDirectory() const { return gameDir_; }
     const UserDataPaths& userDataPaths() const { return userDataPaths_; }
+    SceneTextureCache& sceneTextures() { return sceneTextures_; }
     const NativeMenuAssets& nativeMenuAssets() const { return nativeMenuAssets_; }
     const AudioModPack* audioMods() const { return audioMods_.get(); }
     std::shared_ptr<const VideoModFile> videoModFile(const std::filesystem::path& original) const {
@@ -62,7 +67,8 @@ public:
     // C uses separate views of the same backing. Native callers of raw
     // VirtualProtect must split C spans at cViewEnd; page-local calls remain
     // valid. Memory's commit/release split internally; A/E are unchanged.
-    void load(const std::filesystem::path& gameDir, const std::filesystem::path& userDataDirectory = {});
+    void load(const std::filesystem::path& gameDir, const std::filesystem::path& userDataDirectory = {},
+              ProfileLayout layout = ProfileLayout::Automatic);
     void initThread(PPCContext& ctx);
     void initThreadStorage(uint32_t pcr, uint32_t stackLow, uint32_t stackSize, uint32_t id);
     uint32_t dynamicTls(const PPCContext& ctx) const;
@@ -117,6 +123,7 @@ private:
     uint64_t timestampEpochQpc_ = 0;
     uint64_t timestampFreq_ = 0;
     bool timestampArmed_ = false;
+    SceneTextureCache sceneTextures_;
 };
 extern Memory* memory;
 extern thread_local PPCContext* currentContext;

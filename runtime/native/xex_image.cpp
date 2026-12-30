@@ -3,6 +3,7 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -19,6 +20,28 @@ void require(bool ok, const char* message) {
 uint32_t be32(std::span<const uint8_t> b, size_t p) {
     require(p <= b.size() && b.size() - p >= 4, "Truncated XEX field");
     return uint32_t(b[p]) << 24 | uint32_t(b[p+1]) << 16 | uint32_t(b[p+2]) << 8 | b[p+3];
+}
+// XEX2 execution info is descriptive only. On a rejected input, read just
+// the bounded optional header. Never infer compatibility from these IDs.
+std::string executionDescription(std::span<const uint8_t> bytes) {
+    if (bytes.size() < 24 || be32(bytes, 0) != 0x58455832) return {};
+    const size_t size = be32(bytes, 8), count = be32(bytes, 20);
+    if (size < 24 || size > bytes.size() || size > 0x100000 || count > (size - 24) / 8) return {};
+    const size_t end = 24 + count * 8;
+    size_t info = 0;
+    for (size_t p = 24; p < end; p += 8) {
+        if (be32(bytes, p) != 0x40006) continue;
+        if (info) return {};
+        info = be32(bytes, p + 4);
+        if (info < end || info > size - 24) return {};
+    }
+    if (!info) return {};
+    char line[128]{};
+    std::snprintf(line, sizeof(line),
+        "XEX header: title ID %08X, media ID %08X, version %08X, base version %08X\n",
+        unsigned(be32(bytes, info + 12)), unsigned(be32(bytes, info)),
+        unsigned(be32(bytes, info + 4)), unsigned(be32(bytes, info + 8)));
+    return line;
 }
 std::string digest(std::span<const uint8_t> bytes) {
     BCRYPT_ALG_HANDLE provider = nullptr;
@@ -128,13 +151,14 @@ XexImage decodeVerifiedXex(std::span<const uint8_t> bytes, std::span<const GameR
     });
     if (revision == revisions.end()) {
         std::string message = "default.xex differs from the supported AOT revision\n"
-            "Received SHA256: " + fileHash + " (" + std::to_string(bytes.size()) + " bytes)\n"
+            "Received SHA256: " + fileHash + " (" + std::to_string(bytes.size()) + " bytes)\n" +
+            executionDescription(bytes) +
             "Supported default.xex revisions:\n";
         for (const auto& supported : revisions)
             message += std::string("  ") + supported.name + ": " + supported.xexSha256 + "\n";
         message += "A different revision does not by itself mean the dump is corrupt. "
-            "Include this diagnostic and your disc/media ID when reporting it; do not upload game files.";
-        throw std::runtime_error(message);
+            "Include this diagnostic and your disc or download edition in the report. Keep game files private.";
+        throw UnsupportedGameRevision(message);
     }
     auto decoded = decodeXex(bytes);
     require(digest(decoded.image) == revision->imageSha256,

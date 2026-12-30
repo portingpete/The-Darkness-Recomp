@@ -36,7 +36,11 @@ class NativeMenuText(unittest.TestCase):
             self.assertIn(text, translations)
             self.assertLessEqual(len(translations[text]), 12, text)
         self.assertLessEqual(len(translations["DISPLAY ASPECT"]), 20)
-        self.assertLessEqual(len(translations["RES/ASPECT/LANG: RESTART TO APPLY"]), 40)
+        footer = "RESTART FOR LANGUAGE AND SOME MODES"
+        self.assertLessEqual(len(footer), 40)
+        self.assertLessEqual(len(translations[footer]), 40)
+        self.assertEqual(localized_text("sc, " + footer, "0,18,20,1", translations),
+                         "sc, " + "ЯЗЫК И РЯД РЕЖИМОВ ТРЕБУЮТ ПЕРЕЗАПУСКА".encode("cp1251").decode("latin1"))
         for text in ("UNBOUND", "RELEASE", "PRESSKEY", "PRESS..."):
             self.assertIn(text, translations)
             self.assertLessEqual(len(translations[text]), 8, text)

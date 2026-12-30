@@ -1,7 +1,9 @@
 #include "stall_profiler_lock.h"
 #include "stall_profiler.h"
 #include "objects.h"
+#include "recomp_launcher.h"
 #include "storage.h"
+#include "save_write.h"
 #include "file_query_compat.h"
 #include "frame_io_counters.h"
 #include "renderer/engine/engine_performance.h"
@@ -29,6 +31,27 @@ constexpr uint32_t pending = 0x103;
 constexpr uint32_t accessViolation = 0xc0000005;
 constexpr uint32_t noIntermediateBuffering = 0x08;
 constexpr uint32_t synchronousIo = 0x30, nonDirectoryFile = 0x40;
+// The guest can finish sizing and unmount after an earlier request failed
+// validation. Record errors on every return, including before host I/O.
+// The file object in the caller retains the transaction until this guard exits.
+struct SaveRequest {
+    Storage::SaveWrite* save;
+    const PPCContext& ctx;
+    ~SaveRequest() {
+        if (save && ctx.r3.u32) save->recordStatus(ctx.r3.u32);
+    }
+};
+
+// The IOSB and any bounce buffer live on this call's stack. Never return
+// STATUS_PENDING to the guest or release them before host completion.
+uint32_t waitForFileIo(PPCContext& ctx, HANDLE completion, const IO_STATUS_BLOCK& result,
+                       const char* operation) {
+    StallProfiler::Scope wait(StallProfiler::Section::Wait, operation,
+        ctx.lastFunction, uint32_t(ctx.lr), ctx.r3.u32, "guest-file-handle");
+    if (WaitForSingleObject(completion, INFINITE) != WAIT_OBJECT_0 || uint32_t(result.Status) == pending)
+        PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "native file completion never signaled");
+    return uint32_t(result.Status);
+}
 bool fileGuestSpan(uint32_t address, uint32_t bytes, bool writable) {
     if (!address || uint64_t(address) + bytes > PPC_MEMORY_SIZE) return false;
     uint64_t cursor = address, end = cursor + bytes;
@@ -68,9 +91,13 @@ bool invalidUnbufferedRequest(bool unbuffered, uint32_t length, const LARGE_INTE
 struct PathResult {
     std::filesystem::path path;
     bool writable = false;
+    bool savePayload = false;
     uint32_t status = 0;
     std::shared_ptr<const CachedWeaponFile> cachedWeaponFile;
     std::shared_ptr<const VideoModFile> videoModFile;
+#if defined(DARK_XDF_TEXTURES)
+    SceneTextureCache::Path scene = SceneTextureCache::Path::Other;
+#endif
 };
 PathResult resolve(uint32_t attributes) {
     PathResult result;
@@ -111,6 +138,8 @@ PathResult resolve(uint32_t attributes) {
         auto mounted = Storage::LookupMount(lower.substr(0, colon));
         if (mounted) {
             mount = *mounted; prefix = colon + 1; result.writable = true;
+            result.savePayload = lower.substr(0, colon) == "savedrive" &&
+                                 mount.filename() == "00000001_DEFAULT";
         } else if (root && root != 0xfffffffd) {
             auto parent = object(root);
             if (!parent || !parent->isFile) { result.status = invalidHandle; return result; }
@@ -134,6 +163,12 @@ PathResult resolve(uint32_t attributes) {
         result.status = noDevice; return result;
     }
     while (prefix < name.size() && name[prefix] == '\\') ++prefix;
+    if (result.savePayload) {
+        const auto leaf = std::string_view(lower).substr(prefix);
+        result.savePayload = leaf == "_profile" || leaf == "checkpoint" ||
+            (leaf.starts_with("chapter") && leaf.size() > 7 &&
+             leaf.find_first_not_of("0123456789", 7) == std::string_view::npos);
+    }
     std::string relative = name.substr(prefix);
 #if defined(__APPLE__)
     std::replace(relative.begin(), relative.end(), '\\', '/');
@@ -151,7 +186,8 @@ PathResult resolve(uint32_t attributes) {
             return result;
         }
     }
-    if (memory->userDataPaths().isolated && result.writable && !ordinaryUserDataPath(mount / relative)) {
+    if ((result.savePayload || (memory->userDataPaths().isolated && result.writable)) &&
+        !ordinaryUserDataPath(mount / relative)) {
         result.status = nameInvalid; return result;
     }
     result.path = std::filesystem::weakly_canonical(mount / relative);
@@ -165,6 +201,9 @@ PathResult resolve(uint32_t attributes) {
     const std::filesystem::path* replacement = nullptr;
     if (!result.status && !result.writable) {
         const auto relativePath = result.path.lexically_relative(memory->gameDirectory()).make_preferred();
+#if defined(DARK_XDF_TEXTURES)
+        result.scene = SceneTextureCache::classify(relativePath.native());
+#endif
         if (_wcsicmp(relativePath.wstring().c_str(),
 #if defined(__APPLE__)
             L"Content/Gui/CubeWnd.xcr"
@@ -223,6 +262,12 @@ uint32_t create(PPCContext& ctx, uint32_t out, uint32_t access, uint32_t attribu
     constexpr uint32_t writeAccess = GENERIC_WRITE | GENERIC_ALL | DELETE | FILE_WRITE_DATA | FILE_APPEND_DATA |
         FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
     if (!status && !resolved.writable && ((access & writeAccess) || disposition != 1 || (options & 0x1000))) status = writeProtected;
+    std::shared_ptr<Storage::SaveWrite> save;
+    if (!status && resolved.savePayload && (access & GENERIC_WRITE) &&
+        ((disposition == 5 && options == 0x48) || (disposition == 1 && options == 0x60))) {
+        save = Storage::OpenSaveWrite(resolved.path, disposition == 5);
+        if (!save) status = 0xc0000022; // Never fall back to truncating the live file.
+    }
     std::shared_ptr<const VideoModReadLease> videoLease;
     if (!status && resolved.videoModFile) {
         videoLease = VideoModReadLease::acquire(resolved.videoModFile, access, sharing);
@@ -231,10 +276,6 @@ uint32_t create(PPCContext& ctx, uint32_t out, uint32_t access, uint32_t attribu
     HANDLE handle = nullptr;
     IO_STATUS_BLOCK nativeIo{};
     if (!status) {
-        std::wstring nativePath = nativeFilePath(resolved);
-        UNICODE_STRING name{USHORT(nativePath.size() * 2), USHORT(nativePath.size() * 2), nativePath.data()};
-        OBJECT_ATTRIBUTES attrs{};
-        InitializeObjectAttributes(&attrs, &name, memory->read32(attributes + 8) & 0x40, nullptr, nullptr);
         LARGE_INTEGER allocation{};
         if (allocationPointer) allocation.QuadPart = read64(allocationPointer);
         using Create = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
@@ -245,15 +286,46 @@ uint32_t create(PPCContext& ctx, uint32_t out, uint32_t access, uint32_t attribu
         // the guest's alignment checks and file mode.
         const bool asyncDiscFile = !resolved.writable && (options & (synchronousIo | nonDirectoryFile)) == nonDirectoryFile;
         const uint32_t hostOptions = asyncDiscFile ? options & ~noIntermediateBuffering : options;
-        status = uint32_t(nt<Create>(ctx, "NtCreateFile")(&handle, access, &attrs, &nativeIo,
-            allocationPointer ? &allocation : nullptr, fileAttributes,
-            resolved.videoModFile ? sharing | FILE_SHARE_READ : sharing, disposition, hostOptions, nullptr, 0));
+        auto openNative = [&](std::wstring path, bool cachedRead = false) {
+            if (path.size() > UINT16_MAX / 2) return nameInvalid;
+            const auto length = USHORT(path.size() * 2);
+            UNICODE_STRING name{length, length, path.data()};
+            OBJECT_ATTRIBUTES attrs{};
+            InitializeObjectAttributes(&attrs, &name, memory->read32(attributes + 8) & 0x40, nullptr, nullptr);
+            return uint32_t(nt<Create>(ctx, "NtCreateFile")(&handle, access, &attrs, &nativeIo,
+                allocationPointer ? &allocation : nullptr, fileAttributes,
+                (cachedRead || resolved.videoModFile) ? sharing | FILE_SHARE_READ : sharing, save ? 1 : disposition, hostOptions, nullptr, 0));
+        };
+        status = openNative(save ? L"\\??\\" + save->staging().wstring() : nativeFilePath(resolved));
+#if defined(DARK_XDF_TEXTURES)
+        if (!resolved.writable && !resolved.cachedWeaponFile && !resolved.videoModFile &&
+            SceneTextureCache::eligible(resolved.scene, status, access, disposition, options)) {
+            auto cache = memory->userDataPaths().developerCache.parent_path() / L"scene-textures";
+            if (auto file = memory->sceneTextures().fallback(resolved.scene, resolved.path, memory->gameDirectory(), cache)) {
+                nativeIo = {};
+                handle = nullptr;
+                const auto retry = openNative(L"\\??\\" + file->path.wstring(), true);
+                if (int32_t(retry) >= 0) {
+                    resolved.cachedWeaponFile = std::move(file);
+                    status = retry;
+                } else {
+                    std::fprintf(stderr, "[XDF] Cannot open verified cache, status=0x%08X.\n", retry);
+                }
+            }
+        }
+        if (int32_t(status) >= 0) memory->sceneTextures().opened(resolved.scene);
+#endif
+        if (save) {
+            save->recordStatus(status);
+            if (!status && disposition == 5) nativeIo.Information = save->replacing() ? 3 : 2;
+        }
         if (int32_t(status) >= 0) {
             uint32_t id = storeObject(handle);
             auto stored = object(id);
             stored->isFile = true; stored->path = resolved.path; stored->writable = resolved.writable;
             stored->hostUnbuffered = (hostOptions & noIntermediateBuffering) != 0;
             stored->fileOpenOptions = options;
+            stored->saveWrite = std::move(save);
             stored->cachedWeaponFile = std::move(resolved.cachedWeaponFile);
             stored->videoModFile = std::move(resolved.videoModFile);
             stored->videoModReadLease = std::move(videoLease);
@@ -352,7 +424,7 @@ PPC_FUNC(__imp__NtReadFile) {
             const auto count = uint32_t((std::min)(uint64_t(ctx.r9.u32), size - uint64_t(position.QuadPart)));
             if (!file->cachedWeaponFile->covers(uint64_t(position.QuadPart), count)) {
                 status = 0xc000003e; // STATUS_DATA_ERROR: requested bytes were not cached.
-                std::fprintf(stderr, "[Weapons] Uncached read '%ls' offset=%llu bytes=%u.\n",
+                std::fprintf(stderr, "[XDF] Uncached read '%ls' offset=%llu bytes=%u.\n",
                     file->path.filename().wstring().c_str(), uint64_t(position.QuadPart), count);
             }
         }
@@ -374,12 +446,7 @@ PPC_FUNC(__imp__NtReadFile) {
     const int64_t ioStart = FrameIoCounters::enabled ? FrameIoCounters::nowNs() : 0;
     uint32_t status = uint32_t(nt<Read>(ctx, "NtReadFile")(file->handle, completion, nullptr, nullptr, &result,
         destination, ctx.r9.u32, ctx.r10.u32 ? &offset : nullptr, nullptr));
-    if (status == pending) {
-        StallProfiler::Scope wait(StallProfiler::Section::Wait, "NtReadFile.completion",
-            ctx.lastFunction, uint32_t(ctx.lr), ctx.r3.u32, "guest-file-handle");
-        WaitForSingleObject(completion, INFINITE);
-        status = uint32_t(result.Status);
-    }
+    if (status == pending) status = waitForFileIo(ctx, completion, result, "NtReadFile.completion");
     if (FrameIoCounters::enabled)
         FrameIoCounters::record(GetCurrentThreadId(), uint64_t(result.Information),
             uint64_t((std::max)(int64_t(0), FrameIoCounters::nowNs() - ioStart)));
@@ -388,6 +455,9 @@ PPC_FUNC(__imp__NtReadFile) {
     const bool completed = WaitForSingleObject(completion, 0) == WAIT_OBJECT_0;
     CloseHandle(completion);
     if (aligned && result.Information) memcpy(PPCGuestPointer(base, uint32_t(ctx.r8.u32)), aligned.get(), size_t(result.Information));
+    if (status == 0 && result.Information && file->writable && offset.QuadPart == 0 &&
+        file->path.filename() == "Checkpoint" && file->path.parent_path().parent_path() == Storage::SaveRoot())
+        RecompLauncher::checkpointRead();
     ioStatus(ios, status, uint32_t(result.Information));
     if (completed) {
         if (apc & ~1u) queueGuestApc(ctx, apc, argument, ios);
@@ -451,6 +521,7 @@ PPC_FUNC(__imp__NtQueryInformationFile) {
 PPC_FUNC(__imp__NtSetInformationFile) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::FileIO, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     auto file = object(ctx.r3.u32);
+    SaveRequest request{file ? file->saveWrite.get() : nullptr, ctx};
     uint32_t ios = ctx.r4.u32, in = ctx.r5.u32, length = ctx.r6.u32, kind = ctx.r7.u32;
     if (ios && !fileGuestSpan(ios, 8, true)) { ctx.r3.u64 = accessViolation; return; }
     if (!file || !file->isFile) { ioStatus(ios, invalidHandle, 0); ctx.r3.u64 = invalidHandle; return; }
@@ -493,17 +564,11 @@ PPC_FUNC(__imp__NtSetInformationFile) {
     IO_STATUS_BLOCK result{};
     using Set = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
     uint32_t status = uint32_t(nt<Set>(ctx, "NtSetInformationFile")(file->handle, &result, input, wantLength, FILE_INFORMATION_CLASS(kind)));
-    // The set path carries no event/APC parameters; if the native call pends,
-    // block on the file handle with the stack IO_STATUS_BLOCK still alive.
-    // Never return success or pending with a stack IOS escaping: completion
-    // must be proven before reporting it.
-    if (status == pending) {
-        StallProfiler::Scope wait(StallProfiler::Section::Wait, "NtSetInformationFile.completion",
-            ctx.lastFunction, uint32_t(ctx.lr), ctx.r3.u32, "guest-file-handle");
-        DWORD waitResult = WaitForSingleObject(file->handle, INFINITE);
-        status = uint32_t(result.Status);
-        if (waitResult != WAIT_OBJECT_0 || status == pending)
-            PPC_RECOMP_FAILURE(ctx, uint32_t(ctx.lr), "native set-file completion never signaled");
+    if (status == pending) status = waitForFileIo(ctx, file->handle, result, "NtSetInformationFile.completion");
+    if (!status && file->saveWrite) {
+        uint64_t value = 0;
+        memcpy(&value, input, sizeof(value));
+        file->saveWrite->recordStatus(status, kind, value);
     }
     ioStatus(ios, status, uint32_t(result.Information)); ctx.r3.u64 = status;
 }
@@ -599,10 +664,12 @@ PPC_FUNC(__imp__NtQueryDirectoryFile) {
 }
 PPC_FUNC(__imp__NtWriteFile) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::FileIO, __func__, ctx.lastFunction, uint32_t(ctx.lr));
+    auto file = object(ctx.r3.u32);
+    SaveRequest request{file ? file->saveWrite.get() : nullptr, ctx};
     uint32_t ios = ctx.r7.u32;
     if (!ios) { ctx.r3.u64 = invalidParameter; return; }
     if (!fileGuestSpan(ios, 8, true)) { ctx.r3.u64 = accessViolation; return; }
-    auto file = object(ctx.r3.u32), event = ctx.r4.u32 ? object(ctx.r4.u32) : nullptr;
+    auto event = ctx.r4.u32 ? object(ctx.r4.u32) : nullptr;
     if (!file || !file->isFile || (ctx.r4.u32 && (!event || !event->isEvent))) {
         ioStatus(ios, invalidHandle, 0); ctx.r3.u64 = invalidHandle; return;
     }
@@ -637,12 +704,9 @@ PPC_FUNC(__imp__NtWriteFile) {
     using Write = NTSTATUS (NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
     uint32_t status = uint32_t(nt<Write>(ctx, "NtWriteFile")(file->handle, completion, nullptr, nullptr, &result,
         const_cast<void*>(source), ctx.r9.u32, ctx.r10.u32 ? &offset : nullptr, nullptr));
-    if (status == pending) {
-        StallProfiler::Scope wait(StallProfiler::Section::Wait, "NtWriteFile.completion",
-            ctx.lastFunction, uint32_t(ctx.lr), ctx.r3.u32, "guest-file-handle");
-        WaitForSingleObject(completion, INFINITE);
-        status = uint32_t(result.Status);
-    }
+    if (status == pending) status = waitForFileIo(ctx, completion, result, "NtWriteFile.completion");
+    if (!status && file->saveWrite)
+        file->saveWrite->recordWrite(uint64_t(offset.QuadPart), ctx.r9.u32, result.Information, status);
     const bool completed = WaitForSingleObject(completion, 0) == WAIT_OBJECT_0;
     CloseHandle(completion);
     ioStatus(ios, status, uint32_t(result.Information));
@@ -658,6 +722,7 @@ PPC_FUNC(__imp__NtWriteFile) {
 PPC_FUNC(__imp__NtFlushBuffersFile) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::FileIO, __func__, ctx.lastFunction, uint32_t(ctx.lr));
     auto file = object(ctx.r3.u32);
+    SaveRequest request{file ? file->saveWrite.get() : nullptr, ctx};
     uint32_t ios = ctx.r4.u32;
     if (!ios) { ctx.r3.u64 = invalidParameter; return; }
     if (!fileGuestSpan(ios, 8, true)) { ctx.r3.u64 = accessViolation; return; }
@@ -666,6 +731,7 @@ PPC_FUNC(__imp__NtFlushBuffersFile) {
     IO_STATUS_BLOCK result{};
     using Flush = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK);
     uint32_t status = uint32_t(nt<Flush>(ctx, "NtFlushBuffersFile")(file->handle, &result));
+    if (status == pending) status = waitForFileIo(ctx, file->handle, result, "NtFlushBuffersFile.completion");
     ioStatus(ios, status, 0);
     if (FileTraceEnabled() || int32_t(status) < 0)
         fprintf(stderr, "[File] flush '%ls' status=0x%08X\n", file->path.filename().wstring().c_str(), status);

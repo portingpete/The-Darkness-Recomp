@@ -52,6 +52,10 @@ class Registry:
                 result.descriptor = word()
                 key = result.chunk, result.descriptor >> 16
                 count = (result.descriptor & 0xffff) >> 1
+                # The wide child stride gives leaves a zero descriptor.
+                # This is not a reference to the array at chunk offset 0.
+                if not count:
+                    return result
                 if key not in shared:
                     hs, children = hashes(count), []
                     shared[key] = hs, children
@@ -121,12 +125,15 @@ class Registry:
             return (h - 5381) & 0xffff
         node.hashes = b"".join(struct.pack("<H", hash_name(self.decode(c)[0])) for c in children)
         node.hashes += b"\0" * (-len(node.hashes) % 4)
-        a, b, c = self.headers[0]
+        header = self.headers[node.chunk]
+        a, b, c = header
         offset = a * 4 + b * 3 + c
         stride = int(any(ch.flags & 1 for ch in children))
-        self.headers[0][0 if stride else 1] += len(children)
-        self.headers[0][2] += (len(children) + 1) // 2
-        assert offset < 65536
+        words = len(children) * (3 + stride) + (len(children) + 1) // 2
+        if offset + words > 65536 or len(children) > 32767:
+            raise ValueError("Registry child array exceeds its chunk")
+        header[0 if stride else 1] += len(children)
+        header[2] += (len(children) + 1) // 2
         node.flags |= 1
         node.descriptor = (offset << 16) | len(children) << 1 | stride
 
@@ -142,6 +149,8 @@ class Registry:
             data.extend(word(n.chunk) + word(n.flags))
             if n.flags & 1:
                 data.extend(word(n.descriptor))
+                if not (n.descriptor & 0xfffe):
+                    return
                 key = n.chunk, n.descriptor >> 16
                 if key not in written:
                     written.add(key)
@@ -277,7 +286,7 @@ def replace_video_page(registry, translations=None):
             properties.extend(relocated(n, "1,5,18,1", hidden_focus=p["CLASSNAME"] == "CubeOptionButton",
                                         group="colorprofile")
                               for n, p in original_controls if p.get("GROUP") == "cableprofile")
-    properties.append(window("CubeText", "sc, RES/ASPECT/LANG: RESTART TO APPLY", "0,18,20,1"))
+    properties.append(window("CubeText", "sc, RESTART FOR LANGUAGE AND SOME MODES", "0,18,20,1"))
     properties.append(window("CubeText", "sc, LEFT/RIGHT: CHANGE; CONFIRM: NEXT", "0,19,20,1"))
     r.set_children(page, properties)
 
@@ -420,63 +429,92 @@ def compile_menu(source, translations=None, *, power_ring=True):
     return output
 
 
-def compile_menu_archive(source, original_menu, replacement):
-    """Replace the three prefetched menu reads in GameContext_Create.XDF.
+def registry_reads(data):
+    """The guest reads the datafile header, both entries and the BE registry."""
+    if len(data) < 0x90:
+        raise ValueError("Truncated registry header")
+    start, size = struct.unpack_from("<II", data, 0x80)
+    if start < 0x90 or size == 0 or start + size > len(data):
+        raise ValueError("Invalid big-endian registry extent")
+    return len(data), [(0, data[:0x30]), (0, data[:0x90]), (start, data[start:start + size])]
 
-    XDF 0x101 has 24-byte file records, 20-byte read records and one zlib
-    stream. A cached read records a file offset and a decompressed-stream
-    offset separately. Preserve links, timestamps and every other cached byte.
+
+def replace_cached_reads(source, replacements, *, level=9):
+    """Refresh selected XDF 0x101 reads without changing their names or order.
+
+    Each replacement supplies the original and new file sizes and ordered
+    (file offset, bytes) pairs. The stream offset is independent of the file
+    offset. Unrelated reads can move in the stream but retain their bytes.
     """
+    if len(source) < 16:
+        raise ValueError("Truncated startup cache")
     version, string_size = struct.unpack_from("<II", source)
-    assert version == 0x101
+    files_at = 12 + string_size
+    if version != 0x101 or files_at + 4 > len(source):
+        raise ValueError("Unknown startup cache format")
     strings = source[8:8 + string_size]
-    file_count_at = 8 + string_size
-    file_count, = struct.unpack_from("<I", source, file_count_at)
-    files_at = file_count_at + 4
-    block_count_at = files_at + file_count * 24
-    block_count, = struct.unpack_from("<I", source, block_count_at)
-    blocks_at = block_count_at + 4
+    file_count, = struct.unpack_from("<I", source, files_at - 4)
+    blocks_at = files_at + file_count * 24 + 4
+    if blocks_at > len(source):
+        raise ValueError("Truncated startup file table")
+    block_count, = struct.unpack_from("<I", source, blocks_at - 4)
     stream_at = blocks_at + block_count * 20
+    if stream_at >= len(source):
+        raise ValueError("Truncated startup read table")
     header = bytearray(source[:stream_at])
+    edits = {}
+    matched = set()
+    for index in range(file_count):
+        at = files_at + index * 24
+        pos, first, last, length = struct.unpack_from("<4I", header, at)
+        end = strings.find(b"\0", pos)
+        if end < 0:
+            raise ValueError("Invalid startup file name")
+        name = strings[pos:end].lower()
+        if name not in replacements:
+            continue
+        (expected, old), (size, new) = replacements[name]
+        if (name in matched or length != expected or first > last or last >= block_count
+                or len(old) != last - first + 1 or len(old) != len(new)):
+            raise ValueError(f"Unexpected cached reads for {name!r}")
+        matched.add(name)
+        struct.pack_into("<I", header, at + 12, size)
+        for seq, (original, updated) in enumerate(zip(old, new), first):
+            if seq in edits or updated[0] + len(updated[1]) > size:
+                raise ValueError("Overlapping or out-of-bounds cache replacement")
+            edits[seq] = index, seq + 1 if seq != last else 0xffffffff, original, updated
+    if matched != replacements.keys():
+        raise ValueError("Missing startup cache file")
+
     inflate = zlib.decompressobj()
     payload = inflate.decompress(source[stream_at:]) + inflate.flush()
-    assert inflate.eof and not inflate.unused_data
-    matches = []
-    for index in range(file_count):
-        record = struct.unpack_from("<6I", header, files_at + index * 24)
-        name = strings[record[0]:].split(b"\0", 1)[0]
-        if name.lower() == b"gui\\cubewnd.xcr":
-            matches.append((index, record))
-    (menu_index, menu_record), = matches
-    assert menu_record[3] == len(original_menu)
-    struct.pack_into("<I", header, files_at + menu_index * 24 + 12, len(replacement))
-    original_be, original_be_size = struct.unpack_from("<II", original_menu, 0x80)
-    replacement_be, replacement_be_size = struct.unpack_from("<II", replacement, 0x80)
+    if not inflate.eof or inflate.unused_data:
+        raise ValueError("Invalid startup cache compression")
     rewritten = bytearray()
     old_end = 0
-    replaced = []
     for index in range(block_count):
         at = blocks_at + index * 20
         next_block, file_index, size, file_offset, stream_offset = struct.unpack_from("<5I", header, at)
-        assert stream_offset == old_end
-        chunk = payload[stream_offset:stream_offset + size]
-        assert len(chunk) == size
-        old_end = stream_offset + size
-        if file_index == menu_index:
-            assert menu_record[1] <= index <= menu_record[2]
-            assert chunk == original_menu[file_offset:file_offset + size]
-            if file_offset == 0 and size in (0x30, 0x90):
-                chunk = replacement[:size]
-            else:
-                assert (file_offset, size) == (original_be, original_be_size)
-                file_offset, size = replacement_be, replacement_be_size
-                chunk = replacement[file_offset:file_offset + size]
-            replaced.append(index)
-        struct.pack_into("<5I", header, at, next_block, file_index, size, file_offset, len(rewritten))
+        if stream_offset != old_end or size > len(payload) - old_end or file_index >= file_count:
+            raise ValueError("Invalid startup cache read")
+        old_end += size
+        chunk = payload[stream_offset:old_end]
+        if index in edits:
+            owner, following, original, updated = edits[index]
+            if (file_index, next_block) != (owner, following) or (file_offset, chunk) != original:
+                raise ValueError("Cached read differs from the supplied source")
+            file_offset, chunk = updated
+        struct.pack_into("<III", header, at + 8, len(chunk), file_offset, len(rewritten))
         rewritten.extend(chunk)
-    assert old_end == len(payload)
-    assert replaced == list(range(menu_record[1], menu_record[2] + 1)) and len(replaced) == 3
-    return header + zlib.compress(rewritten, level=9)
+    if old_end != len(payload):
+        raise ValueError("Unreferenced startup cache data")
+    return header + zlib.compress(rewritten, level=level)
+
+
+def compile_menu_archive(source, original_menu, replacement):
+    return replace_cached_reads(source, {
+        b"gui\\cubewnd.xcr": (registry_reads(original_menu), registry_reads(replacement)),
+    })
 
 
 def menu_source_hashes(menu_source, archive_source):

@@ -13,6 +13,8 @@ struct PreviewFrameDiagnostics {
     uint32_t producerThreadId=0;
     uint64_t producerCreation100ns=0;
     int64_t producerReplayUs=-1;
+    // Entry to the final publication, before it can block on a full queue.
+    int64_t producerReadyNs=-1;
     int64_t producerBoundaryNs=0,producerPeriodStartNs=0;
     int64_t producerWallNs=-1,producerCpuNs=-1;
     uint64_t publishWallNs=0,publishWaitNs=0;

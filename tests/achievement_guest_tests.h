@@ -1,9 +1,11 @@
 #pragma once
 #include "runtime/native/achievements.h"
+#include "runtime/native/recomp_launcher.h"
 #include "runtime/native/objects.h"
 #include "runtime/native/storage.h"
 #include <atomic>
 #include <charconv>
+#include <cwchar>
 #include <fstream>
 #include <iterator>
 
@@ -70,6 +72,13 @@ static void testAchievementGuest(PPCContext& ctx) {
     PPC_LOOKUP_FUNC(base, PPC_CODE_BASE) = achievementApcProbe;
     std::vector<uint32_t> handles;
     std::vector<HANDLE> workerProcesses;
+    wchar_t staleName[14]{};
+    swprintf_s(staleName, L"~%08X0000", unsigned(GetCurrentProcessId()));
+    const auto staleExport = root / "achievements" / staleName;
+    // A 259-unit final name fits Win32 even when appending a suffix would fail.
+    const auto shortest = (root / L"x" / L"achievements" / L"545407EE.toml").native().size();
+    const auto deep = shortest < MAX_PATH ? root / std::wstring(MAX_PATH - shortest, L'x')
+                                          : std::filesystem::path{};
     auto close = [&](uint32_t handle) {
         ctx.r3.u64 = handle;
         __imp__NtClose(ctx, base);
@@ -77,6 +86,7 @@ static void testAchievementGuest(PPCContext& ctx) {
         handles.erase(std::remove(handles.begin(), handles.end(), handle), handles.end());
     };
     auto cleanup = [&] {
+        DarkRecomp::Native::RecompLauncher::stop();
         for (HANDLE worker : workerProcesses) {
             if (WaitForSingleObject(worker, 0) == WAIT_TIMEOUT) {
                 TerminateProcess(worker, 1); WaitForSingleObject(worker, 1000);
@@ -103,6 +113,20 @@ static void testAchievementGuest(PPCContext& ctx) {
         std::filesystem::remove(root / "race", ec);
         std::filesystem::remove(root / "external" / "achievements.dat", ec);
         std::filesystem::remove(root / "external", ec);
+        std::filesystem::remove(root / "saves" / "achievements.dat", ec);
+        std::filesystem::remove(root / "saves", ec);
+        std::filesystem::remove(root / "achievements" / "545407EE.toml", ec);
+        std::filesystem::remove(root / ".1414793198.1", ec);
+        std::filesystem::remove(staleExport, ec);
+        if (!deep.empty()) {
+            std::filesystem::remove(deep / "saves" / "achievements.dat", ec);
+            std::filesystem::remove(deep / "saves", ec);
+            std::filesystem::remove(deep / "achievements" / "545407EE.toml", ec);
+            std::filesystem::remove(deep / ".1414793198.1", ec);
+            std::filesystem::remove(deep / "achievements", ec);
+            std::filesystem::remove(deep, ec);
+        }
+        std::filesystem::remove(root / "achievements", ec);
         std::filesystem::remove(root, ec);
     };
     const uint32_t sizeOut = scratch, handleOut = scratch + 4, countOut = scratch + 8;
@@ -419,6 +443,79 @@ static void testAchievementGuest(PPCContext& ctx) {
         const auto merged = Ach::snapshot();
         check(merged.error.empty() && entry(merged, 0).unlockedAt && entry(merged, 39).unlockedAt,
               "concurrent processes lost an achievement unlock");
+        // A synthetic Unix session under Windows selects the offline Proton
+        // watcher. No pipe, launcher account or real save is used.
+        namespace Launcher = DarkRecomp::Native::RecompLauncher;
+        const auto exported = root / "achievements" / "545407EE.toml";
+        std::filesystem::create_directory(root / "saves");
+        Save::SetSaveRootOverride(root / "saves"); Ach::reset();
+        check(SetEnvironmentVariableW(L"RL_SESSION", L"/tmp/RecompLauncher/000000000000.sock"),
+              "could not select the private launcher fixture");
+        Launcher::start(true);
+        check(!std::filesystem::exists(exported), "scripted play exported achievements");
+        Launcher::stop();
+        { std::filesystem::create_directory(root / "achievements");
+          std::ofstream stale(staleExport, std::ios::binary); stale << "prior run"; }
+        Launcher::prepareProfileFiles(root);
+        check(fileBytes(root / ".1414793198.1") == "DarkRecomp 545407EE setup 1\n",
+              "launcher setup did not publish the profile receipt");
+        check(fileBytes(staleExport) == "prior run", "launcher overwrote another process's temporary");
+        if (!deep.empty()) {
+            Launcher::prepareProfileFiles(deep);
+            const auto table = deep / "achievements" / "545407EE.toml";
+            check(table.native().size() == MAX_PATH - 1 && fileBytes(table) == "# DarkRecomp achievement export\n",
+                  "a temporary name exhausted the available launcher path");
+            Save::SetSaveRootOverride(deep / "saves"); Ach::reset();
+            Launcher::start(false);
+            check(award(0) == 0, "a long launcher profile lost the local achievement");
+            Launcher::stop();
+            Ach::reset();
+            const auto time = entry(Ach::snapshot(), 0).unlockedAt;
+            check(time && fileBytes(table).find("[unlocked.0]\nfiletime = " + std::to_string(time)) != std::string::npos,
+                  "long profile lost a saved unlock during export");
+            // No further award will repair a locked final export. A reader
+            // releases its handle before shutdown and the watcher gets one retry.
+            Launcher::start(false);
+            const HANDLE reader = CreateFileW(table.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(reader != INVALID_HANDLE_VALUE, "could not hold final export");
+            const auto status = award(39);
+            CloseHandle(reader);
+            check(status == 0 && fileBytes(table).find("[unlocked.39]") == std::string::npos,
+                  "held launcher file affected the local award or was overwritten");
+            const auto finalTime = entry(Ach::snapshot(), 39).unlockedAt;
+            const auto durable = fileBytes(deep / "saves" / "achievements.dat");
+            Launcher::stop();
+            check(finalTime && fileBytes(table).find("[unlocked.39]\nfiletime = " + std::to_string(finalTime)) !=
+                      std::string::npos && fileBytes(deep / "saves" / "achievements.dat") == durable,
+                  "shutdown did not recover a held final export");
+            Save::SetSaveRootOverride(root / "saves"); Ach::reset();
+        }
+        // Hold the existing export exclusively through startup. After release
+        // the first saved award must update the table without another launch.
+        const HANDLE occupied = CreateFileW(exported.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(occupied != INVALID_HANDLE_VALUE, "could not reserve private launcher file");
+        Launcher::start(false);
+        CloseHandle(occupied);
+        check(award(0) == 0, "launcher fixture did not save");
+        const auto exportedZero = fileBytes(exported);
+        const auto expectedZero = "[unlocked.0]\nfiletime = " + std::to_string(entry(Ach::snapshot(), 0).unlockedAt);
+        check(exportedZero.find(expectedZero) != std::string::npos, "launcher lost original FILETIME or ID zero");
+        const auto written = std::filesystem::last_write_time(exported);
+        check(award(0) == 0 && award(9999) != 0 && fileBytes(exported) == exportedZero &&
+              std::filesystem::last_write_time(exported) == written, "duplicate or invalid award rewrote launcher file");
+        Save::SetSaveRootOverride(blocked); Ach::reset();
+        check(award(39) != 0 && fileBytes(exported) == exportedZero, "failed save exported an achievement");
+        Save::SetSaveRootOverride(root / "saves"); Ach::reset();
+        Launcher::developerAction();
+        check(award(39) == 0 && fileBytes(exported) == exportedZero, "developer action exported a live unlock");
+        Launcher::stop();
+        { std::ofstream out(exported, std::ios::binary); out << "not ours\n"; }
+        Launcher::start(false);
+        check(fileBytes(exported) == "not ours\n", "launcher export replaced an unrelated file");
+        Launcher::stop();
+        SetEnvironmentVariableW(L"RL_SESSION", nullptr);
         Save::SetSaveRootOverride(root); Ach::reset();
         close(event);
         cleanup();

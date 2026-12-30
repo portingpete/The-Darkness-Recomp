@@ -80,7 +80,7 @@ static ArchiveFixture archive(const Bytes& menu, const Bytes& localized,
 }
 struct Fixture {
     std::filesystem::path root, game, bundle;
-    std::vector<std::filesystem::path> privateFiles;
+    std::vector<std::filesystem::path> privateFiles, deepCaches;
     Fixture() {
         root = std::filesystem::temp_directory_path() /
             (L"DarkRecomp-menu-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
@@ -101,6 +101,7 @@ struct Fixture {
             std::filesystem::remove(path, error);
             std::filesystem::remove(path.parent_path(), error);
         }
+        for (const auto& path : deepCaches) std::filesystem::remove(path, error);
         for (const auto* name : {L"CubeWnd.pc.xcr", L"CubeWnd.pc.ru.xcr", L"GameContext_Create.pc.xdf", L"CubeWnd.pc.xcr.source.sha256"})
             std::filesystem::remove(bundle / name, error);
         std::filesystem::remove(game / L"Content/Gui/CubeWnd.xcr", error);
@@ -150,9 +151,29 @@ int main() {
         const auto isolatedCache = fixture.bundle / L"user-cache";
         const auto isolated = prepareNativeMenuAssets(fixture.game, fixture.bundle, false, isolatedCache);
         fixture.retain(isolated);
-        check(isolated.menu == prepared.menu && isolated.archive.parent_path().parent_path() == isolatedCache &&
+        const auto digest = hash(privateArchive);
+        check(isolated.menu == prepared.menu &&
+              (isolated.archive == isolatedCache / digest / L"GameContext_Create.pc.xdf" ||
+               isolated.archive == isolatedCache / (digest + ".xdf")) &&
               read(isolated.archive) == privateArchive,
               "explicit menu cache directory did not isolate the generated archive");
+        // Reproduce a deep managed profile. At 164 characters the normal
+        // archive fits but appending a temporary suffix used to fail. At
+        // 186 characters only the compact content-addressed name fits.
+        for (const size_t length : {164u, 186u}) {
+            const auto prefix = fixture.root.native().size() + 1;
+            if (prefix >= length) continue;
+            const auto cache = fixture.root / std::wstring(length - prefix, L'd');
+            fixture.deepCaches.push_back(cache);
+            const auto deep = prepareNativeMenuAssets(fixture.game, fixture.bundle, false, cache);
+            fixture.retain(deep);
+            const auto expectedPath = length == 164 ? cache / digest / L"GameContext_Create.pc.xdf" :
+                                                       cache / (digest + ".xdf");
+            check(deep.menu == prepared.menu && deep.archive == expectedPath && read(deep.archive) == privateArchive,
+                  "deep user profile lost the localized menu override");
+            check(prepareNativeMenuAssets(fixture.game, fixture.bundle, false, cache).archive == expectedPath,
+                  "deep user profile failed to reuse its generated menu cache");
+        }
         check(read(archivePath) == localized.data && read(menuPath) == sourceMenu && read(prepared.archive) == privateArchive,
               "explicit menu cache changed source or legacy cache bytes");
         const auto blockedCache = fixture.bundle / L"blocked-cache";

@@ -43,19 +43,6 @@ inline constexpr auto colorRows=[] {
     return masks;
 }();
 
-// The replicated 5/6-bit channel bits from each byte of an RGB565 endpoint
-// occupy disjoint output bits. Expand the two bytes independently.
-template<unsigned Shift> inline constexpr auto endpointBytes = [] {
-    std::array<uint32_t, 256> table{};
-    for (unsigned i = 0; i < table.size(); ++i) {
-        const unsigned word = i << Shift;
-        const unsigned r = word >> 11, g = (word >> 5) & 63, b = word & 31;
-        table[i] = ((r << 3) | (r >> 2)) | (((g << 2) | (g >> 4)) << 8)
-                 | (((b << 3) | (b >> 2)) << 16) | 0xff000000u;
-    }
-    return table;
-}();
-
 template<bool WithAlpha>
 __attribute__((target("ssse3"))) inline void expand(const uint8_t* blocks, unsigned width,
         size_t first, size_t end, uint8_t* pixels) noexcept {
@@ -66,10 +53,18 @@ __attribute__((target("ssse3"))) inline void expand(const uint8_t* blocks, unsig
     uint8_t* rowStart = pixels + (first / columns) * 4 * pitch;
     for (size_t i = first; i < end; ++i, block += bytes) {
         const uint8_t* color = block + (WithAlpha ? 8 : 0);
-        const auto c0 = endpointBytes<0>[color[0]] | endpointBytes<8>[color[1]];
-        const auto c1 = endpointBytes<0>[color[2]] | endpointBytes<8>[color[3]];
-        const auto endpoints = _mm_unpacklo_epi8(_mm_unpacklo_epi32(
-            _mm_cvtsi32_si128(int(c0)), _mm_cvtsi32_si128(int(c1))), _mm_setzero_si128());
+        int32_t packed;
+        std::memcpy(&packed, color, sizeof(packed));
+        const auto fields = _mm_shuffle_epi8(_mm_cvtsi32_si128(packed),
+            _mm_setr_epi8(0,1,0,1,0,1,-1,-1,2,3,2,3,2,3,-1,-1));
+        // Shift each RGB565 component into the high bits of a 16-bit lane.
+        const auto high = _mm_mullo_epi16(fields, _mm_setr_epi16(1,32,2048,0,1,32,2048,0));
+        const auto rgb = _mm_and_si128(high, _mm_setr_epi16(-2048,-1024,-2048,0,-2048,-1024,-2048,0));
+        const auto rgba = _mm_or_si128(rgb, _mm_setr_epi16(0,0,0,-1,0,0,0,-1));
+        // Replicate the top bits using one multiply. For 5-bit channels
+        // ((v << 11) * 264) >> 16 = 8*v + (v >> 2). For 6 bits the result
+        // is 4*v + (v >> 4). Both alpha lanes start at 65535 and give 255.
+        const auto endpoints = _mm_mulhi_epu16(rgba, _mm_setr_epi16(264,260,264,256,264,260,264,256));
         const auto reversed = _mm_shuffle_epi32(endpoints, 0x4e);
         const auto sum = _mm_add_epi16(endpoints, reversed);
         __m128i mixed;

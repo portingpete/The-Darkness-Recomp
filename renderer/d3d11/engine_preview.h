@@ -91,7 +91,7 @@ public:
     EnginePreviewD3D11(ID3D11Device*, ID3D11DeviceContext*, IDXGISwapChain*,
                        uint32_t renderWidth = 0, uint32_t renderHeight = 0, uint32_t scale = 1,
                        bool highPrecisionDisplay = false, bool stretchToFill = false,
-                       const std::function<void()>& startup = {});
+                       const std::function<void()>& startup = {}, unsigned shaderWorkers = 3);
     // Window-thread-only, after the last part of a frame. Logical guest extents
     // must stay fixed; all old targets remain usable if preparing a resize fails.
     bool resizeRenderTarget(uint32_t width,uint32_t height,uint32_t scale);
@@ -116,7 +116,7 @@ public:
     WorldRendererD3D11::WorkCounters workCounters() const {return world_?world_->workCounters():WorldRendererD3D11::WorkCounters{};}
     size_t textureBudget() const {return world_->textureBudget();}
     // Between complete frames only; optional preloading cannot change bindings.
-    bool preloadImage(const std::shared_ptr<const ColorImage>& image);
+    size_t preloadImage(const std::shared_ptr<const ColorImage>& image);
     void configureTextureMods(const TextureMods::Config&);
     void stopTextureMods() noexcept {if(world_)world_->stopTextureMods();}
     uint32_t readPixel(uint32_t x, uint32_t y);

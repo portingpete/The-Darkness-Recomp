@@ -10,7 +10,7 @@ static void require(bool value,const char* message) {
 }
 
 namespace {
-bool rejectDefault, rejectAll, defaultWorked;
+bool rejectDefault, rejectAll, rejectExplicit, defaultWorked;
 unsigned defaultAttempts, explicitAttempts;
 HRESULT WINAPI testDeviceCreation(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver, HMODULE software,
                                   UINT flags, const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk,
@@ -25,6 +25,7 @@ HRESULT WINAPI testDeviceCreation(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver,
         require(SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter1))) &&
                 SUCCEEDED(adapter1->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE),
                 "Fallback tried a software adapter");
+        if (rejectExplicit) return DXGI_ERROR_UNSUPPORTED;
     } else {
         ++defaultAttempts;
         require(driver == D3D_DRIVER_TYPE_HARDWARE, "Default adapter must use the hardware driver");
@@ -52,6 +53,54 @@ void hardwareFallbackContract() {
     require(DarkRecomp::createHardwareDevice(device, context, testDeviceCreation) == DXGI_ERROR_UNSUPPORTED &&
             !device && !context && defaultAttempts == 3 && explicitAttempts > 0,
             "Exhausted hardware adapters should report device creation failure");
+    rejectAll = rejectDefault = false;
+    ComPtr<IDXGIFactory6> ranked;
+    ComPtr<IDXGIAdapter1> best;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&ranked))) &&
+        SUCCEEDED(ranked->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                    IID_PPV_ARGS(&best)))) {
+        defaultAttempts = explicitAttempts = 0;
+        require(SUCCEEDED(DarkRecomp::createHardwareDevice(device, context, testDeviceCreation,
+                          DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)) && explicitAttempts && device && context,
+                "Preferred hardware enumeration skipped a working adapter");
+        DXGI_ADAPTER_DESC1 desc{};
+        constexpr D3D_FEATURE_LEVEL required = D3D_FEATURE_LEVEL_11_0;
+        if (SUCCEEDED(best->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            SUCCEEDED(D3D11CreateDevice(best.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+                      &required, 1, D3D11_SDK_VERSION, nullptr, nullptr, nullptr))) {
+            ComPtr<IDXGIDevice> actual;
+            ComPtr<IDXGIAdapter> chosen;
+            DXGI_ADAPTER_DESC selected{};
+            require(!defaultAttempts && SUCCEEDED(device.As(&actual)) && SUCCEEDED(actual->GetAdapter(&chosen)) &&
+                    SUCCEEDED(chosen->GetDesc(&selected)) &&
+                    selected.AdapterLuid.HighPart == desc.AdapterLuid.HighPart &&
+                    selected.AdapterLuid.LowPart == desc.AdapterLuid.LowPart, "Did not use DXGI's preferred GPU");
+        }
+        const bool preferredWorked = defaultAttempts == 0;
+        if (defaultWorked) {
+            rejectExplicit = true;
+            defaultAttempts = explicitAttempts = 0;
+            require(SUCCEEDED(DarkRecomp::createHardwareDevice(device, context, testDeviceCreation,
+                              DXGI_GPU_PREFERENCE_MINIMUM_POWER)) && explicitAttempts && defaultAttempts == 1,
+                    "Preferred-adapter failure lost the working default path");
+            rejectExplicit = false;
+        }
+        if (defaultWorked && preferredWorked) {
+            defaultAttempts = explicitAttempts = 0;
+            unsigned rejectedDisplays = 0, acceptedDisplays = 0;
+            const auto result = DarkRecomp::createHardwareDevice(device, context, testDeviceCreation,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, [&] {
+                    if (!defaultAttempts) {
+                        ++rejectedDisplays;
+                        throw std::runtime_error("Simulated preferred swap-chain failure");
+                    }
+                    ++acceptedDisplays;
+                });
+            require(SUCCEEDED(result) && rejectedDisplays && acceptedDisplays == 1 &&
+                    defaultAttempts == 1 && device && context,
+                    "Preferred device lost the working system display after presentation failure");
+        }
+    }
 }
 }
 struct Window {

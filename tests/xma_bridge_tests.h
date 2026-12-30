@@ -123,7 +123,7 @@ static void testPcmReplacement(const char* path) {
     check(switched, "Split TV test did not exercise late packet matching");
 }
 
-static void testPcmPrefix(const char* path) {
+static void testPcmPrefix(const char* path, bool locationRequired) {
     check(bool(memory->audioMods()), "Stereo replacement test pack missing");
     std::ifstream input(path, std::ios::binary);
     const auto bytes = std::filesystem::file_size(path);
@@ -159,6 +159,17 @@ static void testPcmPrefix(const char* path) {
           !pack->match(first, second, 48000, 2, duskfall), "Source hint overrode packet or format mismatch");
     for (unsigned i = 0; i < 4; ++i) located.accept(other.data() + 2048 * i);
     check(!located, "Changed packets did not cancel a source-assisted match");
+    auto unidentified = pack->match(first, second, 44100, 2, std::nullopt);
+    unidentified.preview(target, {});
+    check(bool(unidentified) == !locationRequired, "Missing source record handled incorrectly");
+    if (locationRequired) {
+        for (size_t i = 0; i < target.size(); i += 2048) {
+            unidentified.accept(target.data() + i);
+            check(!unidentified && unidentified.take(512).empty(),
+                  "A matching carrier stream with no bank location played the extra voice");
+        }
+        return;
+    }
     xma_batch_fixture::Buffers fixture;
     fixture.create(uint32_t(target.size()));
     const auto context = fixture.contexts[0];

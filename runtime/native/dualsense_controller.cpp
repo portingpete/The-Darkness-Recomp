@@ -1,6 +1,7 @@
 #include "input.h"
 #include "dualsense_controller.h"
 #include <cstring>
+#include <cstdlib>
 
 namespace DarkRecomp::Native {
 #if defined(__APPLE__)
@@ -64,8 +65,14 @@ DWORD WINAPI controllerVibration(DWORD host,XINPUT_VIBRATION* value) noexcept {
 bool playStationSlot(uint32_t host) {return host<4;}
 }
 ControllerApi productionControllerApi() {
+    const char* mode = std::getenv("DARK_CONTROLLER");
+    // XInput-only keeps native HID discovery out of the way of Steam Input.
+    if (mode && !std::strcmp(mode, "xinput")) return ControllerApi{};
     ControllerApi api{controllerState,controllerCapabilities,controllerVibration,&GetTickCount64};
-    api.hostCount=8;api.playStation=playStationSlot;return api;
+    api.hostCount=mode && !std::strcmp(mode, "dualsense") ? 4 : 8;
+    api.playStation=playStationSlot;
+    api.hidSlotCount=4;
+    return api;
 }
 #endif
 }

@@ -4,7 +4,9 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <exception>
+#include <future>
 #include <new>
 #include <stdexcept>
 #include <thread>
@@ -150,6 +152,108 @@ static void guardedFaultPoolContract(uint8_t* base,const EngineVertexBindingSnap
 
     put(base,bank+dirtyRow*16,0);
 }
+// Use the real streaming queue and CPU-only histogram commands. The producer
+// must be able to start the next frame after the first part is taken, even
+// when this frame still has an unconsumed tail. A disabled queue must wake it.
+static void frameQueueContract(PreviewFrameQueue mode,bool split,bool stop) {
+    using namespace std::chrono_literals;
+    std::promise<void> publishing;
+    auto ready=publishing.get_future();
+    std::future<void> worker;
+    struct Release { ~Release() {setPreviewFrameBackpressure(false);} } release;
+    setPreviewFrameTimelineEnabled(true);
+    setPreviewFrameBackpressure(true,true,mode);
+    worker=std::async(std::launch::async,[&] {
+        const unsigned pairs=split?257:1;
+        for(unsigned i=0;i<pairs;++i) {
+            previewBeginHistogram(0);
+            previewEndHistogram();
+        }
+        publishing.set_value();
+        previewEndFrame();
+    });
+    require(ready.wait_for(2s)==std::future_status::ready,"Frame producer did not reach publication");
+    if(mode==PreviewFrameQueue::Paced)
+        require(worker.wait_for(30ms)==std::future_status::timeout,"Paced producer ran past an unstarted frame");
+    else
+        require(worker.wait_for(2s)==std::future_status::ready,"Buffered producer lost its spare slots");
+    if(stop)setPreviewFrameBackpressure(false);
+    std::vector<DarkRecomp::SimpleMesh> commands;
+    auto consume=[&](bool first,bool last,size_t expected) {
+        PreviewFramePart part;
+        require(takePreviewFrame(commands,2000,&part) && part.first==first && part.last==last &&
+                commands.size()==expected,"Frame queue changed a streamed command boundary");
+        require(part.diagnostics.has_value()==last,"Frame timing belongs to the final batch");
+        if(last) {
+            const auto& d=*part.diagnostics;
+            require(d.producerReadyNs>=0 && d.producerReadyNs<=d.producerBoundaryNs &&
+                    uint64_t(d.producerBoundaryNs-d.producerReadyNs)<=d.publishWallNs,
+                    "Final batch readiness must precede publication");
+            if(!split)require(uint64_t(d.producerBoundaryNs-d.producerReadyNs)==d.publishWallNs,
+                              "Single-part readiness must include the entire publication wait");
+        }
+        for(size_t i=0;i<commands.size();i+=2)
+            require(commands[i].worldQuery && commands[i].worldQueryBegin && !commands[i+1].worldQueryBegin &&
+                    commands[i].worldQuery==commands[i+1].worldQuery,"Frame queue reordered histogram commands");
+    };
+    if(!stop)consume(true,!split,split?512:2);
+    require(worker.wait_for(2s)==std::future_status::ready,"Frame start or shutdown stranded the producer");
+    worker.get();
+    if(stop || split)consume(!split,true,2);
+    require(!takePreviewFrame(commands),"Frame queue delivered a completed part twice");
+    setPreviewFrameTimelineEnabled(false);
+}
+
+static void pacedBatchContract() {
+    using namespace std::chrono_literals;
+    std::future<void> worker;
+    struct Release { ~Release() {setPreviewFrameBackpressure(false);} } release;
+    setPreviewFrameBackpressure(true,true,PreviewFrameQueue::Paced);
+    std::vector<DarkRecomp::SimpleMesh> batch;
+    auto exercise=[&](size_t depth) {
+        std::promise<void> full,advanced;
+        auto filled=full.get_future(),next=advanced.get_future();
+        worker=std::async(std::launch::async,[depth,full=std::move(full),advanced=std::move(advanced)]() mutable {
+            for(size_t i=0;i<=(depth+1)*256;++i) {
+                previewBeginHistogram(0);
+                previewEndHistogram();
+                if(i==depth*256)full.set_value();
+            }
+            advanced.set_value();
+            previewEndFrame();
+        });
+        require(filled.wait_for(2s)==std::future_status::ready,"Paced queue blocked light batches too early");
+        require(next.wait_for(30ms)==std::future_status::timeout,"Paced queue exceeded its part bound");
+        for(size_t i=0;i<depth+2;++i) {
+            PreviewFramePart part;
+            const bool last=i==depth+1;
+            require(takePreviewFrame(batch,2000,&part) && part.first==(i==0) && part.last==last &&
+                    batch.size()==(last?2:512),"Paced queue changed batch sizes or lost a batch");
+            if(i==0)require(next.wait_for(2s)==std::future_status::ready,"Dequeue did not free a slot");
+            if(i==1)require(worker.wait_for(2s)==std::future_status::ready,"Paced queue waited past frame start");
+        }
+        worker.get();
+        require(!takePreviewFrame(batch),"Extra paced batch");
+    };
+    // The first frame needs more than the six light batches that fit.
+    // Keep the tighter limit until a frame fits either queue.
+    exercise(previewPacedPartDepth);
+    exercise(previewReadyPartDepth);
+    exercise(previewReadyPartDepth);
+    worker=std::async(std::launch::async,[] {
+        for(size_t i=0;i<previewReadyPartDepth*256+1;++i) {
+            previewBeginHistogram(0);
+            previewEndHistogram();
+        }
+        previewEndFrame();
+    });
+    for(size_t i=0;i<=previewReadyPartDepth;++i)
+        require(takePreviewFrame(batch,2000),"Paced queue lost a recovery batch");
+    require(worker.wait_for(2s)==std::future_status::ready,"Paced queue stuck at recovery");
+    worker.get();
+    exercise(previewPacedPartDepth);
+}
+
 int main() {
     auto* base=static_cast<uint8_t*>(VirtualAlloc(nullptr,0x100000000ull,MEM_RESERVE,PAGE_NOACCESS));
     try {
@@ -227,6 +331,11 @@ int main() {
             frame.clear();
             require(weak.expired(),"Preview accounting pinned transferred geometry after release");
         }
+        frameQueueContract(PreviewFrameQueue::Buffered,false,false);
+        frameQueueContract(PreviewFrameQueue::Paced,false,false);
+        frameQueueContract(PreviewFrameQueue::Paced,true,false);
+        frameQueueContract(PreviewFrameQueue::Paced,false,true);
+        pacedBatchContract();
         const auto beforeRounds=worldCaptureCounters();
         for(unsigned round=0;round<3;++round) {
             std::array<std::vector<HeldDraw>,8> held;

@@ -3,6 +3,9 @@
 namespace DarkRecomp {
 // Narrow test access lets the real GPU cache be filled with tiny fixtures.
 struct WorldImageBudgetTestAccess {
+    static ID3D11ShaderResourceView* view(WorldRendererD3D11& renderer,const ColorImage* image) {
+        return renderer.images_.at(image).view.Get();
+    }
     static size_t residentBytes(const WorldRendererD3D11& renderer) {return renderer.imageBytes_;}
     static size_t setBudget(WorldRendererD3D11& renderer,size_t budget) {
         const auto previous=renderer.imageBudget_;renderer.imageBudget_=budget;return previous;
@@ -88,6 +91,8 @@ static void imagePreloadBudgetContract(WorldRendererD3D11& renderer,ID3D11Device
             "Active GPU texture was reuploaded after speculative cache pressure");
     std::puts("ImagePreloadBudget: exact fit, full-cache hits, refused uploads, unchanged bindings and cold-first normal eviction passed.");
 }
+
+#include "world_native_bc_tests.h"
 
 static void imageBudgetRecoveryContract(ID3D11Device* device,ID3D11DeviceContext* context) {
     using Access=DarkRecomp::WorldImageBudgetTestAccess;
@@ -195,6 +200,21 @@ static void imageBudgetRecoveryContract(ID3D11Device* device,ID3D11DeviceContext
     // Leaving the view must retire the old priority without manual cleanup.
     renderer.beginFrame();renderer.beginFrame();drawColor(0);drawColor(1);
     require(!Access::contains(renderer,images[2].get()),"Old view monopolized the reduced cache");
+    nativeBcContract(renderer,device,context);
+    // The three 4x4 BC1 images occupy 24 bytes in all. At the same capacity
+    // a single expanded image would already displace its predecessor.
+    Access::applyBudget(renderer,1);
+    Access::applyBudget(renderer,24);
+    for(unsigned color=0;color<3;++color)images[color]=bcFixture(4,1,1,false,color);
+    const auto beforeBlocks=renderer.imageUploadCount();
+    for(unsigned pass=0;pass<4;++pass)for(unsigned color=0;color<3;++color)demand(color);
+    require(renderer.imageUploadCount()==beforeBlocks+3 && Access::residentBytes(renderer)==24,
+            "Original BC textures thrashed a cache that holds every requested block");
+    Access::applyBudget(renderer,1);
+    Access::applyBudget(renderer,24);
+    demand(2);
+    require(renderer.imageUploadCount()==beforeBlocks+4 && Access::residentBytes(renderer)==8,
+            "Evicted BC texture retained a stale view or expanded byte count");
     context->ClearState();
     std::puts("ImageBudgetRecovery passed: cyclic pressure, recovered warm residency, unchanged capacity, boundary shrink, retained binding and exact demanded pixels.");
 }

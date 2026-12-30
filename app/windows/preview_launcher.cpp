@@ -1,24 +1,13 @@
 #include <windows.h>
 #include <shellapi.h>
+#include "native_launch_paths.h"
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
-// Quote one Windows command-line argument, including trailing backslashes.
-std::wstring quote(const std::filesystem::path& path) {
-    std::wstring result = L"\"";
-    size_t slashes = 0;
-    for (wchar_t c : path.wstring()) {
-        if (c == L'\\') { ++slashes; continue; }
-        result.append(c == L'\"' ? slashes * 2 + 1 : slashes, L'\\');
-        slashes = 0;
-        result += c;
-    }
-    result.append(slashes * 2, L'\\');
-    return result + L'\"';
-}
+using DarkRecomp::quotePathArgument;
 struct Handle {
     HANDLE value = INVALID_HANDLE_VALUE;
     ~Handle() { if (value != INVALID_HANDLE_VALUE && value) CloseHandle(value); }
@@ -126,9 +115,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             else if (option == L"--shadow-capture") shadowCapture = true;
             else if (option == L"--display-1080p60") displayRequest = DisplayRequest::Require1080p60;
             else if (option == L"--prefer-display-1080p60") displayRequest = DisplayRequest::Prefer1080p60;
-            else if(option==L"--game-dir") {
-                if(++i==argumentCount)throw std::runtime_error("--game-dir requires a directory.");
-                requestedGameDirectory=std::filesystem::absolute(rawArguments[i]);
+            else if(option==L"--game-dir" || option==L"--rom" || option==L"--game") {
+                requestedGameDirectory=DarkRecomp::gameDirectoryArgument(option, i+1<argumentCount?rawArguments[++i]:L"");
             }
             else forwarded.push_back(option);
         }
@@ -137,18 +125,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (!length || length >= module.size()) throw std::runtime_error("Cannot locate the preview launcher.");
         const auto binaryDirectory = std::filesystem::path(module.data()).parent_path();
         const auto executable = binaryDirectory / L"DarkRecomp.exe";
-        auto root = binaryDirectory;
-        bool found = false;
-        if(!requestedGameDirectory.empty()) {
-            found=std::filesystem::is_regular_file(requestedGameDirectory/L"default.xex");
-            root=requestedGameDirectory.parent_path();
-        }
-        else for (unsigned i = 0; i < 4; ++i) {
-            if (std::filesystem::is_regular_file(root / L"Darkness/default.xex")) { found = true; break; }
-            root = root.parent_path();
-        }
-        if (!found || !std::filesystem::is_regular_file(executable))
-            throw std::runtime_error("Keep this launcher beside DarkRecomp.exe in the built project, with the original Darkness assets present.");
+        // Logs and the working directory belong to the portable install,
+        // including when the selected game is on a read-only volume.
+        const auto root = DarkRecomp::releaseDirectory(binaryDirectory);
+        if (!std::filesystem::is_regular_file(executable))
+            throw std::runtime_error("Keep this launcher beside DarkRecomp.exe in the built project.");
+        if (!requestedGameDirectory.empty() && !DarkRecomp::completeDump(requestedGameDirectory))
+            throw std::runtime_error("Select an extracted Xbox 360 game folder containing default.xex, Content and System.");
 
         SYSTEMTIME now{};
         GetSystemTime(&now);
@@ -168,15 +151,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (log.value == INVALID_HANDLE_VALUE || input.value == INVALID_HANDLE_VALUE)
             throw std::runtime_error("Cannot open the preview diagnostic log.");
 
-        std::wstring command = quote(executable) + L" --game-dir " + quote(root / L"Darkness") +
-            L" --timeout-ms 0 --engine-preview --trace-frame-hitches" + (muted ? L" --mute" : L"");
-        if(!requestedGameDirectory.empty())command=quote(executable)+L" --game-dir "+quote(requestedGameDirectory)+
-            L" --timeout-ms 0 --engine-preview --trace-frame-hitches"+(muted?L" --mute":L"");
-        for(const auto& option:forwarded)command+=L" "+quote(std::filesystem::path(option));
+        std::wstring command = quotePathArgument(executable);
+        if(!requestedGameDirectory.empty())command+=L" --game-dir "+quotePathArgument(requestedGameDirectory);
+        command+=L" --timeout-ms 0 --engine-preview --trace-frame-hitches";
+        if(muted)command+=L" --mute";
+        for(const auto& option:forwarded)command+=L" "+quotePathArgument(std::filesystem::path(option));
         // Captures synchronously read back the GPU and write a full BMP on the
         // display thread. Keep that diagnostic work out of normal gameplay.
-        if (captureFrames) command += L" --preview-frame " + quote(evidence / L"preview.bmp");
-        if (shadowCapture) command += L" --shadow-capture " + quote(evidence / L"render");
+        if (captureFrames) command += L" --preview-frame " + quotePathArgument(evidence / L"preview.bmp");
+        if (shadowCapture) command += L" --shadow-capture " + quotePathArgument(evidence / L"render");
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         startup.dwFlags = STARTF_USESTDHANDLES;

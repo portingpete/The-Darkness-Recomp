@@ -104,7 +104,8 @@ static uint32_t storageReadProfile(PPCContext& ctx, uint8_t* base, uint32_t titl
 }
 
 static uint32_t storageOpenFile(PPCContext& ctx, uint8_t* base, const char* name, uint32_t access,
-                                uint32_t disposition, uint32_t* handleOut) {
+                                uint32_t disposition, uint32_t* handleOut, uint32_t options = 0x60,
+                                uint32_t sharing = 3, uint32_t* information = nullptr) {
     uint32_t scratch = memory->allocate(4096);
     if (!scratch) throw std::runtime_error("save file fixture allocation failed");
     size_t length = strlen(name);
@@ -115,21 +116,182 @@ static uint32_t storageOpenFile(PPCContext& ctx, uint8_t* base, const char* name
     memory->write32(scratch + 16, uint32_t(length << 16) | uint32_t(length + 1));
     memory->write32(scratch + 20, scratch + 1024);
     ctx.r3.u64 = scratch + 80;
-    // Fixed sync mode 0x60 requires SYNCHRONIZE per NtCreateFile docs; the
+    // Default sync mode 0x60 requires SYNCHRONIZE per NtCreateFile docs; the
     // caller-supplied read/write rights are preserved.
     ctx.r4.u64 = access | SYNCHRONIZE;
     ctx.r5.u64 = scratch;
     ctx.r6.u64 = scratch + 64;
     ctx.r7.u64 = 0;
     ctx.r8.u64 = 0;
-    ctx.r9.u64 = 3;
+    ctx.r9.u64 = sharing;
     ctx.r10.u64 = disposition;
-    memory->write32(ctx.r1.u32 + 84, 0x60);
+    memory->write32(ctx.r1.u32 + 84, options);
     __imp__NtCreateFile(ctx, base);
     uint32_t status = ctx.r3.u32;
     if (handleOut) *handleOut = memory->read32(scratch + 80);
+    if (information) *information = memory->read32(scratch + 68);
     memory->release(scratch);
     return status;
+}
+
+// Retail profile, chapter and checkpoint writes have two opens and no guest
+// flush. Exercise those exact flags through the native hooks on disposable data.
+static void testRetailSavePublication(PPCContext& ctx, const std::filesystem::path& root, uint32_t scratch) {
+    namespace Storage = DarkRecomp::Native::Storage;
+    auto* base = memory->base();
+    const auto directory = root / "00000001_DEFAULT";
+    const auto target = directory / "Checkpoint";
+    std::string current;
+    const uint32_t buffer = memory->allocate(65536);
+    check(buffer != 0, "could not allocate padded save");
+    const uint32_t ios = scratch + 64;
+    const uint32_t number = scratch + 48;
+    const uint32_t alias = scratch + 96;
+    memcpy(base + alias, "savedrive", 10);
+    Storage::ContentInfo content{1, 1, u"Campaign", "DEFAULT"};
+    uint32_t handle = 0;
+    auto begin = [&](uint8_t value) {
+        check(Storage::CreateContent("savedrive", content, current.empty() ? 0x11 : 0x13, nullptr, nullptr) == 0,
+              "retail mount failed");
+        uint32_t info = 0;
+        check(storageOpenFile(ctx, base, "savedrive:\\Checkpoint", 0xC0100080, 5, &handle, 0x48, 1, &info) == 0 &&
+              info == (current.empty() ? 2u : 3u), "retail save overwrite/open result wrong");
+        memset(base + buffer, value, 65536);
+    };
+    auto write = [&](uint64_t offset, uint32_t size) {
+        *reinterpret_cast<uint64_t*>(base + number) = _byteswap_uint64(offset);
+        ctx.r3.u64 = handle;
+        ctx.r4.u64 = ctx.r5.u64 = ctx.r6.u64 = 0;
+        ctx.r7.u64 = ios;
+        ctx.r8.u64 = buffer;
+        ctx.r9.u64 = size;
+        ctx.r10.u64 = number;
+        __imp__NtWriteFile(ctx, base);
+        check(ctx.r3.u32 == 0 && memory->read32(ios + 4) == size, "retail save write failed");
+    };
+    auto verifyLive = [&]() {
+        if (current.empty()) {
+            check(!std::filesystem::exists(target), "unfinished new save visible");
+        } else {
+            std::ifstream file(target, std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(file)), {});
+            check(bytes == current, "retail save changed before successful publication");
+        }
+    };
+    auto close = [&]() {
+        ctx.r3.u64 = handle;
+        __imp__NtClose(ctx, base);
+        check(ctx.r3.u32 == 0, "retail close failed");
+        verifyLive();
+    };
+    auto finalize = [&](uint64_t length) {
+        check(storageOpenFile(ctx, base, "savedrive:\\Checkpoint", 0xC0100080, 1, &handle, 0x60, 1) == 0,
+              "retail save reopen failed");
+        *reinterpret_cast<uint64_t*>(base + number) = _byteswap_uint64(length);
+        for (uint32_t kind : {14u, 20u, 19u}) {
+            ctx.r3.u64 = handle;
+            ctx.r4.u64 = ios;
+            ctx.r5.u64 = number;
+            ctx.r6.u64 = 8;
+            ctx.r7.u64 = kind;
+            __imp__NtSetInformationFile(ctx, base);
+            check(ctx.r3.u32 == 0, "retail final size operation failed");
+        }
+        close();
+    };
+    auto unmount = [&]() {
+        ctx.r3.u64 = alias;
+        ctx.r4.u64 = 0;
+        __imp__XamContentClose(ctx, base);
+        return ctx.r3.u32;
+    };
+    begin('A');
+    write(0, 65536);
+    close();
+    finalize(22543);
+    check(unmount() == 0, "initial retail save publication failed");
+    current.assign(22543, 'A');
+    verifyLive();
+
+    begin('B');
+    write(0, 65536);
+    close();
+    check(Storage::CreateContent("other", content, 2, nullptr, nullptr) == 0x20 &&
+          Storage::DeleteContent(content) == 0x20,
+          "active save could be replaced or deleted during reopen");
+    Storage::ContentInfo separate{1, 1, u"Independent", "OTHER"};
+    check(Storage::CreateContent("other", separate, 2, nullptr, nullptr) == 0 &&
+          Storage::CloseContent("other") == 0, "saving blocked a separate container");
+    check(unmount() == 0x1D, "unterminated save accepted");
+    verifyLive();
+    begin('C');
+    write(0, 4096);
+    write(8192, 4096);
+    close();
+    finalize(10112);
+    check(unmount() == 0x1D, "hole in save accepted");
+    verifyLive();
+    begin('D');
+    write(0, 65536);
+    close();
+    Storage::ClearMounts(); // Discard the session without an XamContentClose.
+    verifyLive();
+#if defined(_WIN32)
+    begin('E');
+    write(0, 65536);
+    close();
+    finalize(8317);
+    HANDLE reader = CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(reader != INVALID_HANDLE_VALUE, "could not block publication");
+    const uint32_t blocked = unmount();
+    CloseHandle(reader);
+    check(blocked == 0x1D, "failed save rename reported success");
+    verifyLive();
+#endif
+    begin('F');
+    write(32768, 32768);
+    write(0, 32768);
+    close();
+    finalize(35731);
+    check(unmount() == 0, "valid out-of-order save failed");
+    current.assign(35731, 'F');
+    verifyLive();
+    // A malformed operation can fail before reaching the host. A complete
+    // earlier buffer and a valid EOF must not hide that later failure.
+    for (unsigned request = 0; request < 3; ++request) {
+        begin(uint8_t('G' + request));
+        write(0, 65536);
+        if (request == 0) {
+            ctx.r3.u64 = handle;
+            ctx.r4.u64 = ctx.r5.u64 = ctx.r6.u64 = 0;
+            ctx.r7.u64 = ios;
+            ctx.r8.u64 = 0; // Invalid guest source.
+            ctx.r9.u64 = 65536;
+            ctx.r10.u64 = number;
+            __imp__NtWriteFile(ctx, base);
+        } else if (request == 1) {
+            ctx.r3.u64 = handle;
+            ctx.r4.u64 = ios;
+            ctx.r5.u64 = number;
+            ctx.r6.u64 = 4; // The allocation size is an eight-byte value.
+            ctx.r7.u64 = 19;
+            __imp__NtSetInformationFile(ctx, base);
+        } else {
+            ctx.r3.u64 = handle;
+            ctx.r4.u64 = 0; // Flush requires a writable status block.
+            __imp__NtFlushBuffersFile(ctx, base);
+        }
+        check(ctx.r3.u32 == 0xc000000d, "malformed save operation succeeded");
+        close();
+        finalize(12435);
+        check(unmount() == 0x1D, "save published after a rejected operation");
+        verifyLive();
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(root))
+        check(!entry.path().filename().string().starts_with("_xcontent.meta.tmp."),
+              "staging file left by normal close or rollback");
+    memory->release(buffer);
 }
 
 static void testNativeStorage(PPCContext& ctx) {
@@ -625,6 +787,24 @@ static void testNativeStorage(PPCContext& ctx) {
               "overwrite precondition file create failed");
         ctx.r3.u64 = handle;
         __imp__NtClose(ctx, base);
+        auto savedPayloadMatches = [&](const std::filesystem::path& directory) {
+            std::ifstream file(directory / "profile.bin", std::ios::binary);
+            uint8_t bytes[sizeof(payload)]{};
+            return file.read(reinterpret_cast<char*>(bytes), sizeof(bytes)) &&
+                   file.peek() == std::char_traits<char>::eof() && !memcmp(bytes, payload, sizeof(bytes));
+        };
+        const auto containerA = testRoot / (std::string("00000001_") + fileA);
+#if defined(_WIN32)
+        // Exercise a real publication failure without changing ACLs or relying
+        // on a full disk. No FILE_SHARE_DELETE on the open directory.
+        HANDLE pin = CreateFileW(containerA.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        check(pin != INVALID_HANDLE_VALUE, "could not hold the prior save directory");
+        uint32_t blocked = storageCreateEx(ctx, base, 0, "savet1", data, 5, dispCell, 0, 0);
+        CloseHandle(pin);
+        check(blocked == 5 && savedPayloadMatches(containerA) && std::filesystem::exists(containerA / "old.bin"),
+              "failed truncate changed the prior save");
+#endif
         check(storageCreateEx(ctx, base, 0, "savet1", data, 2, dispCell, 0, 0) == 0 &&
                   memory->read32(dispCell) == 1,
               "CREATE_ALWAYS overwrite failed");
@@ -634,6 +814,17 @@ static void testNativeStorage(PPCContext& ctx) {
               "overwrite touched sentinel container");
         check(storageOpenFile(ctx, base, "savet1:\\profile.bin", 0x80000000, 1, &handle) == 0xc0000034,
               "overwritten save unexpectedly retained files");
+        size_t recovered = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(testRoot)) {
+            if (!entry.path().filename().string().starts_with("_xcontent.replaced.")) continue;
+            const auto previous = entry.path() / containerA.filename();
+            DarkRecomp::Native::Storage::ContentInfo meta;
+            check(savedPayloadMatches(previous) && std::filesystem::exists(previous / "old.bin") &&
+                      DarkRecomp::Native::Storage::ReadContentMeta(previous, meta) && meta.fileName == fileA,
+                  "prior save missing from the recovery directory");
+            ++recovered;
+        }
+        check(recovered == 1, "expected one complete recovery copy for the overwrite");
 
         auto contentCount = [&]() {
             size_t n = 0;
@@ -1182,6 +1373,37 @@ static void testNativeStorage(PPCContext& ctx) {
         ctx.r3.u64 = event;
         __imp__NtClose(ctx, base);
         memory->release(profBlock);
+        testRetailSavePublication(ctx, testRoot, scratch);
+#ifdef _WIN32
+        // Keep _xcontent.meta at the last ordinary Win32 path length.
+        constexpr size_t depth = MAX_PATH - sizeof("\\00000001_DEFAULT\\_xcontent.meta");
+        if (testRoot.native().size() + 1 < depth) {
+            namespace fs = std::filesystem;
+            namespace Storage = DarkRecomp::Native::Storage;
+            auto deep = testRoot / std::wstring(depth - testRoot.native().size() - 1, L'd');
+            Storage::SetSaveRootOverride(deep);
+            testRetailSavePublication(ctx, deep, scratch);
+            const Storage::ContentInfo slot{1, 1, u"Campaign", "DEFAULT"};
+            check(Storage::CreateContent("savedrive", slot, 2, nullptr, nullptr) == 0 &&
+                  Storage::CloseContent("savedrive") == 0, "long-path overwrite failed");
+            check(!fs::exists(deep / "00000001_DEFAULT" / "Checkpoint"), "overwrite left the old checkpoint");
+            size_t retained = 0;
+            for (auto& entry : fs::directory_iterator(deep)) {
+                const auto name = entry.path().filename().string();
+                check(!name.starts_with("_new") && !name.starts_with("_xcontent.meta.tmp."),
+                      "long-path overwrite left temporary data");
+                if (!name.starts_with("_old")) continue;
+                Storage::ContentInfo prior;
+                check(Storage::ReadContentMeta(entry.path(), prior) && prior.fileName == slot.fileName &&
+                      fs::file_size(entry.path() / "Checkpoint") == 35731, "long-path recovery incomplete");
+                ++retained;
+            }
+            std::vector<Storage::ContentInfo> entries;
+            check(retained == 1 && Storage::EnumerateChecked(1, entries) == 0 && entries.size() == 2,
+                  "long-path recovery missing or visible to the game");
+            Storage::SetSaveRootOverride(testRoot);
+        }
+#endif
 
         check(readSentinel() == "SENTINEL", "external sentinel outside test root mutated");
         memory->release(scratch);

@@ -6,13 +6,14 @@ from pathlib import Path
 import struct
 
 from game_revisions import compatibility_sha256, load_catalog
+from setup_linux import execution_info
 from xex_image import decode_xex, MAX_IMAGE
 
 
 def inspect_revision(data: bytes, catalog: Path) -> dict:
     expected, revisions = load_catalog(catalog)
     report = dict(size=len(data), xex_sha256=hashlib.sha256(data).hexdigest(),
-                  approved=False, revision=None)
+                  approved=False, revision=None, execution_info=execution_info(data))
     try:
         header, image = decode_xex(data)
         report['image_sha256'] = hashlib.sha256(image).hexdigest()

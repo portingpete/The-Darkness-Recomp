@@ -34,34 +34,80 @@ pub extern "C" fn dark_movement_camera_lag_limit(previous: f32, ordinary: f32, d
     ordinary + if excess < 0.05 { 0.0 } else { excess }
 }
 
-// Each input batch contributes uniformly over 16 ms. Return the part of
-// the accumulated motion still due, so a late tick drains the exact count.
+// Keep the layout in sync with MouseHistory in native/input.h. A slot
+// shorter than the 125 us report period of an 8 kHz mouse accommodates
+// irregular arrivals. Both ends of a 16 ms window may be partial slots.
+const WINDOW_US: u64 = 16_000;
+const SLOT_US: u64 = 50;
+const SLOTS: usize = (WINDOW_US / SLOT_US) as usize + 1;
+const MOUSE_LIMIT: i64 = 1 << 52;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct MouseSample {
-    ms: u64,
+    us: u64,
     x: i64,
     y: i64,
 }
 
 #[repr(C)]
-pub struct MouseCounts {
+pub struct MouseRemainder {
     x: i64,
     y: i64,
+    active: bool,
 }
 
+// Retain the first timestamp within a slot. A later report must not
+// restart the release of counts that have already begun to move.
 #[no_mangle]
-pub extern "C" fn dark_mouse_remaining(samples: &[MouseSample; 16], now: u64) -> MouseCounts {
-    let mut pending = MouseCounts { x: 0, y: 0 };
-    for sample in samples {
-        let weight = 16_u64.saturating_sub(now.saturating_sub(sample.ms)) as i64;
-        // The host bounds each one-ms bin at 2^52 counts per axis.
-        pending.x += sample.x * weight;
-        pending.y += sample.y * weight;
+pub extern "C" fn dark_mouse_report_us(
+    samples: &mut [MouseSample; SLOTS],
+    now: u64,
+    dx: i32,
+    dy: i32,
+) {
+    let slot = now / SLOT_US;
+    let bin = &mut samples[(slot % SLOTS as u64) as usize];
+    if (bin.x == 0 && bin.y == 0) || bin.us / SLOT_US != slot {
+        *bin = MouseSample {
+            us: now,
+            x: i64::from(dx),
+            y: i64::from(dy),
+        };
+    } else {
+        bin.x = (bin.x + i64::from(dx)).clamp(-MOUSE_LIMIT, MOUSE_LIMIT);
+        bin.y = (bin.y + i64::from(dy)).clamp(-MOUSE_LIMIT, MOUSE_LIMIT);
     }
-    pending.x /= 16;
-    pending.y /= 16;
-    pending
+}
+
+// Each report releases its signed counts uniformly over 16 ms. Compute
+// the remaining motion once from the original timestamps so rounding
+// never accumulates across calls. Opposite reports can temporarily
+// cancel without having finished their individual contributions.
+#[no_mangle]
+pub extern "C" fn dark_mouse_remainder_us(
+    samples: &[MouseSample; SLOTS],
+    now: u64,
+) -> MouseRemainder {
+    // At most 321 bins of 2^52 counts per axis, weighted by up to 16000.
+    // Only the intermediate sum needs more than 64 bits.
+    let (mut x, mut y) = (0_i128, 0_i128);
+    let mut active = false;
+    for sample in samples {
+        let age = now.saturating_sub(sample.us);
+        if age >= WINDOW_US || (sample.x == 0 && sample.y == 0) {
+            continue;
+        }
+        active = true;
+        let remaining = i128::from(WINDOW_US - age);
+        x += i128::from(sample.x) * remaining;
+        y += i128::from(sample.y) * remaining;
+    }
+    MouseRemainder {
+        x: (x / i128::from(WINDOW_US)) as i64,
+        y: (y / i128::from(WINDOW_US)) as i64,
+        active,
+    }
 }
 
 #[cfg(test)]
@@ -69,33 +115,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mouse_reversal_preserves_motion_after_a_zero_remainder() {
+        let mut history = [MouseSample::default(); SLOTS];
+        dark_mouse_report_us(&mut history, 32_000, 200, -8);
+        dark_mouse_report_us(&mut history, 40_000, -100, 4);
+        for (now, x, y) in [
+            (40, 0, 0),
+            (44, -25, 1),
+            (48, -50, 2),
+            (52, -25, 1),
+            (56, 0, 0),
+        ] {
+            let due = dark_mouse_remainder_us(&history, now * 1000);
+            assert_eq!((due.x, due.y), (x, y));
+            assert_eq!(due.active, now < 56);
+        }
+        assert!(!dark_mouse_remainder_us(&[MouseSample::default(); SLOTS], 0).active);
+    }
+
+    #[test]
+    fn mouse_release_uses_submillisecond_report_times_and_both_partial_slots() {
+        let mut history = [MouseSample::default(); SLOTS];
+        dark_mouse_report_us(&mut history, 49, 16_000, -16_000);
+        let first = dark_mouse_remainder_us(&history, 174);
+        assert_eq!((first.x, first.y), (15_875, -15_875));
+        dark_mouse_report_us(&mut history, 16_000, -16_000, 16_000);
+        let overlap = dark_mouse_remainder_us(&history, 16_025);
+        assert_eq!((overlap.x, overlap.y), (-15_951, 15_951));
+        let last = dark_mouse_remainder_us(&history, 31_999);
+        assert_eq!((last.x, last.y), (-1, 1));
+        assert!(last.active);
+        assert!(!dark_mouse_remainder_us(&history, 32_000).active);
+    }
+
+    #[test]
+    fn mouse_reports_within_a_millisecond_can_turn_before_cancelling() {
+        let mut history = [MouseSample::default(); SLOTS];
+        dark_mouse_report_us(&mut history, 125, 128, -128);
+        dark_mouse_report_us(&mut history, 875, -128, 128);
+        let due = dark_mouse_remainder_us(&history, 900);
+        assert_eq!((due.x, due.y), (-6, 6));
+        assert!(due.active);
+        assert!(!dark_mouse_remainder_us(&history, 16_875).active);
+    }
+
+    #[test]
+    fn mouse_burst_keeps_its_first_timestamp_until_slot_reuse() {
+        let mut history = [MouseSample::default(); SLOTS];
+        for n in 0..1024 {
+            dark_mouse_report_us(&mut history, n * 50 / 1024, 4, -7);
+        }
+        let due = dark_mouse_remainder_us(&history, 8000);
+        assert_eq!((due.x, due.y), (2048, -3584));
+        assert!(!dark_mouse_remainder_us(&history, 16_000).active);
+        dark_mouse_report_us(&mut history, 16_050, -5, 7);
+        let fresh = dark_mouse_remainder_us(&history, 16_050);
+        assert_eq!((fresh.x, fresh.y), (-5, 7));
+    }
+
+    #[test]
+    fn mouse_window_handles_signed_host_limits_without_overflow() {
+        let history = [MouseSample {
+            us: 1,
+            x: 1_i64 << 52,
+            y: -(1_i64 << 52),
+        }; SLOTS];
+        let due = dark_mouse_remainder_us(&history, 1);
+        assert_eq!(due.x, 321_i64 << 52);
+        assert_eq!(due.y, -(321_i64 << 52));
+    }
+
+    #[test]
     fn uniform_mouse_motion_has_even_steps_between_reports_and_exact_totals() {
-        let mut history = [MouseSample::default(); 16];
+        let mut history = [MouseSample::default(); SLOTS];
         let (mut x, mut y) = (0, 0);
         for ms in 0..=2016 {
+            let us = ms * 1000;
             if ms < 2000 && ms % 8 == 0 {
-                history[ms as usize % 16] = MouseSample { ms, x: 20, y: -4 };
+                dark_mouse_report_us(&mut history, us, 20, -4);
                 x += 20;
                 y -= 4;
             }
-            let due = dark_mouse_remaining(&history, ms);
+            let due = dark_mouse_remainder_us(&history, us);
             if (16..2000).contains(&ms) && ms % 4 == 0 {
                 assert_eq!(x - due.x, (ms as i64 - 4) * 5 / 2);
                 assert_eq!(y - due.y, -(ms as i64 - 4) / 2);
             }
         }
-        let due = dark_mouse_remaining(&history, 2016);
+        let due = dark_mouse_remainder_us(&history, 2_016_000);
         assert_eq!((x - due.x, y - due.y), (5000, -1000));
     }
 
     #[test]
     fn mouse_reversal_and_stalls_preserve_signed_counts() {
-        let mut history = [MouseSample::default(); 16];
-        history[0] = MouseSample { ms: 32, x: -16, y: 3 };
-        history[8] = MouseSample { ms: 40, x: 16, y: -3 };
-        let due = dark_mouse_remaining(&history, 44);
+        let mut history = [MouseSample::default(); SLOTS];
+        dark_mouse_report_us(&mut history, 32_000, -16, 3);
+        dark_mouse_report_us(&mut history, 40_000, 16, -3);
+        let due = dark_mouse_remainder_us(&history, 44_000);
         assert_eq!((due.x, due.y), (8, -1));
-        let due = dark_mouse_remaining(&history, 1000);
+        let due = dark_mouse_remainder_us(&history, 1_000_000);
         assert_eq!((due.x, due.y), (0, 0));
     }
 

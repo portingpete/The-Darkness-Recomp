@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,5 +35,7 @@ uint32_t OpenExisting(std::string_view rootAlias, const ContentInfo& content);
 uint32_t CloseContent(std::string_view rootAlias);
 uint32_t DeleteContent(const ContentInfo& content);
 std::optional<std::filesystem::path> LookupMount(std::string_view aliasLower);
+class SaveWrite;
+std::shared_ptr<SaveWrite> OpenSaveWrite(const std::filesystem::path& target, bool start);
 void ClearMounts();
 }  // namespace DarkRecomp::Native::Storage

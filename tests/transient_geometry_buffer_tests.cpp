@@ -8,11 +8,14 @@ using DarkRecomp::TransientGeometryBuffers;
 static void require(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}
 static void check(HRESULT result) {require(SUCCEEDED(result),"D3D11 operation failed");}
 int main(int argc,char** argv) {try {
-    const bool warp=argc>1 && std::string_view(argv[1])=="--warp";
+    const bool warp=argc==2 && std::string_view(argv[1])=="--warp";
+    const bool noDebug=argc==2 && std::string_view(argv[1])=="--no-debug-layer";
+    require(argc==1 || warp || noDebug,"Expected --warp or --no-debug-layer");
+    if(noDebug)std::puts("D3D11 debug layer disabled. Checking GPU results only.");
     ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;ComPtr<ID3D11InfoQueue> debug;
     check(D3D11CreateDevice(nullptr,warp?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,nullptr,
-        D3D11_CREATE_DEVICE_DEBUG,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));
-    check(device.As(&debug));
+        noDebug?0:D3D11_CREATE_DEVICE_DEBUG,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context));
+    if(!noDebug)check(device.As(&debug));
     TransientGeometryBuffers pool(device.Get(),context.Get());
     constexpr unsigned copies=96,slot=2048;
     D3D11_BUFFER_DESC staging{};staging.ByteWidth=copies*slot;staging.Usage=D3D11_USAGE_STAGING;staging.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
@@ -126,11 +129,12 @@ int main(int argc,char** argv) {try {
         framed.recycle(third,thirdCapacity,D3D11_BIND_VERTEX_BUFFER);
         require(framed.fenceDeferred()>0,"Fence pressure never recorded");
     }
-    for(UINT64 i=0;i<debug->GetNumStoredMessages();++i) {
+    for(UINT64 i=0;debug && i<debug->GetNumStoredMessages();++i) {
         SIZE_T size=0;check(debug->GetMessage(i,nullptr,&size));std::vector<uint8_t> storage(size);
         auto* message=reinterpret_cast<D3D11_MESSAGE*>(storage.data());check(debug->GetMessage(i,message,&size));
         require(message->Severity>D3D11_MESSAGE_SEVERITY_WARNING,message->pDescription);
     }
-    std::printf("TransientGeometryBuffers passed: %s, 96 queued snapshots intact, vertex/index compatibility, bounded reuse, changing workloads, oversized returns and invalid inputs; no D3D11 warnings.\n",warp?"WARP":"hardware");
+    std::printf("TransientGeometryBuffers passed: %s, 96 queued snapshots intact, vertex/index compatibility, bounded reuse, changing workloads, oversized returns and invalid inputs%s.\n",
+        warp?"WARP":"hardware",noDebug?"":"; no D3D11 warnings");
     return 0;
 }catch(const std::exception& error) {std::fprintf(stderr,"%s\n",error.what());return 1;}}

@@ -178,7 +178,7 @@ class VideoMenu(unittest.TestCase):
             self.assertTrue(button["TEXT"].startswith("sc, < "))
             self.assertTrue(label["TEXT"].startswith("sc, "))
             self.assertLessEqual(len(label["TEXT"]) - 4, 20)
-            self.assertIn("sc, RES/ASPECT/LANG: RESTART TO APPLY",
+            self.assertIn("sc, RESTART FOR LANGUAGE AND SOME MODES",
                           [c.get("TEXT") for c in controls])
 
     def test_light_flicker_reduction_is_visible_and_opt_in(self):
@@ -488,7 +488,7 @@ class VideoMenu(unittest.TestCase):
             self.assertEqual(button["TEXT"], "sc, <    SYSTEM    >")
             self.assertEqual(button["CLASSNAME"], "CubeButton")
             self.assertEqual(button["ALWAYSPAINT"], "1")
-            self.assertIn("sc, RES/ASPECT/LANG: RESTART TO APPLY", [c.get("TEXT") for c in controls])
+            self.assertIn("sc, RESTART FOR LANGUAGE AND SOME MODES", [c.get("TEXT") for c in controls])
 
     def test_subtitle_size_is_visible_and_keeps_the_original_value_button_width(self):
         for registry, _ in registries(self.output):

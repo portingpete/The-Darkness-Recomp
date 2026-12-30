@@ -1,6 +1,8 @@
 #pragma once
 #include "renderer/engine/world_mesh.h"
+#include "renderer/engine/render_work.h"
 #include "renderer/engine/texture_demand_history.h"
+#include "renderer/engine/texture_victims.h"
 #include "constant_ring_buffer.h"
 #include "gpu_pass_profiler.h"
 #include "streaming_geometry_ring.h"
@@ -37,6 +39,7 @@ class WorldVertexShaderD3D11 {
     // False after a planned upload: DISCARD left rows outside the plan undefined.
     bool vectorRowsComplete_=false;
     bool compiled_=false;
+    double compileMs_=0;
     UINT packedStride_=0;
     uint16_t lastDiffRow_=0xFFFFu;
     uint64_t constantUploadCount_=0,constantCompareCalls_=0,constantCompareReadBytes_=0;
@@ -49,6 +52,7 @@ public:
               ConstantRingBuffer* ring=nullptr,ConstantRingBuffer::Slice* outDeferredBind=nullptr);
     ID3DBlob* bytecode() const {return code_.Get();}
     bool compiled() const {return compiled_;}
+    double compileMs() const {return compileMs_;}
     UINT packedStride() const {return packedStride_;}
     ID3D11InputLayout* skinLayout(bool packed) const {return packed?packedSkinLayout_.Get():layout_.Get();}
     // The skinning check bind() makes, for a stream with these index bounds.
@@ -66,13 +70,7 @@ class WorldRendererD3D11 {
     friend class EnginePreviewD3D11;
     friend struct WorldImageBudgetTestAccess;
 public:
-    // Cumulative render-thread totals for the opt-in frame timeline. Callers
-    // difference two snapshots; printPerformance never resets these.
-    struct WorkCounters {
-        uint64_t draws=0,imageUploads=0,imageUploadBytes=0,geometryUploads=0,geometryUploadBytes=0;
-        uint64_t transientUploadBytes=0,surfaceCreates=0,vertexShaders=0,vertexShaderCompiles=0,uploadDeferred=0;
-        double imageUploadMs=0,geometryUploadMs=0,transientUploadMs=0,surfaceMs=0,decodeMs=0;
-    };
+    using WorkCounters = RenderWorkCounters;
 private:
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
     struct StringHash {
@@ -352,6 +350,7 @@ private:
         void hit(uint64_t serial,unsigned frame) noexcept {used=serial;reuse.hit(frame);}
     };
     std::unordered_map<const ColorImage*,Image> images_;
+    Native::DisplayTextureVictims<ColorImage> imageVictims_;
     TextureDemandHistory imageDemandHistory_;
     size_t imageBytes_=0;
     size_t imageBudget_=512*1024*1024;
@@ -361,6 +360,7 @@ private:
     bool applyImageBudget(size_t);
     void refreshImageBudget();
     uint64_t imageUploads_=0,profileDraws_=0;
+    uint64_t bcUploads_=0,bcUploadBytes_=0,bcExpandedBytes_=0,bcFallbacks_=0;
     double profileTextures_=0,profileGeometry_=0,profileBinding_=0,profileStates_=0,profileSubmit_=0;
     enum FragmentFeature : uint16_t {
         kFeatShadowProj8      = 1u << 0,
@@ -691,7 +691,7 @@ private:
     mutable std::unordered_map<std::string, uint32_t> colorMask0FragNames_;
 public:
     WorldRendererD3D11(ID3D11Device*,ID3D11DeviceContext*,uint32_t scale=1,
-                       const std::function<void()>& startup = {});
+                       const std::function<void()>& startup = {},unsigned shaderWorkers=3);
     ~WorldRendererD3D11();
     // Cold compiler preflight, including MSAA even when AA is off. No device
     // or persistent shader cache; usable with the target Wine/Proton compiler.
@@ -726,7 +726,8 @@ public:
     size_t textureBudget() const {return imageBudget_;}
     // Render-thread-only optional upload of a complete authored image. Device
     // initialization leaves current immediate-context bindings unchanged.
-    bool preloadImage(const std::shared_ptr<const ColorImage>&);
+    // Returns the resident byte count (including any RGBA fallback), or 0.
+    size_t preloadImage(const std::shared_ptr<const ColorImage>&);
     // Startup-only optional pack/dump configuration. Empty leaves the original
     // path without a worker. Stop is explicit because normal process shutdown
     // does not unwind the original guest's live workers.

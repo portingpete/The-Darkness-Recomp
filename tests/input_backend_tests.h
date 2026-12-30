@@ -6,6 +6,7 @@ struct BackgroundInputFixture {
     std::array<std::atomic<DWORD>, XUSER_MAX_COUNT> status{}, capsStatus{};
     std::array<std::atomic<WORD>, XUSER_MAX_COUNT> buttons{};
     std::array<std::atomic<unsigned>, XUSER_MAX_COUNT> stateCompletions{};
+    std::array<std::atomic<DWORD>, XUSER_MAX_COUNT> completedStatus{};
     std::atomic<bool> blockState{true}, blockCaps{true}, nonzeroVibration{false};
     std::atomic<bool> blockVibration{false}, zeroBeforeProbe{false};
     std::atomic<DWORD> vibrationStatus{ERROR_SUCCESS};
@@ -25,6 +26,7 @@ DWORD WINAPI backgroundInputState(DWORD user, XINPUT_STATE* state) noexcept {
         SetEvent(backgroundInput.stateEntered);
         WaitForSingleObject(backgroundInput.stateRelease, INFINITE);
     }
+    backgroundInput.completedStatus[user] = status;
     ++backgroundInput.stateCompletions[user];
     return status;
 }
@@ -65,6 +67,7 @@ static void testBackgroundInputContract() {
         backgroundInput.capsStatus[user] = ERROR_SUCCESS;
         backgroundInput.buttons[user] = 0;
         backgroundInput.stateCompletions[user] = 0;
+        backgroundInput.completedStatus[user] = ERROR_DEVICE_NOT_CONNECTED;
     }
     backgroundInput.status[0] = ERROR_SUCCESS;
     backgroundInput.capsStatus[0] = ERROR_GEN_FAILURE;
@@ -236,6 +239,35 @@ static void testBackgroundInputContract() {
         check(until([&] { return input->getState(*memory, 0, 0, stateOut) == ERROR_SUCCESS &&
             input->getCapabilities(*memory, 0, 0, capsOut) == ERROR_SUCCESS &&
             PPC_LOAD_U16(capsOut + 16) == 0x1234; }), "Original host pad did not resume the guest route");
+
+        // No guest API reads occur between these physical transitions. A
+        // completed poll of the other connected slot proves the worker has
+        // also published the preceding slot-0 result into its cache.
+        backgroundInput.buttons[0] = XINPUT_GAMEPAD_A;
+        check(until([&] { return input->getState(*memory, 0, 0, stateOut) == ERROR_SUCCESS &&
+            PPC_LOAD_U16(stateOut + 4) == XINPUT_GAMEPAD_A; }), "Original pad did not claim the guest route");
+        backgroundInput.buttons[1] = XINPUT_GAMEPAD_X;
+        backgroundInput.status[1] = ERROR_SUCCESS;
+        check(until([&] { return backgroundInput.completedStatus[1].load() == ERROR_SUCCESS; }),
+              "Alternate pad did not connect for the reconnect fixture");
+        const auto waitForPublishedState = [&](uint32_t host, DWORD status, uint32_t witnessHost) {
+            if (!until([&] { return backgroundInput.completedStatus[host].load() == status; })) return false;
+            const auto completed = backgroundInput.stateCompletions[witnessHost].load();
+            return until([&] { return backgroundInput.stateCompletions[witnessHost].load() > completed; });
+        };
+        backgroundInput.status[0] = ERROR_DEVICE_NOT_CONNECTED;
+        check(waitForPublishedState(0, ERROR_DEVICE_NOT_CONNECTED, 1), "Worker did not publish the unplug");
+        backgroundInput.buttons[0] = 0;
+        backgroundInput.status[0] = ERROR_SUCCESS;
+        check(waitForPublishedState(0, ERROR_SUCCESS, 1), "Worker did not publish the idle replacement");
+        check(input->getState(*memory, 0, 0, stateOut) == ERROR_SUCCESS &&
+            PPC_LOAD_U16(stateOut + 4) == XINPUT_GAMEPAD_X,
+              "A disconnect between guest polls left the idle replacement holding the old controller claim");
+        backgroundInput.status[1] = ERROR_DEVICE_NOT_CONNECTED;
+        backgroundInput.buttons[1] = 0;
+        check(waitForPublishedState(1, ERROR_DEVICE_NOT_CONNECTED, 0), "Worker did not retire the alternate pad");
+        check(input->getState(*memory, 0, 0, stateOut) == ERROR_SUCCESS && PPC_LOAD_U16(stateOut + 4) == 0,
+              "Original route was not restored after the reconnect fixture");
 
         // Complete one old neutral poll during capture, then hold the next
         // neutral poll in flight across capture close. It must not clear the

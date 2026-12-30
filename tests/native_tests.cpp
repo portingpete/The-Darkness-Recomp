@@ -717,6 +717,9 @@ static PPC_FUNC(audioProbeCallback) {
     ctx.r3.u64 = 0;
 }
 static void testAudioDriver(PPCContext& ctx, const char* gameDir) {
+    // Keep the real device, buffer callbacks and tap, but never play the
+    // synthetic test signal through the user's speakers.
+    check(AudioRenderDriver::instance().setMuted(true), "Cannot mute audio driver test");
     testAudioOutputHeadroom();
     AudioTapTestEnvironment disableExternalResamplerTrace(L"DARKRECOMP_RESAMPLER_TRACE", nullptr);
     testAudioPcmTap();
@@ -2181,9 +2184,9 @@ int main(int argc, char** argv) {
             puts("XMP playback control, notification and malformed rejection passed.");
             return 0;
         }
-        if (argc == 4 && strcmp(argv[2], "--pcm-prefix") == 0) {
+        if (argc == 4 && (!strcmp(argv[2], "--pcm-prefix") || !strcmp(argv[2], "--pcm-located"))) {
             currentContext = &ctx;
-            testPcmPrefix(argv[3]);
+            testPcmPrefix(argv[3], !strcmp(argv[2], "--pcm-located"));
             return 0;
         }
         if (argc == 4 && strcmp(argv[2], "--pcm-replacement") == 0) {

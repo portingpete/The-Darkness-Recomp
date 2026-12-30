@@ -38,6 +38,7 @@ struct WorldTexture {
     uint32_t faces=1;
     uint32_t mipLevels=1,firstMip=0; // Declared levels and draw-time outstanding upload prefix.
     uint64_t key() const {return uint64_t(object)<<32|storage;}
+    bool operator==(const WorldTexture&) const = default;
 };
 struct WorldSampler {
     bool valid=false,minLinear=false,magLinear=false,mipLinear=false,baseOnly=false;

@@ -1,12 +1,160 @@
 #include "renderer/d3d11/texture_budget_policy.h"
 #include "renderer/engine/texture_demand_history.h"
+#include "renderer/engine/texture_victims.h"
+#include <array>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <unordered_map>
 using namespace DarkRecomp::TextureBudgetPolicy;
 static void require(bool value,const char* message) {if(!value)throw std::runtime_error(message);}
+
+namespace {
+struct TestImage {
+    bool promptOrigin = false;
+};
+struct Cached {
+    std::shared_ptr<TestImage> image;
+    uint64_t used = 0;
+    DarkRecomp::TextureReuse<uint64_t> reuse;
+};
+using Cache = std::unordered_map<uint32_t, Cached>;
+static auto scan(Cache& images, uint64_t frame, bool demand) {
+    auto rank = [&](const Cached& entry) {
+        return std::pair{demand ? entry.reuse.priority(frame) : 0u, entry.used};
+    };
+    auto best = images.end();
+    for (auto it = images.begin(); it != images.end(); ++it) {
+        if (it->second.image->promptOrigin) continue;
+        if (best == images.end() || rank(it->second) < rank(best->second)) best = it;
+    }
+    return best;
+}
+static void verifyTextureVictims() {
+    using namespace DarkRecomp::Native;
+    TextureVictims index;
+    Cache images;
+    uint64_t frame = 1, serial = 0;
+    auto put = [&](uint32_t id, bool prompt, bool repeated) {
+        auto& e = images[id];
+        e = {std::make_shared<TestImage>(TestImage{prompt}), ++serial};
+        if (repeated) e.reuse.hit(frame);
+        index.admitted(id, e, frame);
+    };
+    auto evict = [&](bool demand) {
+        const auto it = index.oldest(images, frame, demand);
+        if (it != scan(images, frame, demand))
+            throw std::runtime_error("Eviction order diverged from the full scan");
+        if (it != images.end()) images.erase(it);
+    };
+    for (unsigned i = 0; i < 133; ++i) put(i, true, false);
+    evict(true);
+    evict(true);
+    if (images.size() != 133) throw std::runtime_error("Pinned prompt evicted");
+    for (unsigned i = 0; i < 800; ++i) {
+        put(i % 128, false, i & 1);
+        if (i % 7 == 0) evict(true);
+    }
+    uint32_t state = 0x75316033;
+    auto next = [&] {
+        state ^= state << 13;
+        state ^= state >> 17;
+        return state ^= state << 5;
+    };
+    for (unsigned round = 0; round < 160; ++round) {
+        frame += (round % 7 == 0 ? 3 : 1);
+        for (unsigned i = 0; i < 512; ++i) {
+            const uint32_t id = next() % 511;
+            switch (next() % 8) {
+            case 0:
+            case 1:
+            case 2: put(id, next() % 17 == 0, i % 5 == 0); break;
+            case 3: images.erase(id); break;
+            case 4:
+            case 5: if (auto it = images.find(id); it != images.end()) {
+                it->second.used = ++serial;
+                it->second.reuse.hit(frame);
+            } break;
+            default: evict(i < 465); break;
+            }
+        }
+    }
+    while (scan(images, frame, true) != images.end()) evict(true);
+    evict(false);
+}
+
+static void verifyDisplayVictims() {
+    struct DisplayImage {
+        uint64_t used;
+        DarkRecomp::TextureReuse<unsigned> reuse;
+    };
+    std::array<TestImage, 257> pool{};
+    std::unordered_map<const TestImage*, DisplayImage> images;
+    DarkRecomp::Native::DisplayTextureVictims<TestImage> index;
+    uint64_t serial = 0;
+    unsigned frame = ~0u - 2;
+    auto admit = [&](const TestImage* key, bool preload) {
+        auto& entry = images[key];
+        entry = DisplayImage{preload ? 0u : ++serial, {}};
+        index.admitted(key, entry, frame);
+    };
+    auto evict = [&](bool demand = true) {
+        auto rank = [&](const auto& pair) {
+            return std::pair{demand ? pair.second.reuse.priority(frame) : 0u, pair.second.used};
+        };
+        auto expected = std::min_element(images.begin(), images.end(),
+            [&](const auto& a, const auto& b) { return rank(a) < rank(b); });
+        auto found = index.oldest(images, frame, demand);
+        if (found != expected) throw std::runtime_error("Display eviction changed the chosen resource");
+        if (found != images.end()) images.erase(found);
+    };
+    // Preloads tie at serial zero. Preserve the map's traversal order even
+    // after a rehash, promotion, pointer reuse or a new preload mid-frame.
+    for (auto& key : pool) admit(&key, true);
+    for (unsigned i = 0; i < 24; ++i) evict();
+    for (auto& [key, entry] : images) {
+        entry.used = ++serial;
+        entry.reuse.hit(frame);
+    }
+    for (unsigned i = 0; i < 40; ++i) evict();
+    for (unsigned i = 0; i < 32; ++i) evict(false);
+    admit(&pool[0], true);
+    admit(&pool[1], true);
+    images.rehash(images.bucket_count() * 2);
+    evict();
+    evict();
+    uint32_t state = 0x7dae0105u;
+    auto next = [&] {
+        state ^= state << 13;
+        state ^= state >> 17;
+        return state ^= state << 5;
+    };
+    for (unsigned round = 0; round < 60; ++round, ++frame) {
+        for (unsigned i = 0; i < 384; ++i) {
+            const auto* key = &pool[next() % pool.size()];
+            switch (next() % 12) {
+            case 0: images.erase(key); break;
+            case 1:
+            case 2: evict(i < 260); break;
+            case 3:
+            case 4: if (auto it = images.find(key); it != images.end()) {
+                it->second.used = ++serial;
+                it->second.reuse.hit(frame);
+            } break;
+            default: admit(key, next() % 53 == 0); break;
+            }
+        }
+    }
+    while (!images.empty()) evict();
+    evict();
+}
+}
+
 int main() {
     try {
+        verifyTextureVictims();
+        verifyDisplayVictims();
         DarkRecomp::TextureReuse<uint64_t> hit;
         require(hit.priority(1)==0,"Fresh image reported a cache hit");
         hit.hit(1);hit.hit(1);
@@ -58,7 +206,7 @@ int main() {
         const auto recovered=refreshBudget(startup,hardware,true,10ull*1024*MiB);
         require(refreshBudget(recovered,hardware,true,10ull*1024*MiB)==recovered &&
                 refreshBudget(recovered,hardware,false,0)==recovered,"Unchanged/failed sample must not create a capacity change");
-        std::puts("TextureBudgetPolicy passed: existing caps, low-start recovery, pressure, hysteresis, failed queries,5s scheduling and unchanged selection.");
+        std::puts("TextureBudgetPolicy passed: caps, recovery, pressure, hysteresis, failed queries, scheduling and exact eviction order.");
         return 0;
     }catch(const std::exception& error) {std::fprintf(stderr,"TextureBudgetPolicy failed: %s\n",error.what());return 1;}
 }

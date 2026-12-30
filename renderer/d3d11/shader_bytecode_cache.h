@@ -2,8 +2,6 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include "runtime/native/profile_file.h"
 #include "runtime/native/stall_profiler.h"
 #include "runtime/native/user_data_paths.h"
 
@@ -120,27 +119,10 @@ public:
             if (ordinaryPaths_ && (!Native::ordinaryUserDataPath(directory_, Native::UserDataPathKind::Directory) ||
                 !Native::ordinaryUserDataPath(path(key), Native::UserDataPathKind::File))) return false;
             std::error_code status;std::filesystem::create_directories(directory_,status);if(status)return false;
-            static std::atomic<uint64_t> sequence{};
-            static const auto run=std::chrono::steady_clock::now().time_since_epoch().count();
-            auto staging=path(key);staging+=L"."+std::to_wstring(GetCurrentProcessId())+L"."+
-                std::to_wstring(run)+L"."+std::to_wstring(sequence.fetch_add(1,std::memory_order_relaxed))+L".tmp";
-            struct StagingFile {
-                const std::filesystem::path& path;bool created=false;
-                ~StagingFile() {if(created) {std::error_code ignored;std::filesystem::remove(path,ignored);}}
-            } cleanup{staging};
             const Header header{magic,2,uint32_t(code->GetBufferSize()),key,hashBytes(code->GetBufferPointer(),code->GetBufferSize())};
-            {
-                std::ofstream file(staging,std::ios::binary|std::ios::trunc);if(!file)return false;
-                cleanup.created=true;
-                file.write(reinterpret_cast<const char*>(&header),sizeof(header));
-                file.write(static_cast<const char*>(code->GetBufferPointer()),code->GetBufferSize());
-                file.close();if(!file)return false;
-            }
-            // Atomically replace even a corrupt old entry. A failed write or
-            // rename leaves the original entry intact and compilation usable.
-            const bool saved=MoveFileExW(staging.c_str(),path(key).c_str(),MOVEFILE_REPLACE_EXISTING)!=FALSE;
-            if(saved)cleanup.created=false;
-            return saved;
+            // Keep disposable bytecode on the buffered path, without a disk flush on each compile.
+            return Native::writeProfileFile(path(key),{{&header,sizeof(header)},{code->GetBufferPointer(),header.bytes}},
+                                            MOVEFILE_REPLACE_EXISTING)==ERROR_SUCCESS;
         } catch(...) {return false;}
     }
 };

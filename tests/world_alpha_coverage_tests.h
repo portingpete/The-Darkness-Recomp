@@ -187,6 +187,28 @@ static void alphaCoveragePass(WorldRendererD3D11& renderer,const WorldDraw& seed
         }
         ++casterCases;
     }
-    std::printf("AlphaCoverage%u: %u textured cases and %u depth-only eight-weight caster cases; coverage, depth/stencil and color-target transitions passed.\n",
+    // 127/255 can differ by one ULP from 127 * float(1/255). Exercise
+    // equality, both adjacent codes, and every compare on the depth path.
+    put(draw.attributes.data()+92,0x4006u);
+    draw.attributes[98]=0;draw.attributes[99]=127;
+    for(unsigned alpha:{126u,127u,128u}) {
+        auto image=std::make_shared<ColorImage>();
+        image->width=image->height=1;image->pixels={0,255,0,uint8_t(alpha)};
+        draw.textures[0]=image;
+        const bool expected[]{false,false,alpha<127,alpha==127,alpha<=127,alpha>127,alpha!=127,alpha>=127,true};
+        for(unsigned comparison=1;comparison<=8;++comparison) {
+            draw.attributes[97]=uint8_t(comparison);
+            renderer.clear(clear);
+            require(renderer.draw(draw),"UNORM8 cutout comparison rejected");
+            const auto depth=renderer.readSurface(2914,true);
+            require(depth.size()==pixels*4,"UNORM8 cutout depth size changed");
+            unsigned covered=0;
+            for(size_t pixel=0;pixel<pixels;++pixel)covered+=depth[pixel*4+3]==93;
+            if(covered!=(expected[comparison]?1152u*scale*scale:0u))
+                std::fprintf(stderr,"Cutout scale=%u alpha=%u comparison=%u covered=%u\n",scale,alpha,comparison,covered);
+            require(covered==(expected[comparison]?1152u*scale*scale:0u),"UNORM8 alpha comparison differs");
+        }
+    }
+    std::printf("AlphaCoverage%u: %u textured cases and %u depth-only eight-weight caster cases, 24 UNORM8 boundary comparisons; coverage, depth/stencil and color-target transitions passed.\n",
                 scale,cases,casterCases);
 }

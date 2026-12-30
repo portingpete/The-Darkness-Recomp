@@ -115,11 +115,15 @@ static void transitions(ID3D11Device* device,ID3D11DeviceContext* context,Captur
 }
 int main(int argc,char** argv) {
     try {
-        const bool warp=argc>1 && std::string_view(argv[1])=="--warp";
+        const bool warp=argc==2 && std::string_view(argv[1])=="--warp";
+        const bool noDebug=argc==2 && std::string_view(argv[1])=="--no-debug-layer";
+        require(argc==1 || warp || noDebug,"Expected --warp or --no-debug-layer");
+        if(noDebug)std::puts("D3D11 debug layer disabled. Checking GPU results only.");
         ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;ComPtr<ID3D11InfoQueue> debug;
-        check(D3D11CreateDevice(nullptr,warp?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_DEBUG,
+        check(D3D11CreateDevice(nullptr,warp?D3D_DRIVER_TYPE_WARP:D3D_DRIVER_TYPE_HARDWARE,nullptr,noDebug?0:D3D11_CREATE_DEVICE_DEBUG,
             nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context),"constant GPU transition device");
-        check(device.As(&debug),"constant GPU transition debug queue");Capture capture(device.Get(),context.Get());
+        if(!noDebug)check(device.As(&debug),"constant GPU transition debug queue");
+        Capture capture(device.Get(),context.Get());
         for(unsigned weights:{0u,4u,8u})transitions(device.Get(),context.Get(),capture,weights);
         WorldVertexOptions weighted;weighted.weights=4;weighted.modes.fill(4);
         WorldVertexShaderD3D11 unproven(device.Get(),weighted);auto unprovenConstants=fixture();
@@ -131,7 +135,7 @@ int main(int argc,char** argv) {
         WorldVertexShaderD3D11 fallback(device.Get(),unknown);auto constants=fixture();capture.draw(fallback,constants);
         const auto before=fallback.constantUploadCount();constants.vectors[240][0]=.75f;capture.draw(fallback,constants);
         require(fallback.constantUploadCount()==before+1,"Unknown shader option did not keep complete-bank uploads");
-        for(UINT64 i=0;i<debug->GetNumStoredMessagesAllowedByRetrievalFilter();++i) {
+        for(UINT64 i=0;debug && i<debug->GetNumStoredMessagesAllowedByRetrievalFilter();++i) {
             SIZE_T bytes=0;check(debug->GetMessage(i,nullptr,&bytes),"debug message size");std::vector<uint8_t> storage(bytes);
             auto* message=reinterpret_cast<D3D11_MESSAGE*>(storage.data());check(debug->GetMessage(i,message,&bytes),"debug message");
             require(message->Severity!=D3D11_MESSAGE_SEVERITY_ERROR && message->Severity!=D3D11_MESSAGE_SEVERITY_CORRUPTION,

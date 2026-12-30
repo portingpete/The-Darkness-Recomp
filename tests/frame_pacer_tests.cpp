@@ -41,6 +41,40 @@ int main() {
         d5 += period;
         require(NativeFramePacer::resolveOverrun(d5, d4 + std::chrono::milliseconds(5), period) == d5, "post-stall tick moved");
         require(d5 - d4 == period, "post-stall recovery burst");
+        // Observe the actual wake time. A late wake must not make the next
+        // frame present immediately just because the old target is in the past.
+        const auto render = std::chrono::milliseconds(3);
+        auto wakeAfter = [&](Clock::duration late) {
+            bool armed = false;
+            const auto deadline = NativeFramePacer::paceFrame(epoch, epoch + render, period,
+                [&](Clock::duration delay) {
+                    require(!armed && delay == period - render, "incorrect timer request");
+                    armed = true;
+                    return epoch + render + delay + late;
+                });
+            require(armed, "early render skipped the timer");
+            return deadline;
+        };
+        require(wakeAfter(Clock::duration{}) == epoch + period, "on-time wake moved phase");
+        require(wakeAfter(period - Clock::duration{1}) == epoch + period, "short timer miss lost phase");
+        for (const auto late : {period, period + period / 2, period * 5}) {
+            const auto woke = epoch + period + late;
+            const auto base = wakeAfter(late);
+            require(base == woke, "late timer wake retained a stale deadline");
+            auto waited = Clock::duration{};
+            const auto recovered = NativeFramePacer::paceFrame(base, woke + render, period,
+                [&](Clock::duration delay) { waited = delay; return woke + render + delay; });
+            require(waited == period - render && recovered == woke + period, "timer recovery burst");
+        }
+        const auto noWait = [](Clock::duration) -> Clock::time_point {
+            throw std::runtime_error("unexpected timer request");
+        };
+        require(NativeFramePacer::paceFrame(epoch, epoch + period + render, period, noWait) == epoch + period,
+                "late render lost phase");
+        require(NativeFramePacer::paceFrame(epoch, epoch + 3 * period, period, noWait) == epoch + 3 * period,
+                "late render failed to resync");
+        require(NativeFramePacer::paceFrame(epoch, epoch + render, Clock::duration{}, noWait) == epoch + render,
+                "uncapped deadline changed");
         NativeFramePacer uncapped(0);
         require(!uncapped.capped(), "fps=0 must stay uncapped");
         uncapped.wait();
@@ -59,7 +93,7 @@ int main() {
         require(!fast.capped(), "live uncapping failed");
         fast.setFrameRate(60);
         require(fast.period() == sixty.period(), "restoring previous frame cap failed");
-        std::puts("FramePacerContract passed: uncapped kept; deadline sequence keeps cadence on small miss and resyncs long stalls without burst. Wait-failure path not exercised.");
+        std::puts("FramePacerContract passed: uncapped kept; deadline sequence keeps cadence on small miss and resyncs long render stalls and timer oversleeps without a burst. Wait-failure path not exercised.");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FramePacerContract failed: %s\n", e.what());

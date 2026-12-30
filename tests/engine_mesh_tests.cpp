@@ -263,6 +263,31 @@ static void alphaIndices(uint8_t* base, uint32_t address) {
     for(unsigned i=0;i<6;++i) base[address+i]=uint8_t(indices>>(8*i));
 }
 static void testColorDecode(uint8_t* base) {
+    // Worst observed comic spread. The last BC1 block only has three columns.
+    {
+        constexpr unsigned w=2771,h=2048, blocks=((w+3)/4)*(h/4);
+        blockFixture(base,0,w,h);
+        putLE32(base,colorPixels+16+(blocks-1)*8,0xf800);
+        constexpr uint32_t resource=0x20100;
+        const uint32_t fetch[]{2u,18u,(w-1)|((h-1)<<13),0xd10u,0u,0x200u};
+        for(unsigned i=0;i<6;++i)put32(base,resource+28+i*4,fetch[i]);
+        TextureUpload upload(42,1,0,1);
+        require(upload.record(base,resource,colorHeader,colorPixels+16,0,0,false),
+                "Wide BC1 comic upload rejected");
+        require(upload.complete(0,0), "Wide BC1 comic copy failed");
+        const auto spread=upload.finish(resource);
+        require(spread && spread->valid() && spread->width==w && spread->height==h &&
+                spread->pixels.size()==w*h*4 && spread->pixels[w*h*4-4]==255 &&
+                spread->pixels[w*h*4-1]==255,"Comic spread lost its right edge");
+        ColorImage invalid;
+        putLE32(base,colorPixels,4);
+        require(decodeColorImage(base,colorHeader,invalid)!=nullptr,"Oversize BC3 was accepted");
+        putLE32(base,colorPixels,0);
+        put32(base,colorHeader+16,3073);
+        require(decodeColorImage(base,colorHeader,invalid)!=nullptr,"Unbounded BC1 width was accepted");
+        static_assert(!validAuthoredColorExtent(w,h,false) && !validAuthoredColorExtent(3073,h,true)
+                      && !validAuthoredColorExtent(w,2049,true));
+    }
     blockFixture(base,0,5,3);
     putLE32(base,colorPixels+16,0x07E0F800); // LE RGB565 red, green.
     putLE32(base,colorPixels+20,0xE4E4E4E4); // Every row indexes 0,1,2,3.
@@ -551,6 +576,7 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
         const auto resource=colorHeader+256;
         std::memset(base+resource,0,64);put32(base,resource+28,2);put32(base,resource+32,18);
         put32(base,resource+36,3|(3u<<13));put32(base,resource+44,2u<<6);put32(base,resource+48,0x200);
+        put32(base,resource+40,0xd10u); // identity selectors
         TextureUpload upload(id,3,0,1);
         const uint16_t endpoints[]{0xF800,0x07E0,0x001F};
         for(unsigned mip=0;mip<3;++mip) {
@@ -589,6 +615,35 @@ static void testPreviewBridge(Memory& memory, PPCContext& threadContext, EngineP
         previewPublishTexture(id,resource,update.finish(resource));
         const auto full=previewCapturedTexture(id,resource);
         require(full && full->firstMip==0 && full->mips[1]==seed->mips[1] && seed->pixels.empty(),"Streaming discarded tail or mutated queued snapshot");
+        if(captureOriginalBC()) {
+            require(full->originalBC.value && full->originalBC.value->matches(4,4,1,0,3) &&
+                    seed->originalBC.value && seed->originalBC.value->matches(4,4,1,2,3) &&
+                    full->originalBC.value->levels[2]==seed->originalBC.value->levels[2] &&
+                    full->originalBC.value->levels[0][1]==0xf8,
+                    "Streaming discarded or reused stale BC blocks");
+            require(full->valid() && full->pixels==image.pixels && full->mips==image.mips &&
+                    previewCapturedTexture(id,resource)==full &&
+                    previewColorImageForSubtitleFont(id)==full,
+                    "CPU readers did not share an exact reconstruction of the current generation");
+            TextureUpload refresh(id,3,0,1,full,1);
+            blockFixture(base,0,4,4);putLE32(base,colorPixels+16,endpoints[1]);
+            require(refresh.record(base,resource,colorHeader,colorPixels+16,0,0,false) && refresh.complete(0,0),
+                    "Recovered compact image rejected an incremental prefix");
+            auto refreshed=refresh.finish(resource);
+            require(refreshed && refreshed->mips==full->mips && refreshed->pixels!=full->pixels &&
+                    refreshed->originalBC.value && refreshed->originalBC.value->levels[1]==full->originalBC.value->levels[1] &&
+                    full->pixels==image.pixels,"Incremental update mutated or lost the retained tail");
+            put32(base,resource+40,0x1414u);
+            TextureUpload remapped(id,3,0,1);
+            for(unsigned mip=0;mip<3;++mip) {
+                blockFixture(base,0,4u>>mip,4u>>mip);
+                require(remapped.record(base,resource,colorHeader,colorPixels+16,mip,0,false) &&
+                        remapped.complete(mip,0),"Remapped upload fixture rejected");
+            }
+            const auto remappedImage=remapped.finish(resource);
+            require(remappedImage && !remappedImage->originalBC.value,"Remapped upload retained original blocks");
+            put32(base,resource+40,0xd10u);
+        }
         draw();const auto detailed=finish();renderer.render(detailed);nearByte(renderer.readPixel(32,32),0,255);
         renderer.render(coarse);nearByte(renderer.readPixel(32,32),2,255);
         renderer.render(detailed);nearByte(renderer.readPixel(32,32),0,255);

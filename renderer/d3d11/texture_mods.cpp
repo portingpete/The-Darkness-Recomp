@@ -105,10 +105,17 @@ Replacement upload(ID3D11Device* device,const DdsImage& image) {
 
 bool eligibleSource(const ColorImage& source) noexcept {
     return source.authoredMips && !source.firstMip && source.faces==1 && !source.promptOrigin &&
-        !source.generatedSubtitleFont && source.valid();
+        !source.generatedSubtitleFont && source.worldValid();
 }
-std::string contentKey(const ColorImage& source) {
-    if(!eligibleSource(source))throw std::invalid_argument("Texture source is not an owned authored2D base");
+static const ColorImage& rgbaSource(const ColorImage& input,ColorImage& decoded) {
+    if(!eligibleSource(input))throw std::invalid_argument("Texture source is not an owned authored 2D base");
+    if(!input.blocksOnly)return input;
+    if(!Native::expandWorldImage(input,decoded))throw std::invalid_argument("Cannot decode texture source");
+    return decoded;
+}
+std::string contentKey(const ColorImage& input) {
+    ColorImage decoded;
+    const auto& source=rgbaSource(input,decoded);
     Hash hash;
     static constexpr char domain[]="DarkRecomp.Texture.RGBA8.v1";
     hash.add({reinterpret_cast<const uint8_t*>(domain),sizeof(domain)}); // Includes terminal NUL.
@@ -118,8 +125,9 @@ std::string contentKey(const ColorImage& source) {
     hash.add(source.pixels); for(const auto& mip:source.mips)hash.add(mip);
     return hash.finish();
 }
-std::vector<uint8_t> sourceDds(const ColorImage& source) {
-    if(!eligibleSource(source))throw std::invalid_argument("Cannot dump this texture source");
+std::vector<uint8_t> sourceDds(const ColorImage& input) {
+    ColorImage decoded;
+    const auto& source=rgbaSource(input,decoded);
     std::vector<std::vector<uint8_t>> levels; levels.push_back(source.pixels);
     levels.insert(levels.end(),source.mips.begin(),source.mips.end());
     const unsigned count=std::bit_width((std::max)(source.width,source.height));
@@ -234,7 +242,7 @@ struct Worker::Impl {
             retire(it); wake.notify_one(); // A reused address never inherits the old generation.
         }
         if(!eligibleSource(*source))return {};
-        const size_t bytes=source->bytes();
+        const size_t bytes=source->rgbaBytes();
         if(entries.size()>=config.cacheEntries) { reclaim=true; wake.notify_one(); return {}; }
         if(counters.pending>=config.queueEntries || bytes>config.sourceQueueBytes ||
             counters.queuedSourceBytes>config.sourceQueueBytes-bytes || ticket==(std::numeric_limits<uint64_t>::max)())return {};
@@ -249,10 +257,14 @@ struct Worker::Impl {
         return {};
     }
     Replacement process(const Job& job,bool& rejected) {
-        const auto key=contentKey(*job.source);
+        // Keep the cache key and pending job on the immutable generation.
+        // Expand only once, on this worker, for the established RGBA8 format.
+        ColorImage decoded;
+        const auto& pixels=rgbaSource(*job.source,decoded);
+        const auto key=contentKey(pixels);
         if(!config.dumpDirectory.empty() && !dumped.contains(key) && dumped.size()<config.cacheEntries) {
             dumped.insert(key);
-            auto bytes=sourceDds(*job.source);
+            auto bytes=sourceDds(pixels);
             if(bytes.size()<=config.dumpBytes && dumpBudgetUsed<=config.dumpBytes-bytes.size()) {
                 dumpBudgetUsed+=bytes.size(); // Partial failed output also consumes the write budget.
                 if(writeNew(config.dumpDirectory/(key+".dds"),stopEvent.value,bytes)) {

@@ -1,5 +1,7 @@
 #include <intrin.h>
 #include "runtime/native/runtime.h"
+#include "runtime/native/recomp_launcher.h"
+#include "runtime/native/xex_image.h"
 #include "runtime/native/stall_profiler.h"
 #include "stall_watch.h"
 #include "runtime/native/startup_trace.h"
@@ -163,16 +165,20 @@ int wmain(int argc, wchar_t** argv) {
     }
 #endif
     std::filesystem::path gameDir, userDataDirectory;
-    bool setup = false, useDxvk = false;
+    bool setup = false, prepare = false, useDxvk = false;
+    bool installedProfile = false;
+    bool startInvincible = false, startInfiniteAmmo = false;
+    DXGI_GPU_PREFERENCE gpuPreference = DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
     uint32_t timeout = 0;
     unsigned targetFps = 60;
     bool rendererSmoke = false;
     std::filesystem::path rendererTrace;
     bool manualShadowCapture=false;
     bool enginePreview = true;
+    auto frameQueue = PreviewFrameQueue::Buffered;
     bool muted = false;
     bool sampleEngine=false,sampleWorkers=false;
-    unsigned sceneWorkers=0;
+    unsigned sceneWorkers=0, shaderWorkers=3;
     bool traceFrameHitches=false;
     std::filesystem::path frameTimelinePath;
     std::filesystem::path previewFrame,testInputPath,testQuitPath,texturePackPath,textureDumpPath;
@@ -196,22 +202,61 @@ int wmain(int argc, wchar_t** argv) {
     std::optional<DisplayAspectMode> aspect;
     for (int i = 1; i < argc; ++i) {
         std::wstring arg = argv[i];
-        if ((arg == L"--game-dir" || arg == L"--rom") && i + 1 < argc) {
-            std::filesystem::path path = argv[++i];
-            if (path.empty() || path.native().starts_with(L"--")) { fputs("Missing game path.\n", stderr); return 1; }
-            if (arg == L"--rom" && _wcsicmp(path.filename().c_str(), L"default.xex")) {
-                fputs("--rom requires the extracted default.xex.\n", stderr); return 1;
-            }
-            gameDir = std::filesystem::absolute(path);
-            if (arg == L"--rom") gameDir = gameDir.parent_path();
+        if (arg == L"--game-dir" || arg == L"--game" || arg == L"--rom") {
+            try { gameDir = DarkRecomp::gameDirectoryArgument(arg, i + 1 < argc ? argv[++i] : L""); }
+            catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
         }
         else if (arg == L"--setup") setup = true;
+        else if (arg == L"--prepare") prepare = true;
+        else if (arg == L"--installed-profile") installedProfile = true;
+        else if (arg == L"--invincible") startInvincible = true;
+        else if (arg == L"--infinite-ammo") startInfiniteAmmo = true;
         else if (arg == L"--user-data-dir" || arg == L"--build-dir") {
             if (i + 1 >= argc) { fputs("--user-data-dir requires a directory.\n", stderr); return 1; }
             try { userDataDirectory = userDataDirectoryArgument(argv[++i]); }
             catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
         }
         else if (arg == L"--timeout-ms" && i + 1 < argc) timeout = wcstoul(argv[++i], nullptr, 10);
+        else if (arg == L"--controller") {
+            const std::wstring_view mode = i + 1 < argc ? argv[++i] : L"";
+            if (mode != L"auto" && mode != L"xinput" && mode != L"dualsense") {
+                fputs("--controller requires auto, xinput or dualsense.\n", stderr); return 1;
+            }
+            if (_wputenv_s(L"DARK_CONTROLLER", argv[i])) {
+                fputs("Cannot set the gamepad input mode.\n", stderr); return 1;
+            }
+        }
+        else if (arg == L"--mouse-smoothing") {
+            const std::wstring_view mode = i + 1 < argc ? argv[++i] : L"";
+            if (mode != L"on" && mode != L"off") {
+                fputs("--mouse-smoothing requires on or off.\n", stderr); return 1;
+            }
+            if (_putenv_s("DARK_MOUSE_SMOOTHING", mode == L"on" ? "1" : "0")) {
+                fputs("Cannot set mouse smoothing.\n", stderr); return 1;
+            }
+        }
+        else if (arg == L"--frame-queue") {
+            const std::wstring_view mode = i + 1 < argc ? argv[++i] : L"";
+            if (mode == L"paced") frameQueue = PreviewFrameQueue::Paced;
+            else if (mode == L"buffered") frameQueue = PreviewFrameQueue::Buffered;
+            else { fputs("--frame-queue requires buffered or paced.\n", stderr); return 1; }
+        }
+        else if (arg == L"--texture-storage") {
+            const std::wstring_view mode = i + 1 < argc ? argv[++i] : L"";
+            if (mode != L"original-bc" && mode != L"rgba") {
+                fputs("--texture-storage requires original-bc or rgba.\n", stderr); return 1;
+            }
+            if (_putenv_s("DARK_BC_TEXTURES", mode == L"original-bc" ? "1" : "0")) {
+                fputs("Cannot set the texture storage mode.\n", stderr); return 1;
+            }
+        }
+        else if (arg == L"--gpu") {
+            const std::wstring_view mode = i + 1 < argc ? argv[++i] : L"";
+            if (mode == L"high-performance") gpuPreference = DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+            else if (mode == L"power-saving") gpuPreference = DXGI_GPU_PREFERENCE_MINIMUM_POWER;
+            else if (mode == L"system") gpuPreference = DXGI_GPU_PREFERENCE_UNSPECIFIED;
+            else { fputs("--gpu requires high-performance, power-saving or system.\n", stderr); return 1; }
+        }
         else if (arg == L"--graphics") {
             const std::wstring mode = i + 1 < argc ? argv[++i] : L"";
             if (mode != L"d3d11" && mode != L"dxvk") {
@@ -246,6 +291,13 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--sample-engine") sampleEngine=true;
         else if (arg == L"--sample-renderer") sampleRendererCpu=true;
         else if (arg == L"--sample-workers") sampleWorkers=true;
+        else if(arg==L"--shader-workers") {
+            const std::wstring_view count=i+1<argc?argv[++i]:L"";
+            if(count.size()!=1 || count[0]<L'0' || count[0]>L'3') {
+                fputs("--shader-workers requires 0 through 3.\n",stderr);return 1;
+            }
+            shaderWorkers=unsigned(count[0]-L'0');
+        }
         else if(arg==L"--scene-workers" && i+1<argc) {
             const wchar_t* text=argv[++i];wchar_t* end=nullptr;
             const auto value=wcstoul(text,&end,10);
@@ -358,6 +410,9 @@ int wmain(int argc, wchar_t** argv) {
             fputs("Usage: DarkRecomp [--game-dir <directory>] [--timeout-ms N (default 0, no deadline)] [--renderer-smoke] [--trace-renderer <new directory>] [--engine-preview | --no-engine-preview] [--mute] [--fps 60 (default; 0 uncapped)] [--profile-engine] [--sample-engine] [--mouse-sensitivity 1.0] [--language auto|en|de|fr|es|it] [--preview-frame <new BMP path>] [--test-input <file>] [--test-quit-file <new file>] [--test-start] [--test-skip-intros]\n", stderr);
             fputs("  --user-data-dir <directory> isolates settings, saves and application caches; omitted preserves installed paths.\n", stderr);
             fputs("  --rom <extracted default.xex> selects a dump. --setup remembers the selection for later launches. --build-dir is an alias for --user-data-dir.\n", stderr);
+            fputs("  --game accepts an extracted directory or default.xex. --user-data-dir overrides RECOMPLAUNCHER_DATA.\n", stderr);
+            fputs("  --installed-profile uses saves already in this release with a selected external game folder.\n", stderr);
+            fputs("  --prepare verifies --game-dir and initializes the launcher achievement file without starting the game. Supply --user-data-dir or RECOMPLAUNCHER_DATA.\n", stderr);
             fputs("  --brightness 50..200 --subtitle-scale 50..200 --anisotropy 1|2|4|8|16 --aspect auto|stretch-4x3\n"
                   "  --antialiasing off|fxaa|smaa|msaa2x|msaa4x|msaa8x --[no-]bloom --[no-]motion-blur --[no-]reduce-light-flicker\n", stderr);
             fputs("  --test-input file lines (max 256, own-process diagnostics only): numeric '<key> [<holdMs 1..10000>]' (bare menu keys hold 250ms, I/J/K/L hold 2000ms; gameplay keys WASD/E/R/F/X/Z/C/Q/G/1-4/Tab/Back/Shift/Ctrl plus arrows/Space/Return/Esc/IJKL; 116=F5 panel,117=gated F6); 'mouse <dx> <dy>' (+/-10000, held 2000ms); 'capture' game screenshots; '0' inspects; 'dev open|close|status|defaults', 'dev mission <ID>', 'dev speed <preset>', 'dev invincible|noclip|ammo|ignore|lights|resolution on|off', 'dev darkness unlock|max', 'dev weapons unlock', 'dev capture <absolute BMP path>'; an invalid line blocks later commands until that line is fixed.\n", stderr);
@@ -367,9 +422,15 @@ int wmain(int argc, wchar_t** argv) {
             fputs("  --texture-pack <directory> opts into content-keyed RGBA8 DDS world texture replacements. --dump-textures <new directory> exports eligible originals for authoring (bounded to256 files/128MiB). Omitted leaves original textures.\n",stderr);
             fputs("  --app-poll yield|notify|original selects the application queue wait mode (default yield, experimental notify).\n", stderr);
             fputs("  --graphics d3d11|dxvk selects ordinary D3D11 or an optional local dxvk/ pair on Windows.\n", stderr);
+            fputs("  --gpu high-performance|power-saving|system selects a hardware GPU preference (default high-performance).\n", stderr);
+            fputs("  --controller auto|xinput|dualsense selects both backends, Steam Input/Xbox, or native PS5 HID.\n", stderr);
+            fputs("  --mouse-smoothing on|off spreads uneven mouse input over 16 ms (default off).\n", stderr);
+            fputs("  --frame-queue buffered|paced selects standard buffering or experimental frame pacing for camera turns.\n", stderr);
+            fputs("  --texture-storage rgba|original-bc retains original BC1/BC3 blocks on compatible textures if selected (default rgba).\n", stderr);
+            fputs("  --invincible and --infinite-ammo start with the corresponding F5 assists on for this session.\n", stderr);
             fputs("  --audio-pack DIR and --video-pack DIR select optional local replacement packs.\n", stderr);
             fputs("  --test-input also accepts 'mouse125 <dx> <dy>' (250 samples at 8 ms intervals), 'ring up|right|down|left|center' (default V binding) and 'summon' (Q+F).\n", stderr);
-            fputs("  Display: --fullscreen or --windowed; --width W --height H selects window/aspect size; --render-height H controls internal resolution (180..2160, default 720). Alt+Enter toggles borderless fullscreen; enable the F6 resolution shortcut in the F5 developer panel to switch live 720p/1440p when started with a 720-high guest mode (disabled by default).\n", stderr);
+            fputs("  Display: --fullscreen or --windowed; --width W --height H selects window/aspect size; --render-height H controls internal resolution (180..2160, default 720). Alt+Enter toggles borderless fullscreen; enable the F6 resolution shortcut in the F5 developer panel to switch live 720p/1440p with a 720-high guest up to 2048 wide (disabled by default).\n", stderr);
             fputs("  Options > Video Settings contains native PC graphics controls. Saved settings apply unless explicitly overridden. --vsync / --no-vsync overrides vertical sync; --show-fps / --no-show-fps overrides the on-screen FPS counter (F3 toggles it live); --fov 0 (Original) or 60..120 overrides horizontal FOV at 16:9 for this run.\n", stderr);
             fputs("  --draw-distance N skips generic and physics objects beyond N world units for this run (0 = Original; default 1500; saved as [Display] DrawDistance).\n", stderr);
             fputs("  --no-bloom disables bloom for this run. --anisotropy N selects original filtering (1) or 2x, 4x, 8x or 16x anisotropic filtering.\n", stderr);
@@ -377,6 +438,7 @@ int wmain(int argc, wchar_t** argv) {
             fputs("  --sample-renderer samples only active rendering on this game's display thread; opt-in diagnostics add overhead.\n", stderr);
             fputs("  --frame-timeline <new CSV path> records one row per presented frame (display stages, engine frame timing, GPU time, uploads, file reads); F9 adds a marker. See Launch.cmd frame-drops.\n", stderr);
             fputs("  --shadow-capture <new directory> enables two F8 captures of complete rendered frames, shadow resources and matching screenshots.\n",stderr);
+            fputs("  --shader-workers N caps startup shader helpers (0 to 3, default 3). Use 0 for serial startup.\n",stderr);
             fputs("  --scene-workers N opts into experimental parallel geometry/texture jobs (up to N helpers); default 0, serial.\n",stderr);
             return (arg == L"--help" || arg == L"-h") ? 0 : 1;
         }
@@ -395,19 +457,57 @@ int wmain(int argc, wchar_t** argv) {
     if (!frameTimelinePath.empty() && std::filesystem::exists(frameTimelinePath)) {
         fputs("The frame timeline CSV path must not exist yet.\n", stderr); return 1;
     }
-    puts("DarkRecomp native Windows AOT runtime - development build, gameplay incomplete");
     try {
+        if (installedProfile && (prepare || setup || gameDir.empty()))
+            throw std::runtime_error("Use --installed-profile with a game path for play only.");
+        if (prepare) {
+            if (setup) throw std::runtime_error("Omit --setup when using --prepare.");
+            if (gameDir.empty() || !DarkRecomp::completeDump(gameDir)) {
+                puts("wrong-input game Choose the complete extracted folder containing default.xex, Content and System.");
+                return 1;
+            }
+            const auto profile = launcherUserDataDirectory(userDataDirectory);
+            const char* revision = prepareLauncherProfile(profile, [&] {
+                puts("progress 0.1 Verifying the extracted Xbox 360 game");
+                fflush(stdout);
+                try {
+                    return verifyGameRevision(gameDir);
+                } catch (const UnsupportedGameRevision&) {
+                    // RecompLauncher offers the game picker again on this signal.
+                    // Report profile, filesystem and runtime faults separately.
+                    puts("wrong-input game Unsupported default.xex. Choose a supported Xbox 360 copy. See the setup log for revision details.");
+                    throw;
+                }
+            }, RecompLauncher::prepareProfileFiles);
+            std::printf("progress 1 Verified %s and prepared the game profile\n", revision);
+            return 0;
+        }
+        puts("DarkRecomp native Windows AOT runtime - development build, gameplay incomplete");
         wchar_t executable[32768]{};
         const DWORD length = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
         if (!length || length >= std::size(executable)) throw std::runtime_error("Cannot locate DarkRecomp.exe.");
         const auto bin = std::filesystem::path(executable).parent_path();
-        if (useDxvk) DarkRecomp::selectDxvk(bin);
-        const auto locationFile = bin / L"DarkRecomp.dump-path";
+        const DarkRecomp::GameSetup selection{bin, launcherUserDataDirectory(userDataDirectory)};
+        if (installedProfile) userDataDirectory = selection.installedProfile();
+        if (useDxvk) {
+            // Select the backend before a first-run shell dialog can load
+            // system graphics modules. This path does not need the dump.
+            const auto profile = selection.requestedProfile.empty()
+                ? DarkRecomp::releaseDirectory(bin) / L"user-data" : selection.requestedProfile;
+            DarkRecomp::selectDxvk(bin, profile / L"cache/dxvk");
+        } else if (!selection.requestedProfile.empty() && UserDataDetail::underWine()) {
+            // Proton supplies its own graphics DLLs. Keep their defaults in
+            // the managed profile without changing which DLLs Wine loads.
+            DarkRecomp::configureDxvkStorage(selection.requestedProfile / L"cache/dxvk");
+        }
         if (gameDir.empty() && !setup) {
-            gameDir = DarkRecomp::rememberedDump(locationFile);
-            if (gameDir.empty()) {
-                try { gameDir = DarkRecomp::findInstalledGameDirectory(executable); }
-                catch (const std::runtime_error&) { if (argc != 1) throw; }
+            try { gameDir = selection.installedGame(); }
+            catch (const std::runtime_error&) {
+                // Display, audio and accessibility options can accompany
+                // first setup. Never leave unattended diagnostics in a picker.
+                if (rendererSmoke || testStart || testSkipIntros || timeout ||
+                    !testInputPath.empty() || !testQuitPath.empty() || !rendererTrace.empty() ||
+                    !previewFrame.empty() || !frameTimelinePath.empty()) throw;
             }
         }
         if (gameDir.empty()) {
@@ -416,16 +516,11 @@ int wmain(int argc, wchar_t** argv) {
             gameDir = *selected;
             setup = true;
         }
-        if (setup && !DarkRecomp::completeDump(gameDir))
-            throw std::runtime_error("The dump requires default.xex, Content and System.");
-        const auto releaseRoot = bin.parent_path().filename() == L"build_native" ? bin.parent_path().parent_path() : bin;
-        const auto portableData = releaseRoot / L"user-data";
-        if (userDataDirectory.empty() && !std::filesystem::equivalent(gameDir.parent_path(), releaseRoot)) {
-            // Previous versions kept profiles beside a dump supplied with --game-dir.
-            if (DarkRecomp::hasGameProfile(portableData) || !DarkRecomp::hasGameProfile(gameDir.parent_path()))
-                userDataDirectory = portableData;
-        }
-        const auto dataPaths = resolveUserDataPaths(std::filesystem::absolute(gameDir), userDataDirectory);
+        if (!DarkRecomp::completeDump(gameDir))
+            throw std::runtime_error("Select an extracted Xbox 360 game folder containing default.xex, Content and System.");
+        if (!installedProfile) userDataDirectory = selection.profileFor(gameDir);
+        const auto layout = installedProfile ? ProfileLayout::Installed : ProfileLayout::Automatic;
+        const auto dataPaths = resolveUserDataPaths(std::filesystem::absolute(gameDir), userDataDirectory, layout);
         if (dataPaths.isolated) {
             prepareUserDataDirectory(dataPaths);
             Storage::SetSaveRootOverride(dataPaths.saves);
@@ -456,7 +551,8 @@ int wmain(int argc, wchar_t** argv) {
         if (anisotropy) activeGraphics.anisotropyLevels = *anisotropy;
         if (antialiasing) activeGraphics.antialiasing = *antialiasing;
         if (aspect) activeGraphics.aspectMode = *aspect;
-        const bool stretchToFill = activeGraphics.aspectMode == DarkRecomp::Native::DisplayAspectMode::Stretch4x3;
+        const auto launchAspect = activeGraphics.aspectMode;
+        const bool stretchToFill = launchAspect == DarkRecomp::Native::DisplayAspectMode::Stretch4x3;
         setGraphicsSettings(activeGraphics);
         std::printf("[GraphicsSettings] bloom=%u motionBlur=%u anisotropy=%u antialiasing=%u\n",
             unsigned(activeGraphics.bloom),unsigned(activeGraphics.motionBlur),activeGraphics.anisotropyLevels,
@@ -483,11 +579,19 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("Diagnostic quit file must not exist at startup");
         Memory addressSpace;
         memory = &addressSpace;
-        addressSpace.load(gameDir, userDataDirectory);
-        if (setup) DarkRecomp::rememberDump(locationFile, gameDir);
+        addressSpace.load(gameDir, userDataDirectory, layout);
+        if (setup) DarkRecomp::rememberDump(selection.locationFile(), gameDir);
         PPCContext ctx{};
         addressSpace.initThread(ctx);
         initializeKernel();
+        if (!rendererSmoke) {
+            RecompLauncher::start(testStart || testSkipIntros || !testInputPath.empty() ||
+                                  startInvincible || startInfiniteAmmo);
+            // Queue through the F5 controls so the player can turn either off
+            // and an assist selected before loading follows the active player.
+            if (startInvincible) requestDeveloperInvincibility(true);
+            if (startInfiniteAmmo) requestDeveloperInfiniteAmmo(true);
+        }
         if (timeout) std::thread([timeout, &ctx] {
             Sleep(timeout);
             fputs("[TIMEOUT] Guest execution exceeded the diagnostic deadline.\n", stderr);
@@ -562,7 +666,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!testInputPath.empty())
             puts("[InputTest] Opt-in script active: '<key> [<holdMs 1..10000>]' (bare menu 250ms, I/J/K/L 2000ms; 116=F5 panel,117=gated F6), 'mouse <dx> <dy>', 'capture', '0' inspect; 'dev open|close|status|defaults', 'dev mission <ID>', 'dev speed <preset>', 'dev invincible|noclip|ammo|ignore|lights|resolution on|off', 'dev darkness unlock|max', 'dev weapons unlock', 'dev capture <absolute BMP path>'; an invalid line blocks later commands until fixed; release lines report poll/nonneutral/change deltas.");
 
-        DarkRecomp::CDisplayContextD3D11 display;
+        DarkRecomp::CDisplayContextD3D11 display(true, gpuPreference);
         RECT actualClient{}; GetClientRect(window, &actualClient);
         // Windows may place the new window on a different monitor. Derive
         // automatic fullscreen aspect from the monitor it actually occupies.
@@ -619,7 +723,7 @@ int wmain(int argc, wchar_t** argv) {
             StartupTrace::mark("engine-preview.begin");
             preview = std::make_unique<DarkRecomp::EnginePreviewD3D11>(display.GetDevice(), display.GetContext(), display.GetSwapChain(),
                                                                     renderSize.width, renderSize.height, resolutionScale,true,
-                                                                    stretchToFill, [&] { startupPump.pump(); });
+                                                                    stretchToFill, [&] { startupPump.pump(); }, shaderWorkers);
             StartupTrace::mark("engine-preview.end");
             preview->setDiagnostics(!rendererTrace.empty() && !manualShadowCapture);
             if(!texturePackPath.empty() || !textureDumpPath.empty()) {
@@ -628,7 +732,9 @@ int wmain(int argc, wchar_t** argv) {
                 preview->configureTextureMods(textures);
             }
             setPreviewTextureBudget(preview->textureBudget());
-            setPreviewFrameBackpressure(true,true);
+            setPreviewFrameBackpressure(true,true,frameQueue);
+            if (frameQueue == PreviewFrameQueue::Paced)
+                puts("[EnginePreview] Paced frame queue enabled (experimental).");
             puts("[EnginePreview] Experimental original text, YUV video and BC1/BC3 color rendering; unsupported materials are skipped.");
         }
         bool savedPreview = false;
@@ -713,8 +819,9 @@ int wmain(int argc, wchar_t** argv) {
             // of each slow frame replace the per-call wait lines.
             StallProfiler::configureFrameReports(slowMs, false);
             char text[512];
-            std::snprintf(text, sizeof(text), "darkrecomp_frame_timeline=1 target_fps=%u vsync=%u budget_ms=%.3f slow_threshold_ms=%.3f",
-                targetFps, unsigned(activeGraphics.verticalSync), DarkRecomp::FrameTimeline::budgetMs(targetFps), slowMs);
+            std::snprintf(text, sizeof(text), "darkrecomp_frame_timeline=1 target_fps=%u vsync=%u budget_ms=%.3f slow_threshold_ms=%.3f frame_queue=%s",
+                targetFps, unsigned(activeGraphics.verticalSync), DarkRecomp::FrameTimeline::budgetMs(targetFps), slowMs,
+                frameQueue == PreviewFrameQueue::Paced ? "paced" : "buffered");
             frameTimeline->comment(text);
             std::snprintf(text, sizeof(text), "output=%ldx%ld render=%ux%u scale=%u fullscreen=%u antialiasing=%u",
                 actualClient.right, actualClient.bottom, renderSize.width, renderSize.height, resolutionScale,
@@ -770,7 +877,7 @@ int wmain(int argc, wchar_t** argv) {
         std::optional<PreviewFrameDiagnostics> timelineProducer;
         DarkRecomp::FrameTimeline::HostSample timelineHost;
         FrameIoCounters::Totals timelineIo;
-        DarkRecomp::WorldRendererD3D11::WorkCounters timelineWork;
+        DarkRecomp::RenderWorkCounters previousWork;
         auto closeFrameTimeline = [&]() noexcept { if (frameTimeline) frameTimeline->close(); };
         std::printf("[FrameHitchTrace] enabled=%u thresholdMs=%.1f minLogGapMs=%.0f maxLines=%u profileEngine=%u sampleEngine=%u sampleWorkers=%u sampleRenderer=%u automaticCaptures=%u\n",
             unsigned(outlierOn), FrameOutlierTrace::kThresholdMs, FrameOutlierTrace::kMinEmitGapMs,
@@ -782,6 +889,33 @@ int wmain(int argc, wchar_t** argv) {
         // other loop logic appear in frame totals between the child scopes.
         StallProfiler::Scope stallDisplay(StallProfiler::Section::Other, "native display loop");
         StallProfiler::frameBoundary("display");
+        // Called only between frames. Preview migrates its resources and the
+        // world targets together, leaving the old raster usable on failure.
+        auto applyRaster = [&](NativeDisplaySize target, uint32_t scale, bool shortcut) {
+            const char* tag = shortcut ? "ResolutionHotkey" : "ResolutionMenu";
+            const auto started = FrameMetrics::now();
+            displayReuse.invalidate();
+            try {
+                StallProfiler::Scope resize(StallProfiler::Section::Rendering, "native render target resize");
+                preview->resizeRenderTarget(target.width, target.height, scale);
+            } catch (const std::exception& error) {
+                resolutionStatus.show(L"Resolution switch failed. Keeping the current image size.");
+                std::fprintf(stderr, "[%s] failed: %s\n", tag, error.what());
+                return false;
+            }
+            mouse.setRenderHeight(target.height);
+            RECT client{};
+            GetClientRect(window, &client);
+            setMenuPointerDisplay(target.width, target.height, uint32_t(client.right),
+                                  uint32_t(client.bottom), stretchToFill);
+            resolutionStatus.show(L"Render resolution: " + std::to_wstring(target.width) + L" x " +
+                std::to_wstring(target.height) + (shortcut ? L" (F6 to switch)" : L""));
+            std::printf("[%s] applied render=%ux%u scale=%u guest=%ux%u elapsedMs=%.3f\n",
+                tag, target.width, target.height, scale, target.width / scale, target.height / scale,
+                FrameMetrics::ms(started));
+            return true;
+        };
+        std::optional<ULONGLONG> pendingMenuResize;
         bool firstMessagePump = true;
         StartupTrace::mark("display-loop-pump.first.begin");
         while (message.message != WM_QUIT) {
@@ -901,37 +1035,20 @@ int wmain(int argc, wchar_t** argv) {
                 if (!frameOpen) {
                     if (resolutionShortcut.takeToggle()) {
                         const auto guestMode = nativeVideoMode();
-                        if (!preview || guestMode.height != 720) {
+                        const auto scale = preview ? resolutionShortcutScale(
+                            {guestMode.width, guestMode.height}, preview->renderHeight()) : 0u;
+                        if (!scale) {
                             resolutionStatus.show(L"F6 is unavailable at this launch resolution/aspect.");
-                            std::printf("[ResolutionHotkey] unavailable guest=%ux%u; select a 720-high guest mode at startup.\n",
+                            std::printf("[ResolutionHotkey] unavailable guest=%ux%u; requires a 720-high guest up to 2048 wide.\n",
                                 guestMode.width, guestMode.height);
                         } else {
-                            const auto nextScale = preview->renderHeight() == 720 ? 2u : 1u;
-                            const auto width = guestMode.width * nextScale;
-                            const auto height = guestMode.height * nextScale;
-                            const auto resizeStarted = FrameMetrics::now();
-                            bool resized = false;
-                            try {
-                                StallProfiler::Scope resize(StallProfiler::Section::Rendering, "native render target resize");
-                                preview->resizeRenderTarget(width, height, nextScale);
-                                resized = true;
-                            } catch (const std::exception& resolutionError) {
-                                displayReuse.invalidate();
-                                resolutionStatus.show(L"Resolution switch failed; the previous resolution is retained.");
-                                std::fprintf(stderr,"[ResolutionHotkey] failed: %s\n",resolutionError.what());
-                            }
-                            if (resized) {
-                                displayReuse.invalidate();
-                                auto updated = graphicsSettings(); updated.renderHeight = height;
-                                setGraphicsSettings(updated); requestDisplaySettingsSave();
-                                mouse.setRenderHeight(height);
-                                RECT pointerClient{}; GetClientRect(window, &pointerClient);
-                                setMenuPointerDisplay(width, height, uint32_t(pointerClient.right),
-                                                      uint32_t(pointerClient.bottom), stretchToFill);
-                                resolutionStatus.show(L"Render resolution: " + std::to_wstring(width) + L" x " +
-                                    std::to_wstring(height) + L" (F6 to switch)");
-                                std::printf("[ResolutionHotkey] applied render=%ux%u scale=%u guest=%ux%u elapsedMs=%.3f\n",
-                                    width, height, nextScale, guestMode.width, guestMode.height, FrameMetrics::ms(resizeStarted));
+                            const NativeDisplaySize next{guestMode.width * scale, guestMode.height * scale};
+                            if (applyRaster(next, scale, true)) {
+                                pendingMenuResize.reset();
+                                auto updated = graphicsSettings();
+                                updated.renderHeight = activeGraphics.renderHeight = next.height;
+                                setGraphicsSettings(updated);
+                                requestDisplaySettingsSave();
                             }
                         }
                     }
@@ -966,8 +1083,24 @@ int wmain(int argc, wchar_t** argv) {
                         StallProfiler::Scope fullscreen(StallProfiler::Section::Other, "native fullscreen toggle");
                         mouse.suspend(); displayWindow.toggleFullscreen();
                     }
-                    // Menu resolution changes still apply at startup. F6 only
-                    // changes integer raster scale while retaining guest layout.
+                    // Wait for arrow-key repeats to settle before allocating
+                    // large targets. An aspect change always needs a restart.
+                    if (selected.renderHeight != activeGraphics.renderHeight ||
+                        selected.aspectMode != activeGraphics.aspectMode)
+                        pendingMenuResize = GetTickCount64() + 300;
+                    if (pendingMenuResize && GetTickCount64() >= *pendingMenuResize) {
+                        pendingMenuResize.reset();
+                        const auto guest = nativeVideoMode();
+                        const auto next = menuResolutionTarget(requestedSize, {guest.width, guest.height},
+                                                               selected.renderHeight, selected.aspectMode, launchAspect);
+                        if (preview && next.liveScale) {
+                            applyRaster(next.raster, next.liveScale, false);
+                        } else {
+                            resolutionStatus.show(L"Restart the game to apply this resolution or aspect.");
+                            std::printf("[ResolutionMenu] restart required render=%ux%u guest=%ux%u\n",
+                                next.raster.width, next.raster.height, guest.width, guest.height);
+                        }
+                    }
                     activeGraphics = selected;
                 }
                 if (displayResizePending && !frameOpen && !IsIconic(window)) {
@@ -984,7 +1117,7 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
             } catch (const std::exception& resizeError) {
-                std::                fprintf(stderr, "[Display] Resize failed: %s\n", resizeError.what());
+                std::fprintf(stderr, "[Display] Resize failed: %s\n", resizeError.what());
                 closeFrameTimeline();
                 StallProfiler::shutdown();
                 fflush(nullptr);
@@ -1366,8 +1499,10 @@ int wmain(int argc, wchar_t** argv) {
             if(shouldPresent)
                 performance.present(presentStatus, std::chrono::duration<double,std::milli>(presentEnd-presentStart).count());
             const bool isAccepted = shouldPresent && frameRendered && presentStatus == S_OK;
-            if(isAccepted)
+            if(isAccepted) {
+                RecompLauncher::framePresented();
                 performance.frame(frameWorld,frameRenderMs,presentEnd);
+            }
             if (activeGraphics.showFps && preview) {
                 const bool updated = isAccepted ? fpsCounter.onFrame(presentEnd) : fpsCounter.onTick(presentEnd);
                 if (updated) {
@@ -1386,6 +1521,15 @@ int wmain(int argc, wchar_t** argv) {
                 FrameOutlierTrace::Report outlierReport;
                 if(shouldPresent)outlierReport=outlier.onPresent(presentEnd, presentStatus, stages, isAccepted, frameWorld);
                 else outlier.onUnpresentedLoop(presentEnd,stages);
+                // Match the outlier's accepted-Present boundaries. A rejected
+                // Present or a loop without one contributes to the next gap.
+                DarkRecomp::RenderWorkCounters frameWork;
+                if (isAccepted && preview) {
+                    const auto current = preview->workCounters();
+                    if (outlierReport.shouldLog || frameTimeline)
+                        frameWork = current.since(previousWork);
+                    previousWork = current;
+                }
                 if (outlierReport.shouldLog) {
                     std::fprintf(stderr, "[FrameOutlier] elapsedMs=%.3f serial=%u intervalMs=%.3f loops=%u miss=%u world=%u presentOk=%u occluded=%u failed=%u other=%u pumpSum=%.3f pumpMax=%.3f takeSum=%.3f takeMax=%.3f renderSum=%.3f renderMax=%.3f postSum=%.3f postMax=%.3f pacerSum=%.3f pacerMax=%.3f presentSum=%.3f presentMax=%.3f tailSum=%.3f tailMax=%.3f residualMs=%.3f emitted=%u suppressed=%u elapsedNotCpu=1\n",
                         outlierReport.runElapsedMs, outlierReport.serial, outlierReport.intervalMs, outlierReport.loops, outlierReport.miss, outlierReport.world ? 1u : 0u,
@@ -1398,11 +1542,20 @@ int wmain(int argc, wchar_t** argv) {
                         outlierReport.sum[FrameOutlierTrace::Present], outlierReport.max[FrameOutlierTrace::Present],
                         outlierReport.sum[FrameOutlierTrace::Tail], outlierReport.max[FrameOutlierTrace::Tail],
                         outlierReport.residualMs, outlierReport.emitted, outlierReport.suppressed);
+                    if (preview) {
+                        const auto& w = frameWork;
+                        std::fprintf(stderr, "[FrameRenderWork] serial=%u draws=%llu imageUploads=%llu imageMs=%.3f "
+                            "preloadUploads=%llu preloadMs=%.3f geometryMs=%.3f transientMs=%.3f surfaceMs=%.3f decodeMs=%.3f "
+                            "newVS=%llu vsCreateMs=%.3f vsCompiles=%llu vsCompileMs=%.3f\n",
+                            outlierReport.serial, (unsigned long long)w.draws, (unsigned long long)w.imageUploads, w.imageUploadMs,
+                            (unsigned long long)w.preloadUploads, w.preloadMs, w.geometryUploadMs, w.transientUploadMs,
+                            w.surfaceMs, w.decodeMs, (unsigned long long)w.vertexShaders, w.vertexShaderCreateMs,
+                            (unsigned long long)w.vertexShaderCompiles, w.vertexShaderCompileMs);
+                    }
                 }
                 if (frameTimeline && isAccepted && preview) {
                     const auto host = DarkRecomp::FrameTimeline::HostSample::take();
                     const auto io = FrameIoCounters::snapshot();
-                    const auto work = preview->workCounters();
                     if (timelineHaveBaseline && outlierReport.serial > 1) {
                         using O = FrameOutlierTrace;
                         DarkRecomp::FrameTimeline::Row row;
@@ -1436,6 +1589,8 @@ int wmain(int argc, wchar_t** argv) {
                             row.engineWallMs = p.producerWallNs >= 0 ? double(p.producerWallNs) / 1e6 : -1;
                             row.engineCpuMs = p.producerCpuNs >= 0 ? double(p.producerCpuNs) / 1e6 : -1;
                             row.enginePublishWaitMs = double(p.publishWaitNs) / 1e6;
+                            if (!p.mixedProducerThreads && p.producerReadyNs >= frameTimeline->originSteadyNs())
+                                row.engineReadyMs = double(p.producerReadyNs - frameTimeline->originSteadyNs()) / 1e6;
                             row.engineBoundaryMs = double(p.producerBoundaryNs - frameTimeline->originSteadyNs()) / 1e6;
                             row.engineLatencyMs = double(presentNs - p.producerBoundaryNs) / 1e6;
                             row.engineParts = p.parts; row.engineCommands = p.commands; row.engineWorldDraws = p.worldCommands();
@@ -1443,25 +1598,11 @@ int wmain(int argc, wchar_t** argv) {
                         row.ioReads = io.reads - timelineIo.reads; row.ioBytes = io.bytes - timelineIo.bytes;
                         row.ioMs = double(io.nanoseconds - timelineIo.nanoseconds) / 1e6;
                         row.engineIoMs = double(io.engineNanoseconds - timelineIo.engineNanoseconds) / 1e6;
-                        row.draws = work.draws - timelineWork.draws;
-                        row.imageUploads = work.imageUploads - timelineWork.imageUploads;
-                        row.imageUploadBytes = work.imageUploadBytes - timelineWork.imageUploadBytes;
-                        row.imageUploadMs = work.imageUploadMs - timelineWork.imageUploadMs;
-                        row.geometryUploads = work.geometryUploads - timelineWork.geometryUploads;
-                        row.geometryUploadBytes = work.geometryUploadBytes - timelineWork.geometryUploadBytes;
-                        row.geometryUploadMs = work.geometryUploadMs - timelineWork.geometryUploadMs;
-                        row.transientUploadBytes = work.transientUploadBytes - timelineWork.transientUploadBytes;
-                        row.transientUploadMs = work.transientUploadMs - timelineWork.transientUploadMs;
-                        row.surfaceCreates = work.surfaceCreates - timelineWork.surfaceCreates;
-                        row.surfaceMs = work.surfaceMs - timelineWork.surfaceMs;
-                        row.decodeMs = work.decodeMs - timelineWork.decodeMs;
-                        row.newVertexShaders = work.vertexShaders - timelineWork.vertexShaders;
-                        row.vertexShaderCompiles = work.vertexShaderCompiles - timelineWork.vertexShaderCompiles;
-                        row.uploadDeferred = work.uploadDeferred - timelineWork.uploadDeferred;
+                        row.work = frameWork;
                         frameTimeline->append(std::move(row));
                         timelineMarkers = 0; timelineReportPending = false;
                     }
-                    timelineHost = host; timelineIo = io; timelineWork = work; timelineHaveBaseline = true;
+                    timelineHost = host; timelineIo = io; timelineHaveBaseline = true;
                     timelineProducer.reset(); timelineGpuId = 0;
                 }
             }
@@ -1535,15 +1676,20 @@ int wmain(int argc, wchar_t** argv) {
                     std::shared_ptr<const DarkRecomp::ColorImage> image;
                     if(!takePreviewTexturePreload(image))break;
                     if(image) {
-                        attempted=true;preloadBytes+=image->bytes();
+                        attempted=true;
+                        size_t prepared = 0;
                         try {
-                            if(preview->preloadImage(image)) {
-                                ++texturePreloadPrepared;texturePreloadBytes+=image->bytes();
+                            prepared = preview->preloadImage(image);
+                            if(prepared) {
+                                ++texturePreloadPrepared;texturePreloadBytes+=prepared;
                             }
                         } catch(const std::exception& preloadError) {
                             if(++texturePreloadFailures<=4)
                                 std::fprintf(stderr,"[TexturePreload] optional upload failed: %s\n",preloadError.what());
                         }
+                        // Failed attempts still count. A device may reject
+                        // the compact format and accept a larger RGBA upload.
+                        preloadBytes += prepared ? prepared : image->bytes();
                     }
                     if(preloadBytes>=4*1024*1024 || FrameMetrics::ms(preloadStart)>=1.0)break;
                 }
@@ -1566,6 +1712,7 @@ int wmain(int argc, wchar_t** argv) {
         endKeyboardMenu();
         mouse.release();
         nativeInput().attachWindow(nullptr);
+        RecompLauncher::stop();
         nativeInput().shutdownControllers();
         printAudioHealth();
         closeFrameTimeline();

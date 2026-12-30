@@ -146,7 +146,7 @@ float4 antialiasingPixel(Presentation f) : SV_TARGET {
 EnginePreviewD3D11::EnginePreviewD3D11(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* swapChain,
                                      uint32_t renderWidth, uint32_t renderHeight, uint32_t scale,
                                      bool highPrecisionDisplay, bool stretchToFill,
-                                     const std::function<void()>& startup)
+                                     const std::function<void()>& startup, unsigned shaderWorkers)
     : device_(device), context_(context), swapChain_(swapChain),highPrecisionDisplay_(highPrecisionDisplay),
       stretchToFill_(stretchToFill) {
     if (!device || !context || !swapChain) throw std::invalid_argument("Engine preview requires initialized display");
@@ -263,7 +263,7 @@ EnginePreviewD3D11::EnginePreviewD3D11(ID3D11Device* device, ID3D11DeviceContext
     check(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &antialiasingPs_), "create FXAA pixel shader");
     if (startup) startup();
     Native::StartupTrace::mark("world-renderer.begin");
-    world_=std::make_unique<WorldRendererD3D11>(device,context,scale,startup);
+    world_=std::make_unique<WorldRendererD3D11>(device,context,scale,startup,shaderWorkers);
     Native::StartupTrace::mark("world-renderer.end");
     world_->setSubtitleRenderHeight(height_);
     Native::StartupTrace::mark("engine-preview-initial-render.begin");
@@ -325,9 +325,9 @@ bool EnginePreviewD3D11::resizeRenderTarget(uint32_t width,uint32_t height,uint3
     return true;
 }
 
-bool EnginePreviewD3D11::preloadImage(const std::shared_ptr<const ColorImage>& image) {
+size_t EnginePreviewD3D11::preloadImage(const std::shared_ptr<const ColorImage>& image) {
     Native::StallProfiler::Scope stallRender(Native::StallProfiler::Section::Rendering, "EnginePreviewD3D11::preloadImage");
-    if(frameOpen_)return false;
+    if(frameOpen_)return 0;
     return world_->preloadImage(image);
 }
 void EnginePreviewD3D11::uploadVideoFrame(const VideoFrame& video) {

@@ -20,6 +20,8 @@ void reset();
 Snapshot snapshot();
 // Writes the entire batch atomically before publishing any new unlocks.
 uint32_t award(std::span<const uint32_t> ids);
+// One best-effort retry of an unreported, already committed file at exit.
+void retryPendingExport() noexcept;
 uint32_t requestShow(uint32_t user);
 bool consumeShowRequest();
 void setViewerOpen(bool open);

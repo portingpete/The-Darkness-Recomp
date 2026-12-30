@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <span>
@@ -165,8 +166,14 @@ void store(const std::filesystem::path& path, const Bytes& bytes) {
         return;
     }
     std::filesystem::create_directories(path.parent_path());
-    const auto temporary = path.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
-                           L"." + std::to_wstring(GetTickCount64());
+    // Appending a suffix can push an otherwise usable launcher profile past
+    // MAX_PATH. Both numbers fit in ten digits, so this sibling is at most
+    // as long as GameContext_Create.pc.xdf. CREATE_NEW still protects a
+    // pre-existing file and the rename stays on the same filesystem.
+    static std::atomic<uint32_t> sequence{uint32_t(GetTickCount64())};
+    const auto temporary = path.parent_path() /
+        (std::to_wstring(GetCurrentProcessId()) + L"." +
+         std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed)) + L".tmp");
     HANDLE output = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
     if (output == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot create private menu cache");
@@ -203,8 +210,14 @@ NativeMenuAssets prepareNativeMenuAssets(const std::filesystem::path& gameDirect
             return {menuPath, archivePath};
         }
         uncachedMenu(sourceArchive, sourceMenu.size());
-        const auto privateArchive = cacheRoot /
-            hash(sourceArchive) / L"GameContext_Create.pc.xdf";
+        const auto digest = hash(sourceArchive);
+        auto privateArchive = cacheRoot / digest / L"GameContext_Create.pc.xdf";
+#if defined(_WIN32)
+        // Keep existing cache entries usable. If even the final path is too
+        // long for Win32, use the same full content hash as the filename.
+        if (privateArchive.native().size() >= MAX_PATH)
+            privateArchive = cacheRoot / (digest + ".xdf");
+#endif
         if (!cacheDirectory.empty()) requireOrdinaryUserDataPath(privateArchive, UserDataPathKind::File);
         store(privateArchive, sourceArchive);
         std::fputs("[Menu] Preserving this dump's startup assets; PC menu reads use the loose override.\n", stderr);

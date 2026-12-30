@@ -14,8 +14,9 @@
 #include <vector>
 
 namespace DarkRecomp::Native {
-// Content keys deliberately use the bytes accepted by XmaRawDecoder. No
-// dependence on the guest loader, voice addresses, paths or context lifetimes.
+// Content keys use the bytes accepted by XmaRawDecoder. When a bonus
+// programme shares its encoded packets with a stock voice, the bank slice
+// must match as well. Neither case depends on paths or voice addresses.
 class AudioModPack {
     static constexpr size_t packetSize = 2048;
     struct Packet { uint64_t hash; uint32_t frame; };
@@ -35,6 +36,7 @@ class AudioModPack {
     };
     struct Track {
         uint32_t rate, channels, required;
+        bool requireLocation = false;
         std::optional<XmaWaveSlice> wave;
         std::vector<Packet> packets;
         size_t sampleBytes;
@@ -43,7 +45,7 @@ class AudioModPack {
     };
     using Key = std::pair<uint64_t, uint64_t>;
     std::map<Key, std::vector<std::shared_ptr<const Track>>> starts_;
-    size_t tracks_ = 0;
+    size_t tracks_ = 0, preloadedBytes_ = 0;
     static uint64_t fingerprint(const uint8_t* data) {
         uint64_t value = 0xcbf29ce484222325ULL;
         for (size_t i = 0; i < packetSize; ++i) value = (value ^ data[i]) * 0x100000001b3ULL;
@@ -57,10 +59,15 @@ class AudioModPack {
     void add(std::ifstream& file, uint64_t bytes, uint64_t& preload) {
         char magic[8];
         if (!file.read(magic, 8)) throw std::runtime_error("Short audio header");
-        const bool located = std::string_view(magic, 8) == "DRPCM003";
+        // An appended TV program can share its carrier packets with an
+        // original programme. Only the guest's exact bank slice distinguishes
+        // those voices. Never bind these tracks from a packet prefix alone.
+        const bool requireLocation = std::string_view(magic, 8) == "DRPCM004";
+        const bool located = requireLocation || std::string_view(magic, 8) == "DRPCM003";
         if (!located && std::string_view(magic, 8) != "DRPCM002")
             throw std::runtime_error("Unknown audio pack format");
         auto track = std::make_shared<Track>();
+        track->requireLocation = requireLocation;
         track->rate = word(file);
         track->channels = word(file);
         const uint32_t frames = word(file), count = word(file);
@@ -87,11 +94,16 @@ class AudioModPack {
             track->packets.push_back({low | (high << 32), frame});
         }
         track->sampleBytes = size_t(size);
-        if (size <= (256u << 20) && size <= preload) {
+        // The bonus TV bank contains hours of mutually exclusive programmes.
+        // Loading short episodes up front can use the entire PCM budget
+        // before the player switches on a TV. Give each playing voice a
+        // private window and leave the preload budget for ordinary sounds.
+        if (!requireLocation && size <= (256u << 20) && size <= preload) {
             track->samples.resize(size_t(size));
             if (!file.read(reinterpret_cast<char*>(track->samples.data()), std::streamsize(size)) ||
                 file.peek() != std::char_traits<char>::eof()) throw std::runtime_error("Invalid PCM length");
             preload -= size;
+            preloadedBytes_ += size_t(size);
         } else {
             const auto start = std::streamoff(bytes - size);
             if (file.tellg() != start || !file.seekg(0, std::ios::end) || file.tellg() != std::streamoff(bytes))
@@ -124,6 +136,7 @@ public:
         return pack;
     }
     size_t size() const { return tracks_; }
+    size_t preloadedBytes() const { return preloadedBytes_; }
     class Cursor {
         friend class AudioModPack;
         std::shared_ptr<const Track> track_;
@@ -203,6 +216,7 @@ public:
         const auto it = starts_.find({first, second});
         if (it == starts_.end()) return result;
         for (const auto& track : it->second) {
+            if (track->requireLocation && !wave) continue;
             if (wave && track->wave && wave != track->wave) continue;
             if (track->rate == unsigned(rate) && track->channels == unsigned(channels) &&
                 alreadyPlayed <= track->sampleBytes / (track->channels * 2))

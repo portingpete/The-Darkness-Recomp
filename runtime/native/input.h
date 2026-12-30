@@ -23,6 +23,9 @@ struct ControllerApi {
     // Injected legacy APIs retain their original four-slot contract.
     uint32_t hostCount = XUSER_MAX_COUNT;
     bool (*playStation)(uint32_t) = nullptr; // Pure identity lookup, no I/O.
+    // Leading slots backed by the Rust HID path cache. XInput-only and
+    // injected providers keep their original discovery rate by default.
+    uint32_t hidSlotCount = 0;
 };
 inline constexpr uint32_t kMaxHostControllers = 8;
 
@@ -46,7 +49,9 @@ struct MouseLookDelta {
     float sensitivity = kDefaultMouseSensitivity;
     uint64_t epoch = 0;
 };
-struct MouseSample { uint64_t ms; int64_t x, y; };
+// Match the 16 ms window and the extra partial slot in movement/src/camera.rs.
+struct MouseSample { uint64_t us; int64_t x, y; };
+using MouseHistory = std::array<MouseSample, 16000 / 50 + 1>;
 
 struct MenuCursorSnapshot {
     int x = 0, y = 0;
@@ -56,8 +61,8 @@ struct MenuCursorSnapshot {
 
 // Buttons, keyboard movement and physical controllers use the XAM ABI.
 // Relative mouse look is consumed separately at the gameplay look boundary.
-// The single local profile owns guest user 0. Bind the first connected host
-// controller to that user until it disconnects, regardless of its Windows slot.
+// The single local profile owns guest user 0. The first connected pad is
+// provisional until someone uses a pad. Then keep it until it disconnects.
 // No guest input structures are cast to Windows structs: every multi-byte
 // field is serialized big endian.
 class NativeInput {
@@ -135,7 +140,8 @@ private:
                                   bool playStation = false);
     void controllerWorker();
     void stopControllerWorker();
-    DWORD physicalState(uint32_t user, XINPUT_STATE& state, uint64_t& generation);
+    DWORD physicalState(uint32_t user, XINPUT_STATE& state, uint64_t& generation,
+                        uint64_t& disconnectGeneration);
     DWORD primaryStateLocked(XINPUT_STATE& state, uint64_t& generation, uint32_t& hostUser);
     DWORD physicalCapabilities(uint32_t user, uint32_t flags, XINPUT_CAPABILITIES& caps);
     DWORD physicalVibration(uint32_t user, XINPUT_VIBRATION vibration);
@@ -147,6 +153,7 @@ private:
         DWORD capsStatus = ERROR_DEVICE_NOT_CONNECTED;
         uint64_t generation = 0;
         uint64_t startedGeneration = 0;
+        uint64_t disconnectGeneration = 0; // Retained after the next successful poll.
         XINPUT_VIBRATION vibration{};
         uint64_t vibrationVersion = 0;
     };
@@ -169,7 +176,7 @@ private:
     bool guestMenuContextKnown_ = false;
     float mouseSensitivity_ = kDefaultMouseSensitivity;
     int64_t mouseX_ = 0, mouseY_ = 0;
-    std::array<MouseSample, 16> mouseHistory_{};
+    MouseHistory mouseHistory_{};
     uint64_t mouseEpoch_ = 0;
     std::atomic<bool> mousePending_{false};
     int wheelRemainder_ = 0, wheelPending_ = 0;
@@ -185,6 +192,8 @@ private:
     uint64_t menuMovement_ = 0, menuPresses_ = 0, menuEpoch_ = 0;
     std::array<Slot, XUSER_MAX_COUNT> slots_{};
     int primaryController_ = -1;
+    uint64_t primaryDisconnectGeneration_ = 0;
+    bool controllerClaimed_ = false;
     std::array<bool, kMaxHostControllers> hostRumbling_{};
     InputCounters counters_{};
     std::atomic<PromptInputSource> promptSource_{PromptInputSource::KeyboardMouse};
