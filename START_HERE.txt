@@ -34,7 +34,17 @@ THE DARKNESS RECOMP - START HERE
 
 3. Open build_native\Release\DarkRecomp.exe again to play. Launch.cmd is
    also available for the traditional Darkness folder layout and diagnostics.
-   To choose settings and language before playing, use LaunchWithSettings.cmd.
+   LaunchWithSettings.cmd opens graphics and language settings before play.
+   It uses the same saved game location. Pass --setup to select a different
+   dump or --user-data-dir DIR to use an existing separate profile.
+
+   In RecompLauncher, point the game input to your extracted folder. On a new
+   install, saves and settings are under recompdata. Back up an existing
+   profile before copying saves and DarkRecomp.settings.ini into that folder.
+   For Steam Input, use a Gamepad layout and choose XInput. For direct PS5
+   input, disable Steam Input for this game and choose DualSense.
+   The game prefers the high-performance GPU. Use --gpu system to follow
+   your operating system's preference.
 
    For Steam on Windows, add build_native\Release\DarkRecomp.exe as a Non-Steam
    Game. Set Start In to this extracted folder and leave Launch Options empty.

@@ -80,8 +80,11 @@ for the shared gameplay bindings.
 
 The default settings, saves, and application caches are stored under
 `~/Library/Application Support/DarkRecomp/`. `--user-data-dir` selects a
-separate directory for testing or another profile. Original game files stay
-in the selected game directory.
+separate directory for testing or another profile. Launchers can supply an
+absolute path in `RECOMPLAUNCHER_DATA`. An explicit `--user-data-dir` or `--build-dir`
+takes priority. Select an extracted game with `--game /path/to/Darkness`, or
+pass its `default.xex` to `--game` or `--rom`. Original files stay in the
+selected game directory.
 
 A fresh Mac profile uses a 120 FPS cap and 1440p render height. Existing INI
 settings retain their values; explicit `--fps` and `--render-height` arguments

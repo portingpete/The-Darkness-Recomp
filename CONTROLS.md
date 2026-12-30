@@ -31,9 +31,16 @@ Run `Launch.cmd` for audio, or `Launch.cmd mute` for a muted game.
 Keyboard/mouse play captures the cursor as soon as Continue or a confirmed New
 Game starts loading. Camera movement begins when the gameplay client is ready;
 mouse movement during loading is discarded. Escape and Alt-Tab release capture.
-The first controller detected by the game uses the same local profile as keyboard and mouse,
-regardless of its Windows controller slot. It stays selected until disconnected;
-start the game with only your preferred controller connected to choose it.
+The first controller you use while the game is focused shares the keyboard
+and mouse profile. Press a button on the pad you want to play with. An idle
+pad in a lower Windows slot can yield to an active pad. Once selected, that
+controller stays assigned until you disconnect it.
+
+Use `--controller auto` (the default) for both backends. For a Steam Controller
+or Steam Deck, select the **Gamepad** layout in Steam Input and use
+`--controller xinput`. For direct PS5 input over USB or Bluetooth, disable
+Steam Input for this game and select `--controller dualsense`. RecompLauncher
+offers the same options under **Controller input**.
 
 DualSense controllers can connect directly over USB or Bluetooth. Cross confirms
 and Circle goes back; Options pauses, and Create or a touchpad click supplies the
@@ -102,9 +109,13 @@ original proportions. Resizing the window fits the current image without
 stretching. Restart on a different monitor to select its aspect ratio.
 
 The internal render height defaults to 720 pixels. Video Settings offers 360p,
-480p, 720p, 1080p, 1440p and 2160p. Higher resolutions use native PC rendering
-while keeping the original console allocations within their limits. Changes
-apply after restarting the game. `--windowed --width 2560 --height 1080` selects
+480p, 540p, 600p, 720p, 1080p, 1440p and 2160p. On Windows, the game switches
+live when the new size is exactly 1×, 2× or 3× the current game buffers in
+both dimensions. At 16:9, a game started at 360p can switch to 720p or 1080p.
+A game started at 720p can switch to 1440p or 2160p. A move from 720p to
+1080p needs a restart, as does a change in aspect mode. The game displays a
+message when a restart is needed.
+`--windowed --width 2560 --height 1080` selects
 a window size and aspect ratio. Internal rendering supports up to 4096 x 2160,
 preserving aspect at the width limit and rounding to supported game dimensions.
 
@@ -113,7 +124,8 @@ play to switch between **720p and 1440p** without reloading the level. The short
 starts disabled each launch; unchecking the option also cancels a pending switch.
 A brief message shows the new resolution, which saves
 automatically. The switch preserves the launch aspect ratio and existing game
-buffers. It works with a 720-pixel-high game buffer: normal 16:9 launches at
+buffers. It requires a game buffer 720 pixels high and at most 2048 pixels
+wide, so doubling the width stays within 4096 pixels. This includes 16:9 launches at
 720p, 1440p or 2160p, and typical 21:9 launches at 720p or 1440p. Other launch
 resolutions or capped wide aspects show an unavailable message; choose 720p
 before launching on a normal or 21:9 display to enable it.
@@ -141,7 +153,7 @@ Open **Options > Video Settings** for the game's native graphics rows:
   lets the broken lamps go dark immediately. [Lamp burnout fix](https://github.com/portingpete/The-Darkness-Recomp/pull/166)
 - **Vertical sync:** off by default; synchronize presentation to the display.
 - **Frame limit:** 30, 60 (default), 90, 120, 144, 165, 240, 360, or Unlimited.
-- **Resolution:** 360p, 480p, 720p, 1080p, 1440p or 2160p; requires a restart.
+- **Resolution** ranges from 360p to 2160p. See the live switching limits above.
 - **Display:** windowed or borderless fullscreen.
 - **Motion blur:** Off (default) or On.
 - **Antialiasing:** Off (default), FXAA, SMAA, MSAA 2x, MSAA 4x, or MSAA 8x.
@@ -151,12 +163,16 @@ Open **Options > Video Settings** for the game's native graphics rows:
   Applies immediately to world textures while preserving the original UI and effects sampling.
   Explicit levels override the original world-texture setting; Original preserves it.
 
-Use the normal menu navigation: Up/Down selects a row,
-Left/Right changes its value, and confirm cycles forward. The controller D-pad
-and A work through the same original menu controls. Escape/Backspace or B goes
-back. PC graphics changes save automatically to `DarkRecomp.settings.ini` beside
-`Darkness` and apply immediately except resolution and language. Gamma uses the
-original game profile and save confirmation. A failed PC settings save is shown in the row text.
+Use Up/Down to select a row, Left/Right to change its value, or confirm to
+cycle forward. On a controller, use the D-pad and A. Press Escape, Backspace
+or B to go back. Most PC graphics changes apply immediately. Restart after changing
+the language or aspect mode, or when the resolution message asks you to.
+Gamma uses the original game profile and save confirmation.
+
+PC settings save automatically to `DarkRecomp.settings.ini` in the active
+profile. RecompLauncher normally uses `recompdata/DarkRecomp.settings.ini`.
+With `--user-data-dir`, look in the directory you supplied. The settings row
+shows an error if the game cannot save your change.
 
 **Draw distance** is in the settings launcher opened by `LaunchWithSettings.cmd`
 (the in-game Video Settings page has no free row): Original, Far (3000 units),
@@ -178,8 +194,9 @@ Choose **Language** in **Options > Video Settings**, or in the settings launcher
 opened by `LaunchWithSettings.cmd`. In-game changes save immediately and take
 effect after restarting; the launcher applies your choice when you click Play.
 System follows the Windows UI language when it is English, German, French,
-Spanish, or Italian; other UI languages use English. You can also edit
-`DarkRecomp.settings.ini` beside `Darkness` and restart:
+Spanish, or Italian. Other UI languages use English. To change the setting
+by hand, close the game, edit the active profile's `DarkRecomp.settings.ini`
+and relaunch. This example selects English.
 
 ```ini
 [Game]
@@ -214,10 +231,11 @@ also release it. Click again after returning to the game.
   mouse movement at camera updates as well as regular input updates. This
   experimental option reduces batching but may make camera motion less even.
   Unset it to restore the default timing. Sensitivity stays the same.
-  To try mouse smoothing, set `DARK_MOUSE_SMOOTHING=1` before launching.
+  For mouse smoothing, choose **Controls > Mouse smoothing** in RecompLauncher,
+  launch with `--mouse-smoothing on` or set `DARK_MOUSE_SMOOTHING=1`.
   It spreads movement over 16 ms and preserves the total turn during
-  continuous gameplay. This can add a slight delay. Leave it unset for
-  unsmoothed input.
+  continuous gameplay. This can add a slight delay. The default is off.
+  The command line takes precedence over the environment variable.
 - **Space:** jump while the mouse is captured; confirm or skip intros when released.
 - **E:** use / confirm; **R:** reload; **Ctrl** or **C:** crouch.
 - **Left click:** fire the right weapon; **right click:** fire the left weapon.
@@ -271,6 +289,15 @@ muted interactive run. The play modes supply the interactive flags; the default
 mode plays with sound instead of `--mute`.
 
 ## Developer tools
+
+You can enable **Invincible** and **Infinite Ammo** before play from
+**Accessibility > Combat assists** in RecompLauncher. The same options are
+available separately as `--invincible` and `--infinite-ammo`. For example,
+`DarkRecomp.exe --invincible --infinite-ammo` starts with both enabled.
+Change them during play with **F5**. The command-line choices apply for this
+run. RecompLauncher reapplies its selection on later launches until you
+change it. These assists make the session casual and stop live achievement
+export under Proton.
 
 Press **F5** to open or close the developer panel. Select a campaign destination
 and press **Load**, choose a player speed from **0.25× to 4×**, or toggle

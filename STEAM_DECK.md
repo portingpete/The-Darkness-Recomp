@@ -40,12 +40,58 @@ writable Linux directory. Use the same path on subsequent runs. For example:
 ```
 
 The first command only installs. Add `--play` to install and play in one call.
-Arguments after `--` go to the game. Run `--help` for offline archive options.
+Use `./AppRun --controller xinput --fullscreen` with Steam Input's
+**Gamepad** layout. AppRun also accepts `--gpu`, `--app-poll`, `--frame-queue`,
+`--shader-workers`, `--mouse-smoothing`, `--texture-storage`, `--user-data-dir`,
+`--invincible` and `--infinite-ammo` directly. These options start play.
+If camera turns skip at a steady frame rate, you can try
+`./AppRun --frame-queue paced` (experimental). Use `--frame-queue buffered`
+to restore the default if performance drops.
+Use `--` for extra game arguments. Give the game path once, on either side.
+Paths to game files, mods and profiles are relative to the folder where you
+started AppRun. Use `--install-dir` for the whole installation and
+`--user-data-dir` for just the game profile. The alias `--build-dir` selects
+the installation before `--` and the profile after it.
+If you played the installed copy first, selecting an external dump with
+`--rom` keeps your installed saves when the prefix is empty and the dump
+has no profile. A managed directory, your own data path and existing
+profiles retain their usual priority. If you have both an installed and
+a prefix profile, use `--installed-profile` with `--rom` or `--game-dir`
+to select the installed saves for one launch. Omit this option for setup.
+No saves are moved or merged.
 Use `--choose-install-dir` to select a custom parent graphically. Existing
 installations also have a **Play-The-Darkness.desktop** shortcut.
 
-Use a Linux filesystem such as ext4 for the installation. The source dump can
-stay on another drive.
+If the download stops or fails verification, setup tries the same pinned
+asset once through GitHub’s release API. A second failure stops setup.
+For offline installation, use these two unmodified files from their
+official release pages. Keep the archives packed.
+
+* [GE-Proton11-7-x86_64.tar.gz](https://github.com/GloriousEggroll/proton-ge-custom/releases/tag/GE-Proton11-7)
+* [umu-launcher-1.4.4-zipapp.tar](https://github.com/Open-Wine-Components/umu-launcher/releases/tag/1.4.4)
+
+From the extracted release directory, replace the paths below with your
+dump and the exact installation directory. If retrying a managed install,
+keep the same destination so the launcher can find it.
+
+```sh
+./AppRun --yes --game-dir "/media/deck/Disc" --install-dir "$HOME/Games/Darkness" \
+  --proton-archive "$HOME/Downloads/GE-Proton11-7-x86_64.tar.gz" \
+  --umu-archive "$HOME/Downloads/umu-launcher-1.4.4-zipapp.tar" --skip-download
+```
+
+Setup checks the SHA-256 of each archive it needs before unpacking.
+An existing archive with a wrong checksum is left in place. Use the
+options above to select a verified copy elsewhere.
+
+Use a Linux filesystem such as ext4 for the installation. Select the actual
+folder, including any parent directories. Setup and play reject symlinks in
+the installation path. The source dump can stay on another drive.
+
+When a launcher supplies an absolute Linux `RECOMPLAUNCHER_DATA` directory,
+AppRun and the AppImage default to **linux-install/** inside that directory.
+The game profile stays directly in the supplied directory. Pass the original
+`--install-dir` to keep using an existing installation elsewhere.
 
 For Gaming Mode, add the installed game EXE through Steam's **Games > Add a
 Non-Steam Game > Browse**. With the example destination above, set:
@@ -56,24 +102,39 @@ Start In: "/home/deck/Games/Darkness/game"
 Launch Options:
 ```
 
+Leave Launch Options blank for saves under the installation's **game/saves**.
+Steam starts the EXE in its own prefix and skips the desktop wrapper.
+For a RecompLauncher profile, add a launch option such as
+`--user-data-dir "Z:\home\deck\Games\Darkness\recompdata"`
+with the actual folder containing your saves directory and settings file.
+For saves in the desktop UMU prefix, use that prefix's actual directory,
+for example `--user-data-dir "Z:\home\deck\Games\Darkness\ge-prefix\drive_c\DarkRecompData"`.
+Make sure Steam can access the folder. Using the same C drive name in two
+different prefixes can open different profiles.
+
 Under **Properties > Compatibility**, force an installed Proton tool. Select
 Steam Input's **Gamepad** template, then test in Desktop Mode before Gaming
 Mode. Steam uses the Proton tool selected in its shortcut; the desktop launcher
 uses the UMU and GE-Proton installed by the wizard. Steam Deck gameplay,
 performance, controls and suspend/resume still require actual hardware testing.
 
-For investigating a saturated application worker, set the Steam Launch Option
-to `--app-poll notify` on a shortcut targeting DarkRecomp.exe. This experimental
+If one CPU core stays busy, try **CPU use between frames → Wait for work**
+in RecompLauncher. You can also use `./AppRun --app-poll notify` or add
+`--app-poll notify` to the Steam launch options for DarkRecomp.exe. This experimental
 mode reduced worker CPU use and improved guest frame timing over the earlier
-notification mode in a four-core Windows replay. Clear the option to restore
-the default yield mode. Steam Deck frame pacing still needs hardware testing.
+notification mode in a four-core Windows replay. Choose **Standard** or clear
+the option to restore the default yield mode. Steam Deck frame pacing and
+temperatures still need hardware testing.
 [Canal Street measurements](https://github.com/portingpete/The-Darkness-Recomp/blob/main/docs/validation/issue-117/README.md)
 
 To update, run the newer launcher with `--setup` and select your original dump.
 For an existing custom installation, also pass its exact `--install-dir`.
-Setup updates managed program files while preserving existing
-saves, settings and the Proton prefix. Conflicting game assets or files you
-modified are preserved and reported as errors; consult the displayed setup log.
+Close the game before updating. Setup preserves saves, settings, the Proton
+prefix, conflicting game assets and locally modified files. Check the setup
+log for conflicts. If an update stops while copying files, AppRun and
+`play-linux.sh` hold play until you rerun setup with the same release, dump
+and destination. Leave the update marker in place so the installer can
+check the files and finish the update.
 
 If the AppImage reports a FUSE error, run its
 [extract-and-run fallback](https://docs.appimage.org/user-guide/troubleshooting/fuse.html)
@@ -163,9 +224,11 @@ python3 tools/setup_linux.py --source "$PWD" --install-dir "$HOME/Games/The-Dark
 bash "$HOME/Games/The-Darkness-Recomp/play-linux.sh"
 ```
 
+Without `--install-dir`, the Python helper normally creates a sibling
+directory named after the source with `-linux` appended. For a source on
+a Windows drive such as `/mnt/c`, the default is `~/.local/share/darkrecomp`.
 The installer requires a supported original game dump and built Windows
-binaries; it does not build the project or download game files. Automated WSL
-setup reproduces the validation scope above, including its input limitations.
+binaries. Automated WSL setup has the input limitations described above.
 
 ## Set up a test in Steam
 
@@ -230,18 +293,39 @@ PROTONPATH=/path/to/GE-Proton11-7-x86_64 bash Launch.sh
 ```
 
 Direct `Launch.sh` runs keep their prefix in **proton/** beside the script.
+With an absolute Linux `RECOMPLAUNCHER_DATA` path, the direct script puts
+its default prefix, runtime data and cache inside **linux-install/** there.
+Wine's internal drive links stay in this dedicated runtime directory. The
+game checks the directory itself and reads its saves and settings separately.
 To reuse an older prefix, set `WINEPREFIX` to its original location, commonly
 `~/.local/share/darkrecomp/proton`. The managed installation uses **ge-prefix/**.
 UMU runtime downloads and caches use **linux-data/** and **linux-cache/**.
 Set `DARKRECOMP_RUNTIME_DATA` or `DARKRECOMP_RUNTIME_CACHE` to use an existing
 runtime or cache. `GAMEID` and `PROTONPATH` overrides remain available.
 For an external dump, `Launch.sh --rom "/path/to/default.xex"` stores a new
-profile in `drive_c/DarkRecompData` under the selected prefix. To override
+profile in `drive_c/DarkRecompData` under the selected prefix. Add
+`--setup` to remember the selection, then run `Launch.sh` again with the
+same profile. A remembered selection works without a local Darkness folder.
+To override
 the game's profile directory under Proton, use an ordinary Wine path such as
 `--user-data-dir 'C:\Profiles\Darkness'`. Proton can expose host directories
-on `Z:` as reparse points, which the game's profile isolation check rejects.
+on `Z:` as mount points. A mount above the profile is allowed. The profile
+folder and the game's data files must be ordinary directories and files.
 To choose a Linux path for the entire installation, pass `--install-dir` to
-the AppImage or AppRun.
+the AppImage or AppRun. On an installed build, `--game DIR` or
+`--game path/to/default.xex` starts that dump in place. Relative game paths
+are resolved from the directory where you started the launcher. With `--yes`,
+add `--play` to play instead of running noninteractive setup.
+An explicit game path also applies to the first play immediately after setup.
+Omit the selection to play the installed copy. It reuses the prefix profile
+if that is the only one present. When both have progress, the installed copy
+keeps its own profile. Use `--user-data-dir` to choose one explicitly.
+Use `--setup` to run setup again.
+
+RecompLauncher can launch the bundled Windows game with its own Proton.
+Choose your complete extracted game folder. Its profile supplies the
+`recompdata` path explicitly. With a Steam Controller or Deck controls,
+use the Gamepad layout and select XInput in the launcher.
 To capture game output, run `bash Launch.sh >runtime.log 2>&1`.
 
 This launcher does not establish verified Steam Deck gameplay or performance.

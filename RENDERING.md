@@ -302,6 +302,46 @@ paces new frame submissions without changing the original simulation clock or sp
 up gameplay. The window title reports accepted new engine frames; repeated
 DXGI presents are counted separately in the log.
 
+On the Windows renderer, `--frame-queue buffered` (default) lets the engine
+queue three command batches. A small world frame can fit in one batch.
+A busy frame can span several. Crossing a batch boundary can change the
+time between guest updates by a whole display interval even when Presents
+are evenly spaced.
+
+With `--frame-queue paced`, the engine publishes every batch as usual.
+After publishing the last batch of a world frame it waits until the
+display thread takes that frame's first batch. A batch that uses at most
+half of each vertex and resource budget can share a slot with another
+such batch. The queue can hold up to six of these batches, still split
+at 512 commands. Each slot has the same byte and vertex limits as before.
+If the batches before the last one cannot fit, the queue uses three
+full slots until it sees a frame of at most four batches. This avoids
+switching the timing back and forth when resource sizes change.
+Retaining more commands can use extra memory. The wait ends on dequeue
+or shutdown and can reduce CPU overlap, so the option is experimental.
+The timeline records this wait in the following producer interval. Compare
+`engine_ready_ms`, `engine_wall_ms`, `engine_parts` and `interval_ms` on
+the same turn. The publication timestamp still marks when the final batch
+entered the queue.
+
+The frame-drop analyzer also checks engine timing while the display stays
+near the selected cap. It uses runs of at least six consecutive gameplay
+frames with successful Presents, unchanged cap and VSync, and frame times
+within 20% of one period. The report flags a change of over half a period
+in the delay from engine publication to the end of Present. A delay that
+grows means the engine got ahead. A delay that shrinks means the engine
+fell behind. Neither measurement alone establishes a camera or GPU fault.
+The check needs a frame timeline with both clocks and a fixed cap.
+
+New timelines identify the active `frame_queue` in the header and append
+`engine_ready_ms` to each row. This timestamp shares the timeline origin
+with `engine_boundary_ms`. It marks when the final batch reaches the queue,
+before waiting for a free slot. Earlier batches may already have waited.
+The analyzer compares the time between successive final batches becoming
+ready with the target period. A wait in the queue can hide a short interval
+or make a regular one look uneven at publication. A value of -1 means the
+measurement was unavailable. Neither timestamp measures a camera query.
+
 The interactive launcher no longer requests automatic preview, video, color and
 world screenshots during normal play. These diagnostic captures synchronously
 read back the GPU, convert every pixel and write a BMP on the display thread.
@@ -358,8 +398,9 @@ backlog, expired entries and failures. Routine APC completions in alertable
 audio waits share the bounded startup trace instead of logging every refill.
 
 Small deadline overruns retain the existing pacing schedule to avoid accumulating
-timing drift. A delay of at least one additional frame period resets the schedule
-so recovery does not chase a backlog of missed deadlines. Timer failures report
+timing drift. When rendering finishes or the Windows timer wakes at least one
+full frame past the target, the next frame is scheduled from that time. This
+prevents a burst of catch-up frames after a long delay. Timer failures report
 an error and terminate safely while the guest still owns live worker threads.
 
 Performance log version 3 adds `renderedFPS` and separate `presentOk`,
@@ -398,7 +439,14 @@ Each row covers the interval since the previous accepted Present:
   part on the engine thread.
 - Render work: draws, image/geometry/transient uploads (count, KiB, ms), surface
   creation, vertex-decode time, new and compiled vertex shaders, and draws
-  deferred by the per-frame upload budget.
+  deferred by the per-frame upload budget. The appended `preload_uploads`,
+  `preload_kib` and `preload_ms` report the subset of image uploads performed
+  after the previous Present. Subtract these values from the corresponding
+  image columns for demand uploads. On-demand `vs_create_ms` includes cache
+  lookup, any vertex shader compilation (`vs_compile_ms`) and driver creation.
+  Neither pair of times should be added together. The first accepted Present
+  establishes the baseline. Work in intervening unpresented or rejected loops
+  counts toward the next accepted Present.
 - `display_cpu_ms`, `process_cpu_ms` and `page_faults` from
   `QueryThreadCycleTime`, `QueryProcessCycleTime` and `GetProcessMemoryInfo`.
   Cycle counts are converted with the time-stamp counter rate measured over the
@@ -434,6 +482,20 @@ display thread's own work counts as an engine frame even when rendering was the
 largest display stage; before, such frames were reported as gpu-bound because
 the GPU span follows the interval. The game log ends with two
 `[FrameDropSummary]` lines.
+
+The analyzer attributes a render hitch to the larger of resource upload
+work and shader creation when that work accounts for at least 40% of the
+render stage. It reports compilation separately when compilation itself
+meets the threshold and dominates the other costs. For earlier CSV files
+it labels untimed shader activity and uses a lower bound on demand image
+time by subtracting the entire post-Present interval. The hitch log also
+prints a bounded `[FrameRenderWork]` line with the same serial as each
+`[FrameOutlier]` when the world renderer is present. The counters cover
+that gap even after individual shader miss messages reach their log limit.
+Pass a standalone `runtime.log` or `game.log` from `--trace-frame-hitches`
+directly to `tools/analyze_frame_drops.py` to inspect these samples. Older
+logs still show the longest display stage. The sampled intervals alone
+cannot establish average FPS or frame pacing.
 
 ## Saves
 

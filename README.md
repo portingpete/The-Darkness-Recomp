@@ -41,7 +41,77 @@ to remember a dump, or omit `--setup` for a single run. Use `--fullscreen`,
 `--build-dir DIR` and `--help` for unattended launches. An external dump
 uses **user-data/** in the release folder for new saves, settings and caches.
 Existing profiles beside a dump remain available. **--build-dir** selects an
-explicit profile directory.
+explicit profile directory. Use `--game PATH` with either an extracted
+directory or its `default.xex`. When using a separate profile, pass the same
+profile path on subsequent launches to reuse its saved dump selection.
+
+### RecompLauncher
+
+Select the extracted Xbox 360 **folder** containing `default.xex`,
+`Content` and `System`. The included [launcher profile](recomplauncher.json)
+starts DarkRecomp.exe directly. It uses the launcher's Proton on Linux.
+During setup the same executable verifies the selected game revision and
+prepares the achievement folder. It exits before opening a game window.
+If the revision is unsupported, keep the reported SHA-256 and media ID
+for your issue report and keep your game files private.
+RecompLauncher keeps saves in **recompdata/saves/**, settings in
+**recompdata/DarkRecomp.settings.ini** and disposable caches in
+**recompdata/cache/**. The game reads this location from
+`RECOMPLAUNCHER_DATA`, which the launcher converts to a Windows path under
+Proton. An explicit `--user-data-dir` or `--build-dir` takes priority.
+
+For a low-resolution start, choose **Display > Render resolution > 360p**
+in RecompLauncher. At 16:9, that starting size lets you switch to 720p or
+1080p in **Video Settings** during play. Some combinations require a
+restart. See the [live resolution limits](CONTROLS.md).
+
+To bring over an existing game, close it, back up both profiles, then copy
+the **saves** directory and **DarkRecomp.settings.ini** from the old profile
+into a fresh **recompdata** directory. Check the release folder, **user-data/**
+or the parent of your external dump for the old profile. If both profiles have
+progress, keep them separate and select the desired one with `--user-data-dir`.
+
+On a laptop the game tries the high-performance GPU first.
+Use `--gpu system` to follow the system preference or `--gpu power-saving`
+to prefer the low-power GPU. Use **Gamepad** in Steam Input with
+`--controller xinput` for a Steam Controller. For a direct DualSense
+connection, disable Steam Input for the game and use `--controller dualsense`.
+See [controller setup](CONTROLS.md) for automatic selection.
+
+If the camera skips during turns while the frame rate stays steady, try
+**Display > Frame queue > Paced** or `--frame-queue paced` on Windows or
+Proton. This experimental option limits how far the engine can run ahead
+and allows more small batches to queue within a frame. It can use more
+memory. If performance drops, select **Buffered** or
+pass `--frame-queue buffered` to restore the default. For uneven mouse
+input, try **Controls > Mouse smoothing** or `--mouse-smoothing on`.
+
+For stutters when facing a busy room, try
+**Texture storage > Original BC** or `--texture-storage original-bc`.
+This experimental option uploads compatible BC1 and BC3 textures in their
+original compressed format. It can reduce GPU cache use and keeps a bounded
+copy of source blocks in system memory. Some GPUs round colors and
+transparency differently. If you see changes around cutout edges, select
+**RGBA** or pass `--texture-storage rgba` to restore the default.
+See the [Chinatown replay](docs/validation/issue-128/README.md) for the
+measurements under texture cache pressure and how to repeat the test.
+
+The first launch builds a local shader cache. On Windows and Proton, the
+game can use up to three helper threads for this step, depending on available
+cores and the graphics device. If startup runs low on memory, select
+**Graphics > Shader compilation at startup > Single thread** or pass
+`--shader-workers 0`. Values from 1 to 3 limit the number of helpers. These
+threads exit before gameplay.
+
+**Joyce delivery in Chinatown.** If the engine asks for a missing
+`alltextures.000.xtc` or `alltextures.001.xtc` during the Butcher scene,
+Windows builds can recover some reads from the original XDF and streaming
+files. This can pause loading. The game keeps the recovered data under
+`cache/scene-textures/` in a managed profile or `build_native/run/scene-textures/`
+in the standard layout. This requires a drive that supports sparse files.
+Your dump and saves stay untouched by recovery. If the scene still stops,
+include the `[XDF]` lines, the last `[File]` error and the point in the
+delivery when reporting it. The cache only serves verified ranges.
 
 Keep the whole release folder together. See [START_HERE.txt](START_HERE.txt) for
 the expected folder layout and help with startup problems.
@@ -71,9 +141,13 @@ The mouse captures automatically when keyboard/mouse gameplay starts or resumes
 after a menu. Click the game window to recapture after a manual release or Alt-Tab.
 **F1** shows controls, **F2** toggles capture, and **Esc** releases it.
 
-Use **Options > Video Quality** for graphics and **Options > Controls > Keyboard
-bindings** to remap inputs. The settings launcher uses the same saved graphics
-settings. See [CONTROLS.md](CONTROLS.md) for the full input and settings guide.
+Use **Options > Video Settings** for graphics and **Options > Controls > Keyboard
+bindings** to remap inputs. `LaunchWithSettings.cmd` uses the game's remembered
+dump location and profile. For a separate profile, launch it with the same
+`--game PATH` and `--user-data-dir DIR` arguments you use to play. Choose a
+different dump with `LaunchWithSettings.cmd --setup`. The game remembers it
+after verifying the executable. See [CONTROLS.md](CONTROLS.md) for the full
+input and settings guide.
 
 <details>
 <summary>Menu settings, languages, achievements, and developer tools</summary>
@@ -100,6 +174,27 @@ the original achievement list. Gameplay unlocks persist in `saves/achievements.d
 The list uses your game dump's achievement text and selected language;
 multiplayer achievements require their original gameplay conditions.
 Xbox Live synchronization is unavailable.
+
+When RecompLauncher enables an achievement session, the game shares its
+native achievement list and saved unlocks through the local session. It
+reports a new unlock once the save succeeds. The launcher decides whether
+achievements are available for your account. Under Proton the launcher can
+read **recompdata/achievements/545407EE.toml**. This file is a copy of
+progress for the launcher. Keep **saves/achievements.dat** with your saves.
+If the launcher is watching another port's folder, run its setup again with
+your DarkRecomp profile. Setup creates an empty progress file only if the
+file is missing. The launcher checks **recompdata/.1414793198.1** to see
+whether setup completed. This separate receipt contains no player data.
+Keep the extracted Xbox 360 folder available for every launch.
+To run setup manually from the release folder, use
+`build_native\Release\DarkRecomp.exe --prepare --game-dir "D:\Games\Darkness" --user-data-dir recompdata`.
+Scripted runs and developer actions make native sessions casual and stop
+live progress export under Proton.
+
+**Combat assists.** In RecompLauncher, choose **Accessibility > Combat assists**
+to start with invincibility, infinite ammo, or both. The command-line switches
+are `--invincible` and `--infinite-ammo`. Both start off by default.
+Assisted sessions follow the achievement rules above.
 
 **Developer tools.** Press **F5** for mission selection, player speed,
 invincibility, noclip, all Darkness abilities, and maximum Darkness level.
@@ -185,8 +280,9 @@ and the verified test scope.
 
 **To update without compiling,** close the game and extract a newer Windows
 release ZIP into your existing game folder, replacing the included program files.
-Keep `Darkness/`, `saves/`, and `DarkRecomp.settings.ini` to preserve your game
-files, progress, achievements, and settings. You do not need to rebuild.
+Keep your game dump and your entire profile, including `saves/` and
+`DarkRecomp.settings.ini`. An external dump can have its profile in
+`user-data/`. RecompLauncher uses `recompdata/`. You do not need to rebuild.
 
 To check only published releases with the release updater, run:
 
@@ -194,8 +290,10 @@ To check only published releases with the release updater, run:
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\update_release.ps1
 ```
 
-When updating from v0.1.5, extract the new ZIP once to install the new launcher;
-the older updater does not recognize the added Russian menu files.
+When upgrading from v0.1.10 or earlier, extract the new Windows ZIP once.
+The old updater may reject the added `recomplauncher.json` file. Preserve
+your game dump, saves and settings. If RecompLauncher manages the install,
+use its Update action. Both built-in updaters skip managed launches.
 
 **LaunchWithUpdates.cmd** instead builds and installs commits from the official
 `main` branch before playing. It requires the [build tools below](#build-from-source)
@@ -244,8 +342,10 @@ CMake 3.24+, Python 3.11+, MSYS2 MinGW64 GCC and `make` at `C:\msys64`, and
 standalone LLVM at `C:\Program Files\LLVM` (including `llvm-lib.exe` for audio).
 Alternate movement and the resource-worker notification helper require Rust with
 the `x86_64-pc-windows-msvc` target and `rustc` on PATH (tested with Rust 1.90).
-They have no Cargo dependencies. Configure `-DDARK_RUST_RESOURCE_WAIT=OFF` to
-use the original resource polling path; movement still requires Rust.
+These two helpers have no Cargo dependencies. The DualSense backend and
+XDF texture reader also require Cargo on PATH. The build uses the versions
+in each crate's `Cargo.lock`. Configure `-DDARK_RUST_RESOURCE_WAIT=OFF` to
+use the original resource polling path. Other libraries still require Rust.
 Allow approximately 15 GB free. The first build requires an internet connection.
 
 1. Copy your complete original extracted dump into `Darkness/`. Keep the included
@@ -332,7 +432,10 @@ inside that subdirectory so they load only on request. Use
 to the default D3D11 path. The game loads these libraries as executable code.
 Use only a pair you trust. A missing pair or graphics module already loaded
 by another component can prevent selection. Proton users should keep their
-existing DXVK setup and omit the flag. Frame generation is unavailable.
+existing DXVK setup and omit the flag. The optional Windows backend keeps
+logs and shader data under `user-data/cache/dxvk` beside the release, or
+under `cache/dxvk` in the selected profile. Existing `DXVK_LOG_PATH` and
+`DXVK_SHADER_CACHE_PATH` settings take precedence. Frame generation is unavailable.
 
 To report a combat slowdown, run `LaunchFrameDrops.cmd`. Press **F9** after a
 quiet stretch and again after a few seconds of close-range fighting. On exit,
@@ -423,16 +526,37 @@ AppImage tools.
   `build_native/` together. Check the [folder layout](START_HERE.txt).
 - **Unsupported revision:** if startup reports `default.xex differs from the
   supported AOT revision`, your dump uses a different revision or modified
-  executable. Include your disc revision and the newest
-  `build_native/run/desktop-*/runtime.log` when
-  [reporting an issue](https://github.com/portingpete/The-Darkness-Recomp/issues).
+  executable. When [reporting an issue](https://github.com/portingpete/The-Darkness-Recomp/issues),
+  include your edition and the rejection message from the newest
+  `build_native/run/desktop-*/runtime.log`. The message includes the file size,
+  SHA-256 and, when available, the title ID, media ID and version fields
+  from the executable header. These fields identify the copy for diagnosis.
+  A matching media ID alone cannot establish compatibility.
   From a source checkout, run `python tools/check_game_revision.py /path/to/default.xex`
   with Python 3.11 or newer. Linux also needs the Python `cryptography` package
-  for encrypted files. Share the resulting JSON, keeping game files private.
+  for encrypted files. Share the resulting JSON and keep game files private.
+  The optional `execution_info` block uses eight hexadecimal digits per
+  field. It can remain available even when image decoding fails.
   `matches_aot_profile` compares translated code and loader requirements.
   `approved` also requires the exact executable and decoded image pair in
   [the catalog](config/game_revisions.toml). The check only reads the file
   and exits with status 1 for unapproved revisions.
+  The [Games on Demand revision with media ID 20FB0D97](https://github.com/portingpete/The-Darkness-Recomp/issues/151)
+  has a different executable and remains unsupported. With a current release
+  manifest, Linux setup checks the executable before copying the game or
+  downloading compatibility tools. The game verifies it again on every launch.
+- **Save recovery.** Close the game and back up the whole profile first.
+  Campaign progress is in `saves/00000001_DEFAULT/`. Each checkpoint, chapter
+  and player profile file is written separately. The host keeps the previous
+  file until it has the new data and final file length. An interrupted write
+  may leave a `_xcontent.meta.tmp.*` file in `saves/`. These files can
+  contain padding or incomplete data. Leave them out of any restore.
+  If the game replaced the entire container, look for an earlier copy in
+  `saves/_xcontent.replaced.*/00000001_DEFAULT/`. On long Windows paths, look
+  for a folder such as `saves/_old123ABC/`. Its name ends in six hex digits.
+  Copy the whole recovery folder, including `_xcontent.meta`, to a fresh
+  profile as `saves/00000001_DEFAULT/`. Launch with `--user-data-dir`
+  pointing to the new profile.
 - **Stutters or hitches:** use the optional diagnostic launchers described above
   and include the resulting runtime log.
 
@@ -443,9 +567,16 @@ This executable ports **The Darkness**, using translated code and engine
 integration for its supported Xbox 360 revision. It cannot load another Xbox
 game by replacing the files or changing a hash. Supporting a different title
 requires its own translation configuration, runtime integration, renderer,
-and testing; the upstream XenonRecomp toolchain is a starting point for that
-work. The automatic revision check also applies to The Darkness title updates: an
-updated executable needs a separate verified translation before it can be used.
+and testing. The upstream XenonRecomp toolchain is a starting point for that
+work.
+
+**Title Update 1 and DM Haunt** are tracked in
+[#88](https://github.com/portingpete/The-Darkness-Recomp/issues/88).
+Keep the original disc dump intact. This build does not apply Xbox 360
+title-update packages or load the DM Haunt multiplayer map. A changed
+executable needs its own verified entry in the revision catalog. If the
+translated code or loader requirements change, it also needs its own
+translation. Multiplayer is unavailable.
 
 </details>
 
@@ -460,7 +591,8 @@ updated executable needs a separate verified translation before it can be used.
 - [Translation guide](assets/localization/README.md) — edit and rebuild PC menus.
 - [XWC audio tool](tools/xwc_audio/README.md) — bank inspection, XMA export, timing checks and experimental PCM replacement packs
 - [DDS texture tool](tools/texture_mods/README.md) — RGBA8 DDS helper and experimental world texture packs; one 2x wall replacement verified in-game
-- [Video pack tool](tools/video_mods/README.md) — imports timed WMV3/Theora replacements for the optional read-only video loader; playback qualification is in progress
+- [Video pack tool](tools/video_mods/README.md) imports timed WMV3 and Theora replacements for the optional read-only loader.
+- [Bonus TV importer](tools/video_mods/README.md#add-the-bonus-tv-programmes-from-a-local-ps3-copy) adds the PS3 programmes to a private Xbox game copy. Playback testing is in progress.
 
 ## License and credits
 

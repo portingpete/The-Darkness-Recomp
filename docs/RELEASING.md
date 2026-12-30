@@ -68,6 +68,28 @@ is a diagnostic result, not a substitute for the supported Proton stack.
 This is a preflight, followed by the packaged-game checks above. The native
 Windows CTest entry is `ScreenFogShaderCompilerContract`.
 
+## Additional Proton renderer checks
+
+Run these test executables under the same Proton and DXVK versions as the
+game, with a separate prefix and empty shader caches. Keep the compiler,
+adapter, driver, command lines, output and exit codes.
+
+```text
+WorldRendererTests.exe --portable-msaa-oracle
+WorldRendererTests.exe --bloom-only
+WorldConstantBindingTests.exe --no-debug-layer
+TransientGeometryBufferTests.exe --no-debug-layer
+```
+
+The first command checks all 14 standard 2×, 4× and 8× sample positions on
+the GPU using a reference table. Wine's built-in compiler can lack the
+`GetSamplePosition` intrinsic used by the native test. The buffer tests
+still compare GPU results when DXVK lacks `ID3D11InfoQueue`.
+
+Also run the default hardware and `--warp` checks on Windows. Those compare
+the lookup and table with the D3D intrinsic and require the debug layer for
+both buffer tests. Keep the cold compiler and packaged-game checks above.
+
 ## Regression reference: issue #156
 
 [Issue #156](https://github.com/portingpete/The-Darkness-Recomp/issues/156)
