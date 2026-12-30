@@ -60,6 +60,48 @@ fn decode_soundtrack(
 fn run() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     if let Some(first) = args.next() {
+        if first == "append-tv" || first == "pack-tv-voice" {
+            let mut xbox = File::open(args.next().ok_or("Missing Xbox TV bank")?)
+                .map_err(|e| e.to_string())?;
+            let mut ps3 =
+                File::open(args.next().ok_or("Missing PS3 TV bank")?).map_err(|e| e.to_string())?;
+            let output = PathBuf::from(args.next().ok_or("Missing new output file")?);
+            let names = args
+                .map(|n| {
+                    n.into_string()
+                        .map_err(|_| "Invalid TV wave name".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let create = || {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&output)
+                    .map_err(|e| e.to_string())
+            };
+            let file = if first == "append-tv" {
+                darkrecomp_xwc_audio::television::append(&mut xbox, &mut ps3, &names, create)?
+            } else {
+                let [name] = names.as_slice() else {
+                    return Err("Expected one exact new TV wave name".into());
+                };
+                let scratch = output.with_extension(format!("pcm-{}.tmp", std::process::id()));
+                let mut temp = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&scratch)
+                    .map_err(|e| e.to_string())?;
+                let result = darkrecomp_xwc_audio::television::voice(
+                    &mut xbox, &mut ps3, name, &mut temp, create,
+                );
+                drop(temp);
+                std::fs::remove_file(&scratch).map_err(|e| e.to_string())?;
+                result?
+            };
+            file.sync_all().map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         if first == "pack-pcm" || first == "pack-media" {
             let input = args.next().ok_or("Missing input XWC")?;
             let name = args

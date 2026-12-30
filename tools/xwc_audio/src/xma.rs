@@ -214,6 +214,20 @@ pub fn pack_pcm<R: Read + Seek, P: Read + Seek, W: Write>(
     pcm: &mut P,
     create: impl FnOnce() -> Result<W>,
 ) -> Result<W> {
+    write_pcm(bank_file, bank, wave, pcm, false, create)
+}
+
+/// A new TV wave may reuse the same encoded envelope as a stock programme.
+/// Version 4 requires the matching wave index, offset and size in addition to
+/// the content of every packet. Unlocated packets cannot select this track.
+pub(crate) fn write_pcm<R: Read + Seek, P: Read + Seek, W: Write>(
+    bank_file: &mut R,
+    bank: &Bank,
+    wave: &Wave,
+    pcm: &mut P,
+    require_location: bool,
+    create: impl FnOnce() -> Result<W>,
+) -> Result<W> {
     let source = describe(bank_file, bank, wave)?;
     let info = header_derived_timeline(bank_file, bank, wave)?;
     let frames = info.header_derived_frames_per_channel;
@@ -243,7 +257,12 @@ pub fn pack_pcm<R: Read + Seek, P: Read + Seek, W: Write>(
     {
         return Err("Source slice outside the streamed opener range".into());
     }
-    let mut header = b"DRPCM003".to_vec();
+    let mut header = if require_location {
+        b"DRPCM004"
+    } else {
+        b"DRPCM003"
+    }
+    .to_vec();
     for value in [
         source.rate,
         source.channels,
@@ -274,7 +293,11 @@ pub fn pack_pcm<R: Read + Seek, P: Read + Seek, W: Write>(
     if u64::from(cursor) != frames {
         return Err("Source packet timeline changed while importing".into());
     }
-    let required = identifying_packets(bank_file, bank, wave, &source, &keys)?;
+    let required = if require_location {
+        2
+    } else {
+        identifying_packets(bank_file, bank, wave, &source, &keys)?
+    };
     header[24..28].copy_from_slice(&required.to_le_bytes());
     // A failed format or length check must leave the destination available for a retry.
     let mut output = create()?;

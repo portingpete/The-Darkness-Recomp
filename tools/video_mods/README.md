@@ -82,6 +82,77 @@ possible matches. For differently named clips, use `convert-theora` with the
 two explicit paths. The Xbox channel schedule and XWC soundtrack supply the
 program order and audio.
 
+## Add the bonus TV programmes from a local PS3 copy
+
+The experimental [TV importer](../import_tv_extras.py) adds 20 entries to
+ToonTV, SciFi, Timeless and KO. It appends each programme after the existing
+ones on its channel. It converts 19 new pictures and reuses the Xbox movie
+already present for the last KO entry. All 20 voices come from your local
+PS3 TV bank. No media is provided.
+
+Use an unmodified, extracted Xbox game, an extracted PS3 copy and a new empty
+location outside both. The importer recognizes the original discs by their
+registry and startup cache files. Keep the output private. It contains game
+data and includes a full copy of the game. Allow about 50 GiB of free space
+for a full import. Try a single programme first. Encoding a full collection
+can take a long time.
+
+From the project root, install Python 3.11 or newer, Rust 1.74 or newer,
+FFmpeg with libtheora and ffprobe. Run these commands in PowerShell.
+
+```powershell
+cargo build --locked --release --manifest-path tools/video_mods/Cargo.toml
+cargo build --locked --release --manifest-path tools/xwc_audio/Cargo.toml
+$game = 'K:/Games/Darkness'
+$disc = 'D:/Games/PS3/TheDarkness'
+$bonus = 'E:/Games/DarknessTV'
+python tools/import_tv_extras.py $game $disc --list
+python tools/import_tv_extras.py $game $disc $bonus --program video_popeye_spreelunch
+```
+
+Repeat `--program` to include more shows or omit it to import all 20 in a
+fresh directory. Use `--video-tool` and `--audio-tool` to specify custom
+Rust build paths.
+
+Select the broadcast order when creating the copy. `--order bonus-first`
+puts the imported shows at the beginning of each affected channel. This can
+save hours of waiting on a movie channel. `--order ps3` places the selected
+shows in their original PS3 sequence among the Xbox programmes. The default
+is `--order append`. All three keep the original shows in the same relative
+order. A TV may be tuned to a programme already in progress.
+
+```powershell
+python tools/import_tv_extras.py $game $disc 'E:/Games/CartoonTV' --program video_popeye_spreelunch --order bonus-first
+```
+
+`--scale 2` doubles the width and height of new videos.
+The default is 1. A conversion over the 2 GiB video limit fails before
+publication. Use scale 1 for long films. An interrupted import leaves the
+partial folder in place so you can inspect the error. Choose a new output
+path for the next attempt.
+
+Start this checkout's Windows build with all three paths. The importer
+prints a command with your actual paths when it finishes.
+
+```powershell
+& 'C:/Games/DarkRecomp/build_native/Release/DarkRecomp.exe' --game-dir "$bonus/Darkness" --audio-pack "$bonus/audio" --user-data-dir "$bonus/user-data"
+```
+
+Keep the audio directory paired with that exact game copy. The new bank
+uses original Xbox voices for timing and spatial placement. Omitting the
+pack can play those original voices over the bonus pictures. To return
+to the stock lineup, launch your original game with its usual profile
+and omit the bonus audio pack.
+
+The `convert-tv-extra` subcommand differs from `convert-theora` in one
+important respect. The Xbox clip supplies the target dimensions and the
+PS3 elementary stream supplies the actual picture count, frame rate and
+display aspect. Bonus shows use independent frames to avoid a second encode
+when FFmpeg rejects an interframe stream in the game's format. The tool checks
+the complete Theora decode and the final granule before making the new
+movie available. Keep the new registry, startup cache and TV bank together.
+The importer rebuilds the cache entries for the new file offsets.
+
 ## Build a pack from several prepared replacements
 
 For several clips, save a UTF-8 mapping file with one target and replacement

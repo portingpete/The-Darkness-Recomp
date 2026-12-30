@@ -105,8 +105,9 @@ if you used that environment variable. Combine with `--video-pack DIR` for
 
 The player accepts up to 64 regular `.drpcm` files, 768 MiB of PCM per file,
 8 GiB total, in a directory with at most 256 entries. It preloads at most
-512 MiB of PCM. Tracks over 256 MiB and any that exceed the remaining
-preload budget stream from disk in 64 KiB chunks per voice. Keep the pack
+512 MiB of PCM. The bonus TV programmes in DRPCM004 files always stream
+from disk in 64 KiB chunks per voice. Ordinary tracks over 256 MiB and
+any that exceed the remaining preload budget also stream. Keep the pack
 on a local drive and leave its files in place during play. A failed read
 returns that voice to the original soundtrack. Invalid packs leave original
 audio enabled. The importer compares up to 64 opening packets of
@@ -128,6 +129,38 @@ banks can share fingerprints and locations. The original decoder still
 controls playback, buffer limits and stalls. Check the log for `[AudioMods]`
 load and match events. Verify sync, channel changes and looping in game.
 This replaces existing slots only. Keep original banks and exported audio private.
+
+## Bonus programme audio
+
+For a private copy with additional TV programmes, use the
+[bonus TV importer](../video_mods/README.md#add-the-bonus-tv-programmes-from-a-local-ps3-copy).
+It invokes two commands on your extracted banks.
+
+```text
+darkrecomp-xwc-audio append-tv XBOX.xwc PS3.xwc EXPANDED.xwc NAME [NAME ...]
+darkrecomp-xwc-audio pack-tv-voice EXPANDED.xwc PS3.xwc NEW.drpcm NAME
+```
+
+The first command preserves all 52 existing Xbox wave indexes and offsets.
+It appends a distinct range for each new voice. The game uses the difference
+between the encoded and playable lengths to size its decoder buffers. A long
+stock carrier paired with a shorter programme can exhaust the audio pool and
+skip the film. The importer keeps the required whole XMA packets, including
+read-ahead, and rebuilds the seek table, packet count and lengths together.
+It verifies each retained packet against the original seek table.
+
+The second command checks that the expanded bank contains the expected
+header and original packet prefix. It reads the MPEG frames in the matching
+PS3 wave, checks the encoded length, removes the leading 1,681 samples,
+trims the end to the programme length and silences the remaining padding.
+When updating an earlier import, rebuild the bank and voice packs together
+in a new output folder. Their byte offsets and sizes can change.
+
+These additions use `DRPCM004`. Its layout matches v3 but playback requires
+the exact wave index, offset and length. Without that information a packet
+match alone could replace the original programme with the new soundtrack.
+Each accepted packet is still checked. Ordinary packs keep their v3
+matching rules.
 
 ## Native source diagnostic
 
