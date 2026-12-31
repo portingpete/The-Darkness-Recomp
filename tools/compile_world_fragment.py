@@ -237,9 +237,15 @@ def compile_source(source, logical_lookup_slot=None, *, metal_native_ops=False, 
                 declarations.append(f'precise float4 {name} = 0;')
             continue
         if statement.startswith('KIL '):
-            # ARB discards if any source lane is negative. A scalar swizzle
-            # replicates that lane; clip preserves zero as a surviving pixel.
-            body.append(f'clip({operand(statement[4:].strip())});')
+            # GE-Proton 11-12 loses the UV bounds of projected decals when
+            # clip sees repeated XY lanes. ARB KIL rejects any negative lane
+            # and keeps zero. Reduce vectors before clipping to preserve both.
+            arg = statement[4:].strip()
+            value = operand(arg)
+            # A single component (including explicit .wwww) already has one sign.
+            if not re.fullmatch(r'-?\w+\.([xyzwrgba])\1*', arg):
+                value = f'min(min({value}.x, {value}.y), min({value}.z, {value}.w))'
+            body.append(f'clip({value});')
             continue
         match = re.fullmatch(r'(\w+)\s+(\w+)(?:\.([xyzwrgba]{1,4}))?,\s*(.+)', statement)
         if not match or match[2] not in symbols:
