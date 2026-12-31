@@ -10,6 +10,7 @@
     "FOV": {"text": "УГОЛ", "max_glyphs": 4},
     "MOVEMENT STYLE": {"text": "СТИЛЬ ДВИЖЕНИЯ", "max_glyphs": 20},
     "WALK (ALTERNATE)": {"text": "ШАГ (РЕЖИМЫ)", "max_glyphs": 20},
+    "POWER RING": {"text": "КОЛЕСО СИЛ", "max_glyphs": 18},
     "BRIGHTNESS": {"text": "ЯРКОСТЬ", "max_glyphs": 20},
     "FIELD OF VIEW": {"text": "УГОЛ ОБЗОРА", "max_glyphs": 20},
     "BLOOM": {"text": "СВЕЧЕНИЕ", "max_glyphs": 20},

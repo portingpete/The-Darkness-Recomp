@@ -9,6 +9,7 @@
 #include <thread>
 #include "keyboard_bindings.h"
 #include "mouse_sensitivity.h"
+#include "power_ring.h"
 
 namespace DarkRecomp::Native {
 class Memory;
@@ -96,6 +97,8 @@ public:
     bool guestMenuAllowsPointer();
     void mouseMotion(LONG dx, LONG dy);
     MouseLookDelta consumeMouseLook();
+    PowerRingView powerRingView();
+    void observePowers(Memory& owner, uint32_t state);
     DWORD getState(Memory& owner, uint32_t user, uint32_t flags, uint32_t output);
     DWORD getCapabilities(Memory& owner, uint32_t user, uint32_t flags, uint32_t output);
     DWORD setState(Memory& owner, uint32_t user, uint32_t flags, uint32_t input);
@@ -119,6 +122,10 @@ private:
     XINPUT_GAMEPAD keyboardLocked();
     void updateBindingLabelsLocked();
     void clearMouseLocked();
+    void powerKeyLocked(unsigned key, bool down);
+    PowerRing powerRing_;
+    std::atomic<bool> ringActive_{false};
+    void cancelPowerRingLocked() { powerRing_.cancel(); ringActive_.store(false, std::memory_order_relaxed); }
     void resetPromptLocked();
     void noteKeyboardActivityLocked(bool active);
     static bool controllerEdgeLocked(const XINPUT_GAMEPAD& current, const XINPUT_GAMEPAD& previous, bool haveBaseline);

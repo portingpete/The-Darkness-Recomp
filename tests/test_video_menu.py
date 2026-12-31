@@ -289,12 +289,12 @@ class VideoMenu(unittest.TestCase):
                         self.assertEqual(text, text.upper(), name)
 
     def test_keyboard_pages_cover_both_slots_and_preserve_same_level_navigation(self):
-        self.assertEqual(len(KEYBOARD_ACTIONS), 27)
+        self.assertEqual(len(KEYBOARD_ACTIONS), 28)
         self.assertEqual(KEYBOARD_ACTIONS[24:26], ("PREV DIALOGUE", "NEXT DIALOGUE"))
         self.assertEqual(KEYBOARD_PRIMARY[24:26], ("3", "4"))
         self.assertEqual(KEYBOARD_SECONDARY[24:26], ("WHEEL UP", "WHEEL DN"))
-        self.assertEqual(KEYBOARD_ACTIONS[26:], ("WALK (ALTERNATE)",))
-        self.assertEqual(KEYBOARD_PRIMARY[26:], ("ALT",))
+        self.assertEqual(KEYBOARD_ACTIONS[26:], ("WALK (ALTERNATE)", "POWER RING"))
+        self.assertEqual(KEYBOARD_PRIMARY[26:], ("ALT", "V"))
         for registry, _ in registries(self.output):
             covered = []
             keyboard_pages = [n for n in registry.roots if registry.decode(n)[1].startswith("darkrecomp_keyboard_")]
@@ -318,7 +318,7 @@ class VideoMenu(unittest.TestCase):
                     header, = [c for c in controls if c.get("TEXT") == text]
                     self.assertEqual((header["CLASSNAME"], header["RGN"]), ("CubeText", region))
                 bindings = [c for c in controls if c.get("SCRIPT_PRESSED", "").startswith("darkrecomp.keyboard.bind.")]
-                expected = list(range((page_number - 1) * 6, min(page_number * 6, 27)))
+                expected = list(range((page_number - 1) * 6, min(page_number * 6, 28)))
                 self.assertEqual([c["SCRIPT_PRESSED"] for c in bindings],
                     [f"darkrecomp.keyboard.bind.{action}.{slot}" for action in expected for slot in range(2)])
                 for row, action in enumerate(expected):
@@ -348,8 +348,19 @@ class VideoMenu(unittest.TestCase):
                 self.assertFalse(any(c.get("ID") == "DARKRECOMP_KEYBOARD_STATUS" for c in controls))
                 self.assertNotIn("darkrecomp.keyboard.status", scripts)
                 self.assertIn(f"sc, PAGE {page_number}/5", [c.get("TEXT") for c in controls])
-            self.assertEqual(covered, [(action, slot) for action in range(27) for slot in range(2)])
-            self.assertEqual(len(covered), 54)
+            self.assertEqual(covered, [(action, slot) for action in range(28) for slot in range(2)])
+            self.assertEqual(len(covered), 56)
+
+    def test_metal_keyboard_menu_omits_unavailable_power_ring(self):
+        for translations in (None, load_catalog()):
+            for registry, _ in registries(compile_menu(self.source, translations, power_ring=False)):
+                page, = [n for n in registry.roots if registry.decode(n) == ("WINDOW", "darkrecomp_keyboard_5")]
+                controls = [dict(registry.decode(c) for c in window.children)
+                            for window in page.children if registry.decode(window)[0] == "WINDOW"]
+                bindings = [c["SCRIPT_PRESSED"] for c in controls
+                            if c.get("SCRIPT_PRESSED", "").startswith("darkrecomp.keyboard.bind.")]
+                self.assertEqual(bindings, [f"darkrecomp.keyboard.bind.{action}.{slot}"
+                                            for action in range(24, 27) for slot in range(2)])
 
     def test_keyboard_columns_and_footer_fit_the_original_cell_grid(self):
         for registry, _ in registries(self.output):
@@ -645,8 +656,8 @@ class VideoMenu(unittest.TestCase):
                             if registry.decode(prop)[0] == "SCRIPT_PRESSED"
                             and registry.decode(prop)[1].startswith("darkrecomp.keyboard.bind.")]
         self.assertEqual(dialogue_scripts, [f"darkrecomp.keyboard.bind.{action}.{slot}"
-                                      for action in (24, 25, 26) for slot in range(2)],
-                         "startup cache must include dialogue and movement modifier bindings")
+                                      for action in (24, 25, 26, 27) for slot in range(2)],
+                         "startup cache must include dialogue, movement and power ring bindings")
         profiles = [dict(registry.decode(prop) for prop in child.children)
                     for child in page.children if registry.decode(child)[0] == "WINDOW"
                     and dict(registry.decode(prop) for prop in child.children).get("GROUP") == "colorprofile"]

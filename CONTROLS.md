@@ -218,6 +218,11 @@ also release it. Click again after returning to the game.
   captured; during gameplay with mouse capture, cycle weapons. Releasing
   capture with **F2** disables gameplay wheel input. **1 / 2:** cycle weapons.
 - **Q:** manifest Darkness; **G:** use Darkness power; **3 / 4:** cycle powers.
+- **Hold V** during mouse-captured gameplay on Windows or Proton to open the
+  power ring. Move toward a power and release V to select it. Return to the
+  center to cancel. Dimmed powers are locked. Time keeps moving while the
+  ring is open. Rebind **Power Ring** on page 5 to a key or mouse button.
+  If an older profile already uses V, choose a free binding there.
 - **F:** redirect Darkling; **Tab:** journal; **Enter:** Start / pause.
 - **Menus:** arrows to navigate, **E** or released **Space** to confirm,
   **Escape** or **Backspace** to go back.
