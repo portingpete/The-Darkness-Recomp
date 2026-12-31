@@ -132,6 +132,10 @@ public:
         return DefWindowProcW(window_, message, wParam, lParam);
     }
     Batch pump(unsigned inputLimit = maxInputMessages) {
+        return pumpBatch(inputLimit, 0);
+    }
+private:
+    Batch pumpBatch(unsigned inputLimit, long long finishStart) {
         if (!active_ || activeStartupMessagePump != this) throw std::logic_error("Inactive startup pump");
         beginTrace();
         inputLimit = (std::min)(inputLimit, maxInputMessages);
@@ -157,7 +161,11 @@ public:
             if (!found) break;
         }
         // Drain each input range efficiently; do not rescan ten window-message
-        // filters for every raw packet. The QPC budget is sampled every32 inputs.
+        // filters for every raw packet. During loading, give control back to
+        // the caller promptly. At handoff we immediately poll again, so allow
+        // one frame between full queue scans, still under the overall deadline.
+        constexpr unsigned finishSliceMs = 16;
+        const unsigned sliceMs = finishStart ? finishSliceMs : inputBudgetMs;
         constexpr UINT input[][2]{{WM_KEYFIRST,WM_KEYLAST},{WM_MOUSEFIRST,WM_MOUSELAST},{WM_INPUT,WM_INPUT}};
         const auto inputStart = canceled_ ? 0 : counter();
         bool timeLimit = false;
@@ -170,7 +178,9 @@ public:
                     DefWindowProcW(message.hwnd, message.message, message.wParam, message.lParam);
                 else if (message.message == WM_SYSKEYDOWN && message.wParam == VK_F4 &&
                          (message.lParam & (LPARAM(1) << 29))) canceled_ = true;
-                if (batch.inputMessages % 32 == 0) timeLimit = expired(inputStart, inputBudgetMs);
+                if (batch.inputMessages % 32 == 0) {
+                    timeLimit = expired(inputStart, sliceMs) || (finishStart && expired(finishStart, finishBudgetMs));
+                }
             }
             if (canceled_ || timeLimit || batch.inputMessages == inputLimit) break;
         }
@@ -188,6 +198,7 @@ public:
         if (canceled_ || !IsWindow(window_)) { canceled_ = true; throw NativeStartupCanceled{cancelCode_,cancelReason_}; }
         return batch;
     }
+public:
     void finish() {
         // Capacity exceeds the normal Windows posted-message queue (~10k).
         // A continuously replenished queue still has fixed count/time budgets.
@@ -195,10 +206,15 @@ public:
         bool drained = false;
         unsigned inputs = 0;
         for (unsigned i = 0; i < maxFinishBatches; ++i) {
-            const auto batch = pump((std::min)(maxInputMessages, maxFinishInputMessages - inputs));
+            const auto batch = pumpBatch((std::min)(maxInputMessages, maxFinishInputMessages - inputs), start);
             inputs += batch.inputMessages;
-            if (!batch.inputPending && batch.windowMessages < maxMessages) { drained = true; break; }
-            if (inputs >= maxFinishInputMessages || expired(start, finishBudgetMs)) break;
+            // A close can arrive while we drain even the last input. Give
+            // window messages another pass before handing off to the guest.
+            if (!batch.inputMessages && !batch.inputPending && batch.windowMessages < maxMessages) {
+                drained = true;
+                break;
+            }
+            if ((batch.inputPending && inputs >= maxFinishInputMessages) || expired(start, finishBudgetMs)) break;
         }
         if (!drained) {
             canceled_ = true;
