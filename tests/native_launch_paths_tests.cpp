@@ -5,11 +5,35 @@
 #include <shellapi.h>
 #include <cstdio>
 #include <fstream>
+#include <string_view>
 
 namespace {
 namespace fs = std::filesystem;
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+void incompleteDxvkPairs(const fs::path& bin, const fs::path& cache) {
+    // A pair in the working directory must never supply a missing DLL in
+    // the executable's dxvk folder. Only use inert files in this test.
+    const auto unrelated = fs::current_path() / L"dxvk";
+    const auto local = bin / L"dxvk";
+    fs::create_directory(unrelated);
+    fs::create_directory(local);
+    constexpr const wchar_t* names[] = {L"dxgi.dll", L"d3d11.dll"};
+    for (const auto* name : names) std::ofstream(unrelated / name) << "fixture";
+    SetEnvironmentVariableW(L"DXVK_LOG_PATH", nullptr);
+    SetEnvironmentVariableW(L"DXVK_SHADER_CACHE_PATH", nullptr);
+    for (const auto* name : names) {
+        fs::copy_file(unrelated / name, local / name);
+        bool rejected = false;
+        try { DarkRecomp::selectDxvk(bin, cache); }
+        catch (const std::runtime_error& e) {
+            rejected = std::string_view(e.what()).find("requires the x64 DXVK pair") != std::string_view::npos;
+        }
+        require(rejected, "Incomplete local DXVK pair did not fail before loading");
+        require(!fs::exists(cache), "Rejected DXVK pair created the shader cache");
+        fs::remove(local / name);
+    }
 }
 void dxvkStorage(const fs::path& root) {
     // This test process owns its environment and loads no graphics DLLs.
@@ -69,6 +93,7 @@ int main() {
         const auto unrelated = root / L"unrelated working directory";
         gameFile(unrelated);
         fs::current_path(unrelated);
+        incompleteDxvkPairs(binary.parent_path(), root / L"unused cache");
         require(DarkRecomp::releaseDirectory(binary.parent_path()) == installation &&
                 DarkRecomp::releaseDirectory(unrelated) == unrelated,
                 "Portable root moved out of the installation");
