@@ -209,7 +209,10 @@ add_custom_target(NativeVideoMenu ALL DEPENDS "${DARK_VIDEO_MENU}" "${DARK_VIDEO
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DARK_VIDEO_ARCHIVE}" "$<TARGET_FILE_DIR:DarkRecomp>/GameContext_Create.pc.xdf"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${DARK_VIDEO_MENU_SOURCE}" "$<TARGET_FILE_DIR:DarkRecomp>/CubeWnd.pc.xcr.source.sha256")
 add_dependencies(DarkRecomp NativeVideoMenu)
-target_link_libraries(DarkRecomp PRIVATE DarkRuntime winmm comctl32 psapi)
+target_link_libraries(DarkRecomp PRIVATE DarkRuntime winmm comctl32 psapi delayimp)
+# Let the Windows launcher select an optional application-local DXVK pair
+# before the first graphics call. Other executables keep ordinary imports.
+target_link_options(DarkRecomp PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:dxgi.dll)
 target_link_options(DarkRecomp PRIVATE /DEBUG /STACK:67108864,1048576)
 include(CTest)
 include(cmake/RustMovement.cmake)
