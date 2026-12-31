@@ -392,6 +392,14 @@ END''')
                 with self.assertRaisesRegex(ValueError, 'GUI fade output'):
                     compile_template(malformed, 'GUIFadeToWhite', 0)
 
+    def test_shadow_projector_keeps_scaled_filter_bounds_unsigned(self):
+        source = (ROOT / 'Darkness/System/Gl/ARB_fragment_program/XREngine_ShadowProj.fp').read_text(encoding='latin-1')
+        code, _ = compile_source(select_template(source, 8))
+        self.assertIn('uint width = 3u * shadowScale;', code)
+        for axis in ('nx', 'ny'):
+            self.assertIn(f'for (uint {axis} = 0u; {axis} <= width; ++{axis})', code)
+        self.assertIn('nativeTotal / (width * width)', code)
+
     def test_shadow_projector_retains_logical_filter_for_unscaled_and_cpu_atlases(self):
         source = (ROOT / 'Darkness/System/Gl/ARB_fragment_program/XREngine_ShadowProj.fp').read_text(encoding='latin-1')
         code, metadata = compile_source(select_template(source, 8))

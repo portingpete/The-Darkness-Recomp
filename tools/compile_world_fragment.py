@@ -378,14 +378,16 @@ float nativeShadow4x4(float4 position) {
     float coverage = 0;
     if (shadowScale > 1) {
         float2 pitch = env[9].xy / shadowScale;
-        int width = 3 * (int)shadowScale;
+        // Keep the atlas scale and loop bounds unsigned. GE-Proton 11-12
+        // produced zero shadow coverage with a signed width at 2x scale.
+        uint width = 3u * shadowScale;
         float2 nativePixel = position.xy / pitch - 0.5 * width;
         float2 nativeBase = floor(nativePixel);
         float2 nativeFraction = frac(nativePixel);
         float nativeTotal = 0;
-        [loop] for (int ny = 0; ny <= width; ++ny) {
+        [loop] for (uint ny = 0u; ny <= width; ++ny) {
             float wy = ny == 0 ? 1 - nativeFraction.y : ny == width ? nativeFraction.y : 1;
-            [loop] for (int nx = 0; nx <= width; ++nx) {
+            [loop] for (uint nx = 0u; nx <= width; ++nx) {
                 float wx = nx == 0 ? 1 - nativeFraction.x : nx == width ? nativeFraction.x : 1;
                 float2 nativeUv = (nativeBase + float2(nx, ny) + 0.5) * pitch;
                 float nativeDepth = texture0.SampleLevel(sampler0, nativeUv, 0).r * sampleScale[0].x;
