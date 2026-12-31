@@ -1,5 +1,6 @@
 #include "stall_profiler_lock.h"
 #include "runtime.h"
+#include "audio_mods.h"
 #include "stall_profiler.h"
 #include "audio_driver.h"
 #include "xma_bridge.h"
@@ -330,6 +331,10 @@ uint32_t Memory::xmaCreate() {
         xmaUsed_[i] = true;
         uint32_t context = pool + i * kXmaContextBytes;
         memset(PPCGuestPointer(base_, uint32_t(context)), 0, kXmaContextBytes);
+        if (audioMods_) {
+            if (!xmaBridge_) xmaBridge_ = std::make_unique<XmaBridge>();
+            xmaBridge_->openings_[i] = takeXmaWaveSlice(base_);
+        }
         if (xmaSourceProbeEnabled()) {
             if (!xmaSourceProbe_) xmaSourceProbe_.reset(new (std::nothrow) XmaSourceProbe);
             if (xmaSourceProbe_) xmaSourceProbe_->created(base_, i, context);
@@ -346,7 +351,10 @@ bool Memory::xmaFree(uint32_t context) {
     uint32_t slot = (context - xmaPool_) / kXmaContextBytes;
     if (!xmaUsed_[slot]) return false;
     if (xmaSourceProbe_) xmaSourceProbe_->freed(slot, context);
-    if (xmaBridge_) xmaBridge_->reset(slot);
+    if (xmaBridge_) {
+        xmaBridge_->openings_[slot].reset();
+        xmaBridge_->reset(slot);
+    }
     xmaUsed_[slot] = false;
     memset(PPCGuestPointer(base_, uint32_t(context)), 0, kXmaContextBytes);
     return true;
@@ -411,6 +419,7 @@ void Memory::load(const std::filesystem::path& gameDir, const std::filesystem::p
     gameDir_ = std::filesystem::weakly_canonical(gameDir);
     userDataPaths_ = resolveUserDataPaths(gameDir_, userDataDirectory);
     videoMods_.reset();
+    audioMods_.reset();
     std::ifstream file(gameDir / "default.xex", std::ios::binary | std::ios::ate);
     if (!file) throw std::runtime_error("Game directory must contain the original default.xex");
     const auto fileSize = file.tellg();
@@ -480,6 +489,14 @@ void Memory::load(const std::filesystem::path& gameDir, const std::filesystem::p
 #endif
         nativeMenuAssets_ = prepareNativeMenuAssets(gameDir_, bundledAssets,
             russianNativeMenus(), userDataPaths_.isolated ? userDataPaths_.menuCache : std::filesystem::path{});
+    }
+    if (const wchar_t* directory = _wgetenv(L"DARK_AUDIO_MOD_DIR"); directory && *directory) {
+        try {
+            audioMods_ = AudioModPack::load(directory);
+            std::printf("[AudioMods] Loaded %zu PCM replacements.\n", audioMods_->size());
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[AudioMods] Original audio retained: %s\n", error.what());
+        }
     }
     if (const wchar_t* packDirectory = _wgetenv(L"DARK_VIDEO_MOD_DIR"); packDirectory && *packDirectory) {
         try {

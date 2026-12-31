@@ -25,6 +25,7 @@ namespace DarkRecomp { class CDisplayContextD3D11; }
 namespace DarkRecomp::Native {
 class XmaBridge;
 class XmaSourceProbe;
+class AudioModPack;
 constexpr uint64_t kTimebaseFrequency = 49875000;
 class Memory {
 public:
@@ -36,6 +37,7 @@ public:
     const std::filesystem::path& gameDirectory() const { return gameDir_; }
     const UserDataPaths& userDataPaths() const { return userDataPaths_; }
     const NativeMenuAssets& nativeMenuAssets() const { return nativeMenuAssets_; }
+    const AudioModPack* audioMods() const { return audioMods_.get(); }
     std::shared_ptr<const VideoModFile> videoModFile(const std::filesystem::path& original) const {
         return videoMods_ ? videoMods_->find(original) : nullptr;
     }
@@ -97,6 +99,7 @@ private:
     UserDataPaths userDataPaths_;
     NativeMenuAssets nativeMenuAssets_;
     std::shared_ptr<const VideoModPack> videoMods_;
+    std::shared_ptr<const AudioModPack> audioMods_;
     std::shared_ptr<const DeveloperWeaponAssets> developerWeaponAssets_;
     std::mutex developerWeaponAssetsMutex_;
     bool developerArsenalAssetsReady_ = false;

@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/native/audio_mods.h"
 #include "runtime/native/xma_raw_decoder.h"
 #include <array>
 #include <cmath>
@@ -21,10 +22,10 @@ struct Buffers {
     static uint32_t alias(uint32_t address) {
         return 0xc0000000u + Memory::physicalAddress(address);
     }
-    void create() {
+    void create(uint32_t inputBytes = 8192) {
         records = memory->allocate(3 * 96);
         check(records != 0, "XMA batch record allocation failed");
-        input = physical(8192);
+        input = physical(inputBytes);
         for (size_t i = 0; i < contexts.size(); ++i) {
             contexts[i] = memory->xmaCreate();
             check(contexts[i] != 0, "XMA batch context allocation failed");
@@ -68,6 +69,129 @@ struct Protection {
         VirtualProtect(memory->base() + address, size, previous, &ignored);
     }
 };
+}
+
+static void testPcmReplacement(const char* path) {
+    // The Python harness exports the first two packets of a real stereo
+    // 48 kHz stream. Exercise the same decoder and C-alias ring as the guest.
+    std::ifstream input(path, std::ios::binary);
+    std::vector<uint8_t> packets(4096);
+    check(bool(input.read(reinterpret_cast<char*>(packets.data()), packets.size())), "Missing test packets");
+    xma_batch_fixture::Buffers fixture;
+    fixture.create();
+    const auto context = fixture.contexts[0];
+    for (int pass = 0; pass < 3; ++pass) {
+        fixture.setup(packets);
+        const bool split = pass == 2;
+        memory->write32(context, (16u << 22) | (split ? 0x00300001u : 0x00100002u));
+        memory->write32(context+4, 0xb8100000u | unsigned(split)); // 48 kHz stereo, one subframe.
+        if (split) memory->write32(context+24, Memory::physicalAddress(fixture.input)+2048);
+        memory->write32(context+8, 32 + ((memory->read32(fixture.input) >> 11) & 0x7fff));
+        for (int block = 0; block < 2; ++block) {
+            check(!memory->xmaDecode(context), "TV packet decode failed");
+            const auto* out = memory->base() + fixture.outputs[0] + block*512;
+            bool replaced = true;
+            for (int i = 0; i < 256; ++i)
+                replaced &= out[2*i] == 0x12 && out[2*i+1] == 0x34 + block;
+            check(replaced == bool(memory->audioMods()), "Replacement PCM mismatch or wrong fallback");
+        }
+    }
+    // A single-buffer voice can release its first packet before the second
+    // exists. Refill the other buffer and check the exact playback position.
+    if (!memory->audioMods()) return;
+    fixture.setup(packets);
+    memory->write32(context+4, 0xb8100000u);
+    memory->write32(context+8, 32 + ((memory->read32(fixture.input) >> 11) & 0x7fff));
+    const unsigned packetBlocks = (packets.front() >> 2) * 4;
+    bool switched = false;
+    for (unsigned block = 0; block < packetBlocks+8; ++block) {
+        const auto before = memory->read32(context);
+        const auto write = (before >> 27) & 31;
+        memory->write32(context + 36, write);
+        if (block == 1) {
+            memory->write32(context, before | 0x00200000u);
+            memory->write32(context+4, 0xb8100001u);
+            memory->write32(context+24, Memory::physicalAddress(fixture.input)+2048);
+        }
+        check(!memory->xmaDecode(context), "Split TV stream decode failed");
+        const auto* out = memory->base() + fixture.outputs[0] + write*256;
+        const bool matched = ((unsigned(out[0]) << 8) | out[1]) == 0x1234 + block;
+        if (!block) check(!matched, "One packet identified a replacement prematurely");
+        if (switched) check(matched, "Split TV stream lost its PCM position");
+        if (!(memory->read32(context) & 0x00200000u) && block) switched = true;
+    }
+    check(switched, "Split TV test did not exercise late packet matching");
+}
+
+static void testPcmPrefix(const char* path) {
+    check(bool(memory->audioMods()), "Stereo replacement test pack missing");
+    std::ifstream input(path, std::ios::binary);
+    const auto bytes = std::filesystem::file_size(path);
+    check(bytes > 16384 && bytes % 2048 == 0 && bytes / 2048 - 4 <= 4095, "Invalid TV test spans");
+    std::vector<uint8_t> other(8192), target(size_t(bytes) - other.size());
+    check(bool(input.read(reinterpret_cast<char*>(other.data()), other.size()) &&
+               input.read(reinterpret_cast<char*>(target.data()), target.size())), "Missing TV inputs");
+    unsigned frames = 0;
+    for (size_t i = 0; i < target.size(); i += 2048) frames += (target[i] >> 2) * 512;
+    const auto* pack = memory->audioMods();
+    const auto first = pack->packetKey(target.data()), second = pack->packetKey(target.data() + 2048);
+    const XmaWaveSlice duskfall{49, 0x154df800, 2349056};
+    auto located = pack->match(first, second, 44100, 2, duskfall);
+    check(bool(located), "The original bank entry and opening pair should identify Duskfall immediately");
+    auto later = pack->match(first, second, 44100, 2, duskfall, frames - 128);
+    const auto early = located.take(512);
+    const auto late = later.take(512);
+    const auto next = located.take(512);
+    const auto marker = [](std::span<const uint8_t> block) {
+        return block.size() == 512 ? (unsigned(block[1]) << 8) | block[0] : 0u;
+    };
+    check(marker(early) == 0x4321 && marker(next) == 0x4322 &&
+          marker(late) == ((0x4321u + frames / 128 - 1) & 0xffffu),
+          "TV voices interfered at different positions in one track");
+    for (const auto mismatch : {XmaWaveSlice{48, duskfall.offset, duskfall.length},
+                                XmaWaveSlice{49, duskfall.offset + 2048, duskfall.length},
+                                XmaWaveSlice{49, duskfall.offset, duskfall.length - 2048}}) {
+        auto wrong = pack->match(first, second, 44100, 2, mismatch);
+        wrong.preview(target, {});
+        check(!wrong, "A different source record selected this track");
+    }
+    check(!pack->match(first, second ^ 1, 44100, 2, duskfall) &&
+          !pack->match(first, second, 48000, 2, duskfall), "Source hint overrode packet or format mismatch");
+    for (unsigned i = 0; i < 4; ++i) located.accept(other.data() + 2048 * i);
+    check(!located, "Changed packets did not cancel a source-assisted match");
+    xma_batch_fixture::Buffers fixture;
+    fixture.create(uint32_t(target.size()));
+    const auto context = fixture.contexts[0];
+    const auto play = [&](const std::vector<uint8_t>& packets, unsigned count,
+                          bool split, bool replacement, unsigned blocks) {
+        fixture.setup(packets);
+        memcpy(memory->base() + fixture.input, packets.data(), packets.size());
+        memory->write32(context, (16u << 22) | (split ? 0x00300001u : 0x00100000u | count));
+        memory->write32(context+4, 0xb0100000u | (split ? count - 1 : 0)); // 44.1 kHz stereo
+        memory->write32(context+8, 32 + ((memory->read32(fixture.input) >> 11) & 0x7fff));
+        memory->write32(context+24, Memory::physicalAddress(fixture.input)+2048);
+        for (unsigned block = 0; block < blocks; ++block) {
+            const auto write = (memory->read32(context) >> 27) & 31;
+            memory->write32(context+36, write);
+            check(!memory->xmaDecode(context), "Stereo TV stream failed to decode");
+            check((memory->read32(context) >> 27) == (write + 2) % 16, "Unexpected TV playback gap");
+            const auto* out = memory->base() + fixture.outputs[0] + write*256;
+            const auto left = (0x4321u + block) & 0xffffu;
+            for (unsigned i = 0; i < 512; i += 4) {
+                const bool matched = ((unsigned(out[i]) << 8) | out[i+1]) == left &&
+                                     ((unsigned(out[i+2]) << 8) | out[i+3]) == (left ^ 0xffffu);
+                check(matched == replacement, "Wrong TV program, channel or sample position");
+            }
+        }
+    };
+    // Duskfall and The Legends share three packets. A fourth packet in
+    // mapped memory but outside the advertised span must not be inspected.
+    const auto count = unsigned(target.size() / 2048);
+    play(target, 3, true, false, 128);
+    play(target, count, true, true, frames / 128);
+    play(other, 4, true, false, 768);
+    play(target, count, false, true, frames / 128);
+    std::printf("Verified two TV passes of %u stereo frames with an intervening channel change.\n", frames);
 }
 
 static void testXmaBridgeBatch(const std::vector<uint8_t>& packets,
