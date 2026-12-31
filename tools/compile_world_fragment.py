@@ -490,6 +490,15 @@ def metal_precision_fixture_header():
             'inline constexpr Case cases[]{' + ',\n'.join(records) + '};\n}\n')
 
 
+def fragment_asset(game_dir: Path, name: str) -> Path:
+    # The disc spells Genenv2 differently from the renderer and shader manifest.
+    # Prefer the exact name. Do not search other files when a hash check fails.
+    path = game_dir / name
+    if name == 'System/Gl/ARB_fragment_program/VBOp_GenEnv2.fp' and not path.exists():
+        return path.with_name('VBOp_Genenv2.fp')
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game-dir', required=True, type=Path)
@@ -501,7 +510,7 @@ def main():
     args = parser.parse_args()
     sources = {}
     for name, expected in ASSETS.items():
-        data = (args.game_dir / name).read_bytes()
+        data = fragment_asset(args.game_dir, name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValueError(f'Original shader asset changed: {name}')
         sources[name] = data.decode('latin-1')

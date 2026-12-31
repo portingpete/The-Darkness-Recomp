@@ -128,6 +128,11 @@ add_custom_command(OUTPUT "${DARK_SHADER_DIR}/engine_world_template.generated.h"
         Darkness/System/Xenon/VertexProgram/VPDefines_HLSL.xrg Darkness/System/Xenon/VPInclude_Xenon.xrg
     VERBATIM)
 target_sources(DarkRuntime PRIVATE "${DARK_SHADER_DIR}/engine_world_template.generated.h")
+# Match compile_world_fragment.py on a case-sensitive game directory.
+set(DARK_GENENV2 "Darkness/System/Gl/ARB_fragment_program/VBOp_GenEnv2.fp")
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${DARK_GENENV2}")
+    set(DARK_GENENV2 "Darkness/System/Gl/ARB_fragment_program/VBOp_Genenv2.fp")
+endif()
 add_custom_command(OUTPUT "${DARK_SHADER_DIR}/engine_world_fragments.generated.h" "${DARK_SHADER_DIR}/engine_world_fragments.source.json"
     "${DARK_SHADER_DIR}/engine_world_fragment_bindings.generated.h"
     "${DARK_SHADER_DIR}/XRShader_FP20_NDSP.native.hlsl" "${DARK_SHADER_DIR}/XRShader_MotionMap.native.hlsl"
@@ -159,7 +164,7 @@ add_custom_command(OUTPUT "${DARK_SHADER_DIR}/engine_world_fragments.generated.h
         Darkness/System/Gl/ARB_fragment_program/XRShader_FP20_LFM.fp
         Darkness/System/Gl/ARB_fragment_program/XRShader_FP20_LF.fp
         Darkness/System/Gl/ARB_fragment_program/XRShader_FP20_NDSEATP.fp
-        Darkness/System/Gl/ARB_fragment_program/VBOp_GenEnv2.fp
+        "${DARK_GENENV2}"
         Darkness/System/Gl/ARB_fragment_program/VBOp_Fresnel.fp
         Darkness/System/Gl/ARB_fragment_program/XREngine_DepthFog.fp
         Darkness/System/Gl/ARB_fragment_program/XREngine_GaussClampedHurt.fp
