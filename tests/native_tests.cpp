@@ -2549,6 +2549,9 @@ int main(int argc, char** argv) {
         check(ctx.r3.u64 == 0 && memory->read32(input + 12) == 1 &&
               memory->read32(input + 32) == 1,
               "VdQueryVideoMode ABI mismatch");
+        ctx.r3.u64 = 0;
+        __imp__VdIsHSIOTrainingSucceeded(ctx, memory->base());
+        check(ctx.r3.u64 == 1, "VdIsHSIOTrainingSucceeded must return true for the native display");
         for (uint32_t width : {1720u, 2560u}) {
             check(setNativeVideoMode(width, 720), "Ultrawide video mode rejected");
             ctx.r3.u64 = input; __imp__XGetVideoMode(ctx, memory->base());
