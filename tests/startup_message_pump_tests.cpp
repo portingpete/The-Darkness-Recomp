@@ -174,12 +174,43 @@ static void inputBurst() {
           IsWindow(window.handle) && !IsWindowVisible(window.handle), "ordinary input burst canceled or replayed into guest");
     std::puts("PASS burst: 5000 owned input messages (>1024) drained at handoff without guest callbacks or cancellation; synthetic packet placeholders, no hardware rate claim.");
 }
-static thread_local HWND replenishedWindow = nullptr;
-static LRESULT CALLBACK replenishInput(int code, WPARAM mode, LPARAM detail) {
-    const auto* message = reinterpret_cast<const MSG*>(detail);
-    if (code >= 0 && mode == PM_REMOVE && message->hwnd == replenishedWindow && message->message == WM_INPUT)
-        PostMessageW(replenishedWindow, WM_INPUT, RIM_INPUT, 0);
-    return CallNextHookEx(nullptr, code, mode, detail);
+// Post a follow-up when this test thread removes an owned WM_INPUT.
+// The posting happens inside the real drain without relying on a race.
+struct InputFollowup {
+    static inline thread_local HWND target = nullptr;
+    static inline thread_local UINT next = 0;
+    HHOOK hook;
+    static LRESULT CALLBACK onMessage(int code, WPARAM mode, LPARAM detail) {
+        const auto* message = reinterpret_cast<const MSG*>(detail);
+        if (code >= 0 && mode == PM_REMOVE && message->hwnd == target && message->message == WM_INPUT)
+            PostMessageW(target, next, next == WM_INPUT ? RIM_INPUT : 0, 0);
+        return CallNextHookEx(nullptr, code, mode, detail);
+    }
+    InputFollowup(HWND window, UINT message) {
+        target = window;
+        next = message;
+        hook = SetWindowsHookExW(WH_GETMESSAGE, onMessage, nullptr, GetCurrentThreadId());
+        check(hook != nullptr, "cannot install owned-thread fixture hook");
+    }
+    ~InputFollowup() { UnhookWindowsHookEx(hook); target = nullptr; }
+};
+static void closeDuringLastInput() {
+    Window window;
+    bool canceled = false;
+    try {
+        NativeStartupMessagePump pump(window.handle);
+        Resource resource(window.state);
+        InputFollowup close(window.handle, WM_CLOSE);
+        check(PostMessageW(window.handle, WM_INPUT, RIM_INPUT, 0) != 0, "cannot queue last owned input");
+        pump.finish();
+    } catch (const NativeStartupCanceled& cancel) {
+        canceled = true;
+        check(cancel.exitCode == 0, "close during input drain must exit zero");
+    }
+    check(canceled && window.state.guestCalls == 0 && !IsWindow(window.handle) &&
+          !window.state.destroyedBeforeUnwind, "close during the last input was left for the guest");
+    consumeQuit(0);
+    std::puts("PASS input close: WM_CLOSE during the last input cancels handoff before guest start.");
 }
 static void inputOverload() {
     Window window;
@@ -187,18 +218,7 @@ static void inputOverload() {
     try {
         NativeStartupMessagePump pump(window.handle);
         Resource resource(window.state);
-        // A fixture-only WH_GETMESSAGE hook on this exact test thread posts a
-        // replacement after each removal. This deterministically keeps the real
-        // owned queue nonempty without hardware, foreign hooks or timing races.
-        struct Replenisher {
-            HHOOK hook;
-            explicit Replenisher(HWND window) {
-                replenishedWindow = window;
-                hook = SetWindowsHookExW(WH_GETMESSAGE, replenishInput, nullptr, GetCurrentThreadId());
-                check(hook != nullptr, "cannot install owned-thread fixture hook");
-            }
-            ~Replenisher() { UnhookWindowsHookEx(hook); replenishedWindow = nullptr; }
-        } replenisher(window.handle);
+        InputFollowup replenisher(window.handle, WM_INPUT);
         check(PostMessageW(window.handle, WM_INPUT, RIM_INPUT, 0) != 0, "cannot seed persistent owned input");
         pump.finish();
     } catch (const NativeStartupCanceled& cancel) {
@@ -312,13 +332,14 @@ int main(int argc, char** argv) {
         cancellation(WM_SYSKEYDOWN, VK_F4, LPARAM(1) << 29, true);
         quitPriority();
         virtualQuitEventually();
+        closeDuringLastInput();
         inputBurst();
         inputOverload();
         closeAtWindowCap();
         callbackTimerRetention();
         workerInitializationCancel();
         check(UnregisterClassW(type.lpszClassName, type.hInstance) != 0, "hidden fixture windows still live");
-        std::puts("StartupMessagePumpContract PASS: 14 cases; hidden owned windows/CPU workers only; no GPU/guest/game/visible UI/focus calls.");
+        std::puts("StartupMessagePumpContract PASS: 15 cases; hidden owned windows/CPU workers only; no GPU/guest/game/visible UI/focus calls.");
         return 0;
     } catch (const NativeStartupCanceled& cancel) {
         std::fprintf(stderr, "StartupMessagePumpContract FAIL: unexpected cancellation code=%d reason=%s\n",
