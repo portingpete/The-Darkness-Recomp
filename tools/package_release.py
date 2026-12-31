@@ -124,7 +124,9 @@ def package_diagnostics(root: Path, output: Path, version: str, revision: str) -
     for name, path in files.items():
         if not path.is_file() or path.stat().st_size == 0:
             raise RuntimeError(f'Missing or empty diagnostic launcher: {name} ({path})')
-    archive = output / f'The-Darkness-Recomp-{version}-diagnostic-launchers.zip'
+    # RecompLauncher excludes debug archives from game selection. Adding the
+    # OS and architecture alone would tie this ZIP with the playable build.
+    archive = output / f'The-Darkness-Recomp-{version}-windows-x64-debug-launchers.zip'
     checksum = archive.with_suffix('.zip.sha256')
     if archive.exists() or checksum.exists():
         raise FileExistsError(f'Refusing to overwrite existing diagnostics: {archive}')

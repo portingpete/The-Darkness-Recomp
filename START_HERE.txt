@@ -100,7 +100,7 @@ IF IT DOESN'T START
 - If the game closes after launch, look in build_native\run for the newest
   desktop-* folder and its runtime.log. Include that log when reporting the
   problem at https://github.com/portingpete/The-Darkness-Recomp/issues.
-- Diagnostic launchers are supplied in the separate diagnostic-launchers ZIP.
+- Diagnostic launchers are in the download ending in -windows-x64-debug-launchers.zip.
   Extract that optional ZIP beside Launch.cmd when troubleshooting.
 - To diagnose a hitch, use its LaunchStallProfiler.cmd, reproduce the slowdown,
   and close the game. The newest desktop-*\runtime.log contains [STALL] and

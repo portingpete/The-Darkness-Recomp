@@ -323,7 +323,7 @@ of slow frames for the three seconds leading up to each marker. Include the
 level and what was happening at each press when sharing the recording.
 
 Downloaded releases supply `LaunchStallProfiler.cmd` and `LaunchShadowCapture.cmd`
-in a separate optional **diagnostic-launchers ZIP**. Extract it into the installed
+in the ZIP ending in `-windows-x64-debug-launchers.zip`. Extract it into the installed
 game folder, beside `Launch.cmd`. These launchers are also in source checkouts.
 
 For runtime hitch diagnostics, use `LaunchStallProfiler.cmd`, reproduce the hitch,
@@ -367,7 +367,7 @@ python tools/package_release.py --version v0.1.7
 ```
 
 Run from a clean, committed checkout with the build prerequisites installed.
-The Windows ZIP, optional diagnostic-launchers ZIP, and their SHA-256 checksums
+The Windows ZIP, optional debug launchers ZIP and their SHA-256 checksums
 land in `build_native/releases/`. The Windows ZIP includes the normal launchers,
 runtime dependencies, notices, and audio-library source. Diagnostic launchers
 are only in the separate ZIP, with instructions for extracting it beside
