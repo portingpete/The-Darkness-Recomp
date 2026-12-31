@@ -83,11 +83,21 @@ def collect_files(root: Path, crt: Path) -> dict[str, Path]:
 def package(root: Path, crt: Path, output: Path, version: str, revision: str) -> Path:
     # Keep the Linux setup preflight tied to the packaged Windows revision.
     # Source builds require Python 3.11. The installer can still run on 3.10.
-    from game_revisions import load_catalog
+    if __package__:  # update_commits.ps1 imports tools.package_release from the checkout root.
+        from .game_revisions import load_catalog
+        from .menu_patch import release_patches
+    else:
+        from game_revisions import load_catalog
+        from menu_patch import release_patches
 
     if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
         raise ValueError('Use a release version such as v0.1.1.')
     files = collect_files(root, crt)
+    # The local build's complete overrides include private data. Retain the
+    # updater's file names but only hash and distribute the patch payloads.
+    patches = release_patches(root, files)
+    for name in patches:
+        del files[name]
     _, revisions = load_catalog(root / 'config/game_revisions.toml')
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f'The-Darkness-Recomp-{version}-windows-x64.zip'
@@ -122,7 +132,11 @@ def package(root: Path, crt: Path, output: Path, version: str, revision: str) ->
                    for name, path in sorted(files.items())},
     }
     manifest['sha256']['ThirdParty/README.txt'] = hashlib.sha256(notices).hexdigest()
+    manifest['sha256'].update({name: hashlib.sha256(data).hexdigest()
+                               for name, data in sorted(patches.items())})
     with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+        for name, data in sorted(patches.items()):
+            bundle.writestr(name, data)
         for name, path in sorted(files.items()):
             if name == 'Launch.sh':
                 # Windows cannot provide Unix executable permissions. Store

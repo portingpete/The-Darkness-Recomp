@@ -1,4 +1,6 @@
-//! Bounded host-side decoding for missing loose texture files. No guest calls.
+//! Bounded host-side decoding for texture archives and menu patches. No guest calls.
+mod menu;
+
 use miniz_oxide::inflate::{
     core::{decompress, inflate_flags, DecompressorOxide},
     TINFLStatus,

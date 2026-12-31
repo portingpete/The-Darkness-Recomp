@@ -119,7 +119,14 @@ interpolation. Hardware and WARP contracts cover source color, the gray glow,
 the reveal mask and retained light extraction.
 
 Options > Video Settings uses the original CubeMenu and CubeButton classes.
-`tools/compile_video_menu.py` builds private `CubeWnd.pc.xcr` and
+Windows releases keep the same three override filenames as local builds.
+They contain copy and insert instructions marked `DRMENU01` in the release ZIP.
+The launcher checks the original menu against its source hash. It reconstructs
+the selected menu in the active profile, checks the output hash and redirects
+the startup cache's menu entry to the loose override. A localized startup cache
+keeps its own font and language data. The original dump stays untouched.
+
+For local builds, `tools/compile_video_menu.py` creates private `CubeWnd.pc.xcr` and
 `GameContext_Create.pc.xdf` files beside the executable. Startup prefetches the
 MOS header and XCR_BE menu from the XDF cache, bypassing loose-file opens; both
 read paths must be replaced. The archive packager updates only those cached

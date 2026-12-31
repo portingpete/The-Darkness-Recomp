@@ -91,9 +91,10 @@ struct Fixture {
         std::filesystem::create_directory(bundle);
     }
     void retain(const NativeMenuAssets& assets) {
-        if (!assets.archive.empty() && assets.archive.parent_path() != bundle &&
-            std::find(privateFiles.begin(), privateFiles.end(), assets.archive) == privateFiles.end())
-            privateFiles.push_back(assets.archive);
+        for (const auto& path : {assets.menu, assets.archive})
+            if (!path.empty() && path.parent_path() != bundle &&
+                std::find(privateFiles.begin(), privateFiles.end(), path) == privateFiles.end())
+                privateFiles.push_back(path);
     }
     ~Fixture() {
         std::error_code error;
@@ -112,8 +113,81 @@ struct Fixture {
     }
 };
 
+// One inserted range and the unchanged prefix and suffix around it.
+static Bytes patch(const Bytes& result, uint32_t at, uint32_t size) {
+    auto data = bytes("DRMENU01");
+    append(data, uint32_t(result.size()));
+    const auto digest = hash(result);
+    data.insert(data.end(), digest.begin(), digest.end());
+    append(data, 0); append(data, at);
+    append(data, 0xffffffff); append(data, size);
+    data.insert(data.end(), result.begin() + at, result.begin() + at + size);
+    if (at + size < result.size()) {
+        append(data, at + size); append(data, uint32_t(result.size()) - at - size);
+    }
+    return data;
+}
+
+static void releaseMenu() {
+    Fixture f;
+    const auto original = bytes("stock");
+    const auto translated = bytes("stock PC");
+    auto files = archive(original, bytes("private strings"));
+    const auto gameMenu = f.game / L"Content/Gui/CubeWnd.xcr";
+    const auto gameCache = f.game / L"Content/Xdf/GameContext_Create.XDF";
+    const auto menu = f.bundle / L"CubeWnd.pc.xcr";
+    const auto startup = f.bundle / L"GameContext_Create.pc.xdf";
+    const auto cache = f.bundle / L"private";
+    f.deepCaches.push_back(cache);
+    save(gameMenu, original); save(gameCache, files.data);
+    save(f.bundle / L"CubeWnd.pc.xcr.source.sha256",
+         bytes("DRMENU01\n" + hash(original) + "\n" + hash(files.data) + "\n"));
+    const auto pc = patch(translated, 5, 3);
+    save(menu, pc);
+    auto updated = files.data;
+    const auto loose = bytes("gui\\pcmenu_.xcr");
+    std::copy(loose.begin(), loose.end(), updated.begin() + 8);
+    save(startup, patch(updated, 8, uint32_t(loose.size())));
+    auto assets = prepareNativeMenuAssets(f.game, f.bundle, false, cache);
+    f.retain(assets);
+    check(!assets.menu.empty() && !assets.archive.empty(), "release patches weren't applied");
+    check(read(assets.menu) == translated && read(assets.archive) == updated, "wrong reconstructed assets");
+    check(read(menu) == pc && read(gameMenu) == original && read(gameCache) == files.data,
+          "patch application changed the bundle or the dump");
+    const auto metadata = f.bundle / L"CubeWnd.pc.xcr.source.sha256";
+    const auto patchHashes = read(metadata);
+    save(metadata, bytes(hash(original) + "\n" + hash(files.data) + "\n"));
+    check(prepareNativeMenuAssets(f.game, f.bundle, false, cache).menu.empty(),
+          "patch mistaken for a complete menu after a partial update");
+    save(metadata, patchHashes);
+    const auto archivePatch = read(startup);
+    save(startup, bytes("incomplete archive patch"));
+    check(prepareNativeMenuAssets(f.game, f.bundle, false, cache).archive.empty(),
+          "damaged archive patch reused stale output");
+    save(startup, archivePatch);
+    const auto other = archive(original, bytes("a different language"));
+    save(gameCache, other.data);
+    auto localized = prepareNativeMenuAssets(f.game, f.bundle, false, cache);
+    f.retain(localized);
+    auto expected = other.data;
+    std::copy(loose.begin(), loose.end(), expected.begin() + 8);
+    check(localized.menu == assets.menu && read(localized.archive) == expected, "lost localized archive");
+    for (int mutation = 0; mutation < 5; ++mutation) {
+        auto bad = pc;
+        if (mutation == 0) bad.front() ^= 1;
+        if (mutation == 1) bad[12] ^= 1;
+        if (mutation == 2) bad.pop_back();
+        if (mutation == 3) bad.push_back(0);
+        if (mutation == 4) word(bad, 8, 0xffffffff);
+        save(menu, bad);
+        auto rejected = prepareNativeMenuAssets(f.game, f.bundle, false, cache);
+        check(rejected.menu.empty() && rejected.archive.empty(), "bad patch reused cached output");
+    }
+}
+
 int main() {
     try {
+        releaseMenu();
         Fixture fixture;
         const auto sourceMenu = bytes("original stock menu source");
         const auto baseline = archive(sourceMenu, bytes("original strings and fonts"));

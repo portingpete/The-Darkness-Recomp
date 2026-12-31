@@ -143,6 +143,22 @@ class ReleaseTests(unittest.TestCase):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             (self.root / path).write_bytes((ROOT / path).read_bytes())
 
+    def menu_inputs(self):
+        self.menu = b'private menu' * 32
+        self.cache = b'private startup data' * 32
+        strings = b"gui\\cubewnd.xcr\0"
+        archive = b'\x01\x01\0\0' + len(strings).to_bytes(4, 'little') + strings + self.cache
+        for relative, data in [('Gui/CubeWnd.xcr', self.menu), ('Xdf/GameContext_Create.XDF', archive)]:
+            source = self.root / 'Darkness/Content' / relative
+            source.parent.mkdir(parents=True)
+            source.write_bytes(data)
+        self.metadata = (hashlib.sha256(self.menu).hexdigest() + '\n' +
+                         hashlib.sha256(archive).hexdigest() + '\n').encode('ascii')
+        (self.bin / 'CubeWnd.pc.xcr.source.sha256').write_bytes(self.metadata)
+        (self.bin / 'GameContext_Create.pc.xdf').write_bytes(archive)
+        for name in ('CubeWnd.pc.xcr', 'CubeWnd.pc.ru.xcr'):
+            (self.bin / name).write_bytes(self.menu + name.encode('ascii'))
+
     def game_files(self):
         game = self.root / 'Darkness'
         game.mkdir(exist_ok=True)
@@ -158,12 +174,46 @@ class ReleaseTests(unittest.TestCase):
                               creationflags=subprocess.CREATE_NO_WINDOW)
 
     def test_empty_xdf_notice_stops_packaging_before_archive_creation(self):
+        self.menu_inputs()
         (self.root / 'runtime/xdf/THIRD_PARTY_NOTICES.md').write_bytes(b' ')
         with self.assertRaisesRegex(RuntimeError, 'Empty third-party notice for xdf'):
             release.package(self.root, self.crt, self.root / 'out', 'v0.1.1', 'abc123')
         self.assertFalse(list((self.root / 'out').glob('*.zip')))
 
+    def test_packaging_rejects_stale_menu_inputs(self):
+        self.menu_inputs()
+        (self.root / 'Darkness/Content/Gui/CubeWnd.xcr').write_bytes(b'different menu')
+        with self.assertRaisesRegex(RuntimeError, 'menu source'):
+            release.package(self.root, self.crt, self.root / 'out', 'v0.1.1', 'abc123')
+        self.assertFalse(list((self.root / 'out').glob('*.zip')))
+
+    def test_commit_updater_imports_packager_from_checkout_root(self):
+        self.menu_inputs()
+        # The updater starts a fresh interpreter without tests/ or tools/ on sys.path.
+        command = ('from pathlib import Path; import sys; from tools.package_release import package; '
+                   'root = Path(sys.argv[1]); '
+                   'print(package(root, root / "crt", root / "out", "v0.1.11", "abc123"))')
+        result = subprocess.run([sys.executable, '-E', '-s', '-B', '-c', command, str(self.root)],
+                                cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(Path(result.stdout.strip()).is_file())
+
+    def test_release_uses_patches_for_both_menus_and_startup_cache(self):
+        self.menu_inputs()
+        path = release.package(self.root, self.crt, self.root / 'out', 'v0.1.1', 'abc123')
+        with zipfile.ZipFile(path) as bundle:
+            prefix = 'build_native/Release/'
+            for name in ('CubeWnd.pc.xcr', 'CubeWnd.pc.ru.xcr', 'GameContext_Create.pc.xdf'):
+                patch = bundle.read(prefix + name)
+                self.assertNotIn(self.menu, patch)
+                self.assertNotIn(self.cache, patch)
+                self.assertTrue(patch.startswith(b'DRMENU01'))
+                self.assertNotEqual(patch, (self.bin / name).read_bytes())
+            self.assertEqual(bundle.read(prefix + 'CubeWnd.pc.xcr.source.sha256'),
+                             b'DRMENU01\n' + self.metadata)
+
     def test_package_excludes_game_saves_logs_and_unlisted_binaries(self):
+        self.menu_inputs()
         self.game_files()
         (self.root / 'saves').mkdir()
         (self.root / 'saves/private-save').write_bytes(b'private')
@@ -288,6 +338,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
 
     def test_mixed_case_crt_round_trips_through_appimage(self):
+        self.menu_inputs()
         spec = importlib.util.spec_from_file_location('package_appimage', ROOT / 'tools/package_appimage.py')
         appimage = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(appimage)
@@ -344,6 +395,7 @@ class ReleaseTests(unittest.TestCase):
                     path.write_bytes(original)
 
     def test_existing_release_is_preserved(self):
+        self.menu_inputs()
         path = release.package(self.root, self.crt, self.root / 'out', 'v0.1.1', 'abc123')
         original = path.read_bytes()
         with self.assertRaises(FileExistsError):

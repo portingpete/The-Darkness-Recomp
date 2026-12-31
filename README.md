@@ -297,14 +297,15 @@ To check only published releases with the release updater, run:
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\update_release.ps1
 ```
 
-When upgrading from v0.1.10 or earlier, extract the new Windows ZIP once.
-The old updater may reject the added `recomplauncher.json` file. Preserve
+**When upgrading from v0.1.10 or earlier, extract the new Windows ZIP once.**
+The old updater rejects the added `recomplauncher.json` file. Preserve
 your game dump, saves and settings. If RecompLauncher manages the install,
 use its Update action. Both built-in updaters skip managed launches.
 
 **LaunchWithUpdates.cmd** instead builds and installs commits from the official
 `main` branch before playing. It requires the [build tools below](#build-from-source)
-and a complete supported game dump.
+and a complete supported game dump. The main branch can be older than a preview
+release. To keep the downloaded version, start `DarkRecomp.exe` or `Launch.cmd`.
 
 <details>
 <summary>Commit updates and source checkouts</summary>
