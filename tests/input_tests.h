@@ -348,6 +348,36 @@ static void testInputContract(PPCContext& ctx) {
         ring(100, 0);
         input.setMouseLookEnabled(false); release();
         check(!PPC_LOAD_U16(output+4), "Power ring survived loss of capture");
+
+        auto altRing = defaultKeyboardBindings();
+        check(assignKeyboardKey(altRing, KeyboardAction::PowerRing, 1, VK_MENU) &&
+              input.setKeyboardBindings(altRing), "Cannot bind Alt to the power ring");
+        input.setMouseLookEnabled(true);
+        constexpr LPARAM alt = LPARAM(1) << 29;
+        for (const auto key : {VK_RETURN, VK_F4, VK_SPACE, VK_TAB}) {
+            input.windowMessage(window, WM_SYSKEYDOWN, VK_MENU, alt);
+            input.observePowers(*memory, player);
+            input.mouseMotion(100, 0);
+            check(input.powerRingView().hover == 1, "Alt did not open the power ring");
+            check(!input.windowMessage(window, WM_SYSKEYDOWN, key, alt),
+                  "Power ring consumed a host shortcut");
+            input.windowMessage(window, WM_SYSKEYUP, key, alt);
+            input.windowMessage(window, WM_SYSKEYUP, VK_MENU, alt);
+            state();
+            check(!input.powerRingView().open && !PPC_LOAD_U16(output + 4),
+                  "Host shortcut left the Alt power ring open or selected a power");
+        }
+        ring(100, 0);
+        input.windowMessage(window, WM_SYSKEYDOWN, VK_MENU, alt);
+        input.windowMessage(window, WM_SYSKEYDOWN, VK_RETURN, alt);
+        input.windowMessage(window, WM_SYSKEYUP, VK_RETURN, alt);
+        input.windowMessage(window, WM_SYSKEYUP, VK_MENU, alt);
+        check(input.powerRingView().open, "Host shortcut lost the other held ring binding");
+        input.mouseMotion(-100, 0);
+        release();
+        check(!input.powerRingView().open && !PPC_LOAD_U16(output + 4),
+              "Second ring binding could not cancel after a shortcut");
+        check(input.setKeyboardBindings(defaultKeyboardBindings()), "Cannot restore ring defaults");
         memory->release(player);
     }
     packet=memory->read32(output);

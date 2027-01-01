@@ -993,6 +993,11 @@ bool NativeInput::windowMessage(HWND window, UINT message, WPARAM key, LPARAM de
                 (key == VK_RETURN || key == VK_F4 || key == VK_SPACE || key == VK_TAB)) {
                 capturedKeys_[VK_MENU] = capturedKeys_[VK_MENU] || keys_[VK_MENU];
                 if (keys_[VK_MENU]) { keys_[VK_MENU] = false; if (heldKeys_) --heldKeys_; }
+                // The matching Alt release is suppressed. If it was the last
+                // held ring binding, discard the hover without selecting it.
+                const auto& ring = bindings_.keys[size_t(KeyboardAction::PowerRing)];
+                if (powerRing_.view().open && !keys_[ring[0]] && !keys_[ring[1]])
+                    cancelPowerRingLocked();
                 return false;
             }
             if (down && !keys_[key] && (detail & (LPARAM(1) << 30))) return false;
