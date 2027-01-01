@@ -9,6 +9,8 @@
 #endif
 #include "input.h"
 #include "language_settings.h"
+#include "achievements_catalog.h"
+#include "native_menu_text.h"
 #include "display_mode.h"
 #include "graphics_settings.h"
 #include "flashback_layout.h"
@@ -1181,12 +1183,14 @@ void enumerateAchievements(PPCContext& ctx, const std::shared_ptr<KernelObject>&
         output[offset + 3] = uint8_t(value);
     };
     uint32_t stringOffset = entry->enumFetch * kAchievementDetailBytes;
+    const bool russianMenu = russianNativeMenus();
     const auto string = [&](std::string_view value) {
         const auto wide = achievementWide(value);
         const uint32_t result = buffer + stringOffset;
         for (const char16_t c : wide) {
-            output[stringOffset++] = uint8_t(c >> 8);
-            output[stringOffset++] = uint8_t(c);
+            const auto unit = Achievements::guestTextUnit(c, russianMenu);
+            output[stringOffset++] = uint8_t(unit >> 8);
+            output[stringOffset++] = uint8_t(unit);
         }
         stringOffset += 2; // zero terminator from the staging buffer
         return result;
