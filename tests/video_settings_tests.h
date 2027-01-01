@@ -2,10 +2,13 @@
 #include "runtime/native/graphics_settings.h"
 #include "runtime/native/video_settings_menu.h"
 #include "runtime/native/fov_settings.h"
+#include "runtime/native/draw_distance.h"
 #include "runtime/native/language_settings.h"
 #include "runtime/native/native_menu_text.h"
 #include "runtime/native/input.h"
 #include "runtime/native/movement_settings.h"
+#include <bit>
+#include <cstring>
 #include <fstream>
 #include <utility>
 
@@ -54,9 +57,54 @@ static void testVideoMenuFiles(PPCContext& ctx) {
 
 
 
+// Exercise the original model selector with two lower-detail meshes. Keep
+// the camera transform and asset thresholds unchanged for all three runs.
+static void testModelLodDistance(PPCContext ctx) {
+    auto* base = memory->base();
+    const uint32_t model = memory->allocate(2048);
+    check(model != 0, "model detail fixture allocation");
+    struct Cleanup { uint32_t addr; ~Cleanup() { memory->release(addr); } } cleanup{model};
+    std::memset(base + model, 0, 2048);
+    const uint32_t thresholds = model + 128, levels = model + 160, meshes = model + 192;
+    const uint32_t object = model + 512, view = model + 576, engine = model + 640, index = model + 1088;
+    auto writeFloat = [](uint32_t addr, float x) { memory->write32(addr, std::bit_cast<uint32_t>(x)); };
+    memory->write32(model + 28, thresholds);
+    memory->write32(model + 124, levels);
+    memory->write32(levels + 4, 2);
+    memory->write32(levels + 24, meshes);
+    memory->write32(meshes, model + 256);
+    memory->write32(meshes + 4, model + 384);
+    writeFloat(thresholds + 4, 150.f);
+    writeFloat(thresholds + 8, 300.f);
+    for (unsigned i = 0; i < 4; ++i) writeFloat(view + 20 * i, 1.f);
+    writeFloat(view + 48, -20.f);
+    auto selectMesh = [&](float distance, unsigned expected) {
+        writeFloat(object + 48, distance + 20.f);
+        memory->write32(index, UINT32_MAX);
+        ctx.r3.u64 = model;
+        ctx.r4.u64 = object;
+        ctx.r5.u64 = view;
+        ctx.r6.u64 = engine;
+        ctx.r7.u64 = index;
+        sub_825B9528(ctx, base);
+        const uint32_t selected = expected ? memory->read32(meshes + 4 * (expected - 1)) : model;
+        check(ctx.r3.u32 == selected && memory->read32(index) == expected, "unexpected guest model detail");
+    };
+    for (unsigned factor : {1u, 2u, 4u}) {
+        float scale = 1.f;
+        extendModelLodScale(scale, factor);
+        writeFloat(engine + 376, scale);
+        selectMesh(149.f * factor, 0);
+        selectMesh(151.f * factor, 1);
+        selectMesh(299.f * factor, 1);
+        selectMesh(301.f * factor, 2);
+    }
+}
+
 // Private menu objects exercise original property parsing and input dispatch.
 // This does not render, start the game, or use a GPU.
 static void testVideoSettings(PPCContext& ctx) {
+    testModelLodDistance(ctx);
     testVideoMenuFiles(ctx);
     const bool russian = russianNativeMenus();
     struct RestoreMenuLanguage {

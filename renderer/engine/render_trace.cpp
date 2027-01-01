@@ -5,6 +5,7 @@
 #endif
 #include "runtime/native/stall_profiler.h"
 #include "runtime/native/graphics_settings.h"
+#include "runtime/native/draw_distance.h"
 #if defined(_WIN32)
 #include "app/windows/stall_watch.h"
 #endif
@@ -1513,6 +1514,18 @@ PPC_FUNC(sub_825E0998) {
         const uint32_t flags = PPC_LOAD_U32(engine + 228);
         std::fprintf(stderr, "[DistanceFog] disabled (original %u)\n", unsigned((flags >> 23) & 1));
         PPC_STORE_U32(engine + 228, flags & ~(1u << 23));
+    }
+    // 825E0998 reloads xr_lodscale from the game's configuration on every
+    // call. Each view combines it with its own FOV. 825B9528 compares the
+    // scaled distance with the mesh thresholds, so a smaller scale keeps
+    // the more detailed mesh longer. Leave the camera and thresholds alone.
+    const unsigned multiplier = DarkRecomp::Native::modelLodDistance();
+    if (multiplier != 1) {
+        float scale = std::bit_cast<float>(uint32_t(PPC_LOAD_U32(engine + 1216)));
+        if (DarkRecomp::Native::extendModelLodScale(scale, multiplier)) {
+            PPC_STORE_U32(engine + 1216, std::bit_cast<uint32_t>(scale));
+            std::fprintf(stderr, "[ModelLOD] distance %ux (scale %g)\n", multiplier, double(scale));
+        }
     }
     if (lodOffset) {
         const float previous = std::bit_cast<float>(uint32_t(PPC_LOAD_U32(engine + 92)));

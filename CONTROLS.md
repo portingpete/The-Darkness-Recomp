@@ -184,6 +184,12 @@ large open views at the cost of distant objects disappearing; characters, pickup
 and moving engine paths are always drawn. It is saved as `DrawDistance` in
 `[Display]`; `--draw-distance N` overrides it for one run.
 
+**Model detail** on Windows. To keep detailed meshes visible farther away, run
+`Launch.cmd play --model-lod-distance 2`. Try `4` to extend the range further.
+The default is `1` (Original). The setting lasts one session and affects models with
+distance-based mesh changes, including props. Higher settings can increase GPU
+work. Objects still disappear at the same draw distance.
+
 All play modes use saved settings. Direct-launch options `--fov 100`, `--fps 120`,
 `--render-height 720`, `--fullscreen` / `--windowed`, and `--vsync` / `--no-vsync`
 override their saved values for that run. `--fov 0` selects Original. Editing a

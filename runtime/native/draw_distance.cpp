@@ -10,6 +10,9 @@
 namespace DarkRecomp::Native {
 namespace {
 std::atomic<unsigned> configuredDrawDistance{0};
+std::atomic<unsigned> configuredModelLodDistance{1};
+
+constexpr bool validModelLodDistance(unsigned n) noexcept { return n == 1 || n == 2 || n == 4; }
 }
 
 unsigned drawDistanceSetting() noexcept { return configuredDrawDistance.load(std::memory_order_relaxed); }
@@ -17,6 +20,25 @@ unsigned drawDistanceSetting() noexcept { return configuredDrawDistance.load(std
 bool setDrawDistanceSetting(unsigned units) noexcept {
     if (!validDrawDistance(units)) return false;
     configuredDrawDistance.store(units, std::memory_order_relaxed);
+    return true;
+}
+
+bool setModelLodDistance(unsigned multiplier) noexcept {
+    if (!validModelLodDistance(multiplier)) return false;
+    configuredModelLodDistance.store(multiplier, std::memory_order_relaxed);
+    return true;
+}
+
+unsigned modelLodDistance() noexcept {
+    return configuredModelLodDistance.load(std::memory_order_relaxed);
+}
+
+bool extendModelLodScale(float& scale, unsigned multiplier) noexcept {
+    if (multiplier == 1 || !validModelLodDistance(multiplier) || !std::isfinite(scale) || scale <= 0)
+        return false;
+    const float adjusted = scale / float(multiplier);
+    if (adjusted <= 0) return false;
+    scale = adjusted;
     return true;
 }
 

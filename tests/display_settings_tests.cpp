@@ -491,6 +491,27 @@ int main() {
               "draw distance setting validates");
         setDrawDistanceSetting(0);
         {
+            check(modelLodDistance() == 1, "model detail must default to original");
+            float scale = 0.75f;
+            check(!extendModelLodScale(scale, modelLodDistance()) && scale == 0.75f,
+                  "default model detail must preserve the authored scale");
+            check(setModelLodDistance(2) && !setModelLodDistance(3) && modelLodDistance() == 2,
+                  "only supported model detail distances can be selected");
+            check(extendModelLodScale(scale, modelLodDistance()), "cannot adjust a non-default scale");
+            // With an authored scale of 0.75, a threshold of 150 normally
+            // selects a simpler mesh at 200 units. Equality changes detail.
+            check(399.f * scale < 150.f && 400.f * scale == 150.f,
+                  "model detail transition moved from 200 to 400 units");
+            scale = 1.f;
+            check(extendModelLodScale(scale, 4) && scale == 0.25f, "fourfold model detail distance");
+            check(!extendModelLodScale(scale, 0) && !extendModelLodScale(scale, 3) && scale == 0.25f,
+                  "invalid model detail distances must leave scale alone");
+            for (float invalid : {0.f, -1.f, std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN()})
+                check(!extendModelLodScale(invalid, 2), "invalid or disabled model detail scale changed");
+            check(drawDistanceSetting() == 0 && setModelLodDistance(1), "model detail must not enable culling");
+        }
+        {
             // Unlimited generic/object ranges become the configured distance.
             uint32_t flags = 0x40000000u; float generic = 0, object = 0;
             applyDrawDistance(flags, generic, object, 1000);
