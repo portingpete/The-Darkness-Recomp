@@ -2724,9 +2724,14 @@ PPC_FUNC(__imp__KeLeaveCriticalRegion) { StallProfiler::Scope stallProfile(Stall
 PPC_FUNC(__imp__KiApcNormalRoutineNop) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__VdIsHSIOTrainingSucceeded) {
     StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr));
-    // The guest tests a BOOL here. Zero latches a GPU hang at startup.
-    // The native backend has no physical Xenon link to train.
-    ctx.r3.u64 = 1;
+    // The native renderer does not service the console GPU ring buffer.
+    // Reporting a trained link stalls the title before its first rendered frame.
+    ctx.r3.u64 = 0;
+    static std::once_flag notice;
+    std::call_once(notice, [] {
+        std::fputs("[NativeVideo] The guest's initial HSIO and frame-zero hang reports refer to the "
+                   "console GPU. Rendering uses the native backend.\n", stderr);
+    });
 }
 PPC_FUNC(__imp__VdRetrainEDRAM) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__VdRetrainEDRAMWorker) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
