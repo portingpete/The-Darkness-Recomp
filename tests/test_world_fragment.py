@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 from compile_world_fragment import (ASSETS, VARIANTS, METAL_PRECISION_FIXTURES, compile_source,
                                     compile_fixed, compile_template, select_template,
-                                    metal_precision_fixture_header)
+                                    fragment_asset, metal_precision_fixture_header)
 
 
 class WorldFragmentTests(unittest.TestCase):
@@ -344,7 +344,8 @@ END''')
         includes = {Path(name).name: (ROOT / 'Darkness' / name).read_text(encoding='latin-1')
                     for name in ASSETS if name.endswith('.fph')}
         for name, variants in VARIANTS.items():
-            source = (directory / (name + '.fp')).read_text(encoding='latin-1')
+            path = fragment_asset(ROOT / 'Darkness', f'System/Gl/ARB_fragment_program/{name}.fp')
+            source = path.read_text(encoding='latin-1')
             for flags in variants:
                 if (name == 'XREngine_CCFuser' and flags == 2 or
                         name == 'XREngine_Final5' and flags & 4 or
@@ -419,7 +420,7 @@ END''')
 
     def test_original_programs_and_texture_dimensions(self):
         for name, expected in ASSETS.items():
-            self.assertEqual(hashlib.sha256((ROOT / 'Darkness' / name).read_bytes()).hexdigest(), expected)
+            self.assertEqual(hashlib.sha256(fragment_asset(ROOT / 'Darkness', name).read_bytes()).hexdigest(), expected)
         directory = ROOT / 'Darkness/System/Gl/ARB_fragment_program'
         for name, count, textures in [('XRShader_FP20_NDSP', 37, {0: '2D', 1: '2D', 2: '2D', 4: 'CUBE'}),
                                       ('XRShader_FP20_NDS', 35, {0: '2D', 1: '2D', 2: '2D'}),
@@ -616,6 +617,21 @@ END''')
             with self.subTest(tail=tail), self.assertRaises(ValueError):
                 compile_source(prefix + tail)
 
+    def test_genenv2_disc_spelling_preserves_shader_identity(self):
+        name = 'System/Gl/ARB_fragment_program/VBOp_GenEnv2.fp'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            logical = root / name
+            logical.parent.mkdir(parents=True)
+            disc = logical.with_name('VBOp_Genenv2.fp')
+            disc.write_bytes(b'disc')
+            self.assertEqual(fragment_asset(root, name).read_bytes(), b'disc')
+            if not logical.exists():  # Case-sensitive volume
+                logical.write_bytes(b'exact')
+                self.assertEqual(fragment_asset(root, name).read_bytes(), b'exact')
+            self.assertIn(name, ASSETS)
+            self.assertIn('VBOp_GenEnv2', VARIANTS)
+
     def test_changed_asset_rejected_before_output(self):
         with tempfile.TemporaryDirectory() as directory:
             game = Path(directory) / 'game'
@@ -623,7 +639,7 @@ END''')
             for name in ASSETS:
                 path = game / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes((ROOT / 'Darkness' / name).read_bytes())
+                path.write_bytes(fragment_asset(ROOT / 'Darkness', name).read_bytes())
             changed = game / next(iter(ASSETS))
             changed.write_bytes(changed.read_bytes() + b'\n# altered\n')
             result = subprocess.run([sys.executable, str(ROOT / 'tools/compile_world_fragment.py'),
