@@ -2722,7 +2722,17 @@ PPC_FUNC(__imp__VdEnableDisableClockGating) { StallProfiler::Scope stallProfile(
 PPC_FUNC(__imp__KeEnterCriticalRegion) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__KeLeaveCriticalRegion) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__KiApcNormalRoutineNop) { StallProfiler::Scope stallProfile(StallProfiler::Section::Other, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
-PPC_FUNC(__imp__VdIsHSIOTrainingSucceeded) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
+PPC_FUNC(__imp__VdIsHSIOTrainingSucceeded) {
+    StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr));
+    // The native renderer does not service the console GPU ring buffer.
+    // Reporting a trained link stalls the title before its first rendered frame.
+    ctx.r3.u64 = 0;
+    static std::once_flag notice;
+    std::call_once(notice, [] {
+        std::fputs("[NativeVideo] The guest's initial HSIO and frame-zero hang reports refer to the "
+                   "console GPU. Rendering uses the native backend.\n", stderr);
+    });
+}
 PPC_FUNC(__imp__VdRetrainEDRAM) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__VdRetrainEDRAMWorker) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
 PPC_FUNC(__imp__VdQueryVideoFlags) { StallProfiler::Scope stallProfile(StallProfiler::Section::Rendering, __func__, ctx.lastFunction, uint32_t(ctx.lr)); ctx.r3.u64 = 0; }
