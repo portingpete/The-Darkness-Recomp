@@ -301,6 +301,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_diagnostics_are_a_separate_launcher_only_package(self):
         path = release.package_diagnostics(self.root, self.root / 'out', 'v0.1.1', 'abc123')
+        self.assertEqual(path.name, 'The-Darkness-Recomp-v0.1.1-windows-x64-debug-launchers.zip')
         with zipfile.ZipFile(path) as bundle:
             self.assertEqual(set(bundle.namelist()),
                              {*release.DIAGNOSTIC_LAUNCHERS, 'DIAGNOSTICS_README.txt', 'DIAGNOSTICS.json'})
@@ -315,7 +316,8 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(manifest['commit'], 'abc123')
             for name, expected in manifest['sha256'].items():
                 self.assertEqual(hashlib.sha256(bundle.read(name)).hexdigest(), expected)
-        self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), path.with_suffix('.zip.sha256').read_text())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.assertEqual(path.with_suffix('.zip.sha256').read_text().strip(), f'{digest}  {path.name}')
 
     def test_missing_diagnostic_launcher_is_rejected(self):
         for name in release.DIAGNOSTIC_LAUNCHERS:
