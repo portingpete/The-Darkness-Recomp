@@ -1,0 +1,24 @@
+# Stock level selector for scouting only. Ordinary controls after spawn.
+wait world
+wait 2500
+dev open
+wait menu
+dev mission NY1_Chinatown:ny1+layer1
+dev open
+wait player
+wait 3000
+dev close
+wait 2500
+87 4000
+87 3000
+68 1600
+87 800
+wait 700
+capture
+# phase start street-first
+wait 250
+wait 5000
+# phase end street-first
+wait 250
+capture
+quit

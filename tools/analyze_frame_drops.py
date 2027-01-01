@@ -6,6 +6,7 @@ prints which stage, thread or resource made each slow frame late:
 
     python tools/analyze_frame_drops.py build_native/run/frame-drops-1234-5678
     python tools/analyze_frame_drops.py path/to/frames.csv --log path/to/game.log
+    python tools/analyze_frame_drops.py path/to/runtime.log
 
 Standard library only. Times are host wall-clock milliseconds.
 """
@@ -16,6 +17,7 @@ from bisect import bisect_left, bisect_right
 import csv
 import re
 import statistics
+from math import inf
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -26,7 +28,7 @@ from pathlib import Path
 NUMERIC_INT = {"frame", "target_fps", "vsync", "world", "loops", "present_not_ok", "markers", "report",
                "page_faults", "engine_frame", "engine_parts", "engine_commands", "engine_world_draws",
                "io_reads", "draws", "image_uploads", "geometry_uploads", "surface_creates", "new_vs",
-               "vs_compiles", "upload_deferred", "stall_serial"}
+               "vs_compiles", "upload_deferred", "stall_serial", "preload_uploads"}
 
 
 def read_timeline(path: Path) -> tuple[dict[str, str], list[dict[str, float]]]:
@@ -160,6 +162,15 @@ class Verdict:
     detail: str
 
 
+def shader_work(row: dict[str, float]) -> str:
+    created = int(value(row, "new_vs"))
+    compiled = int(value(row, "vs_compiles"))
+    if "vs_create_ms" not in row or "vs_compile_ms" not in row:
+        return f"{created} vertex shaders created, {compiled} compiled (duration unavailable)"
+    return (f"{created} vertex shaders created in {value(row, 'vs_create_ms'):.1f} ms, "
+            f"including {compiled} compiled in {value(row, 'vs_compile_ms'):.1f} ms")
+
+
 def classify(row: dict[str, float], budget: float) -> Verdict:
     stages = {
         "engine": value(row, "take_ms"),
@@ -170,7 +181,9 @@ def classify(row: dict[str, float], budget: float) -> Verdict:
         "messages": value(row, "pump_ms"),
     }
     stage = max(stages, key=stages.get)
-    gpu = value(row, "gpu_ms")
+    # Older captures can omit a timer. A missing idle gap is not a
+    # measured zero, and a missing CPU time cannot prove a blocked thread.
+    gpu = row.get("gpu_ms", -1)
     # The engine and display threads overlap. When the engine frame alone is
     # about as long as the frame interval and longer than the display thread's
     # own work, the engine sets the pace even if the display thread spent most
@@ -199,41 +212,59 @@ def classify(row: dict[str, float], budget: float) -> Verdict:
         return Verdict(stage, "engine: frame late", f"display waited {stages['engine']:.1f} ms for the engine")
     if stage == "render":
         render = stages["render"]
-        uploads = (value(row, "image_ms") + value(row, "geometry_ms") + value(row, "surface_ms") +
+        # A row spans two accepted Presents. Preloads ran in the preceding
+        # tail. For older CSVs only charge time that cannot fit in that tail.
+        if "preload_ms" in row:
+            images = max(0.0, value(row, "image_ms") - value(row, "preload_ms"))
+            count = max(0, int(value(row, "image_uploads") - value(row, "preload_uploads")))
+            kib = max(0.0, value(row, "image_kib") - value(row, "preload_kib"))
+            image_detail = f"{count}/{kib:.0f} KiB {images:.1f} ms"
+        else:
+            images = max(0.0, value(row, "image_ms") - stages["tail"])
+            image_detail = f">={images:.1f} ms (preloads unmeasured)"
+        uploads = (images + value(row, "geometry_ms") + value(row, "surface_ms") +
                    value(row, "decode_ms") + value(row, "transient_ms"))
-        if value(row, "vs_compiles") > 0:
-            return Verdict(stage, "render: shader compile", f"{int(value(row, 'vs_compiles'))} vertex shader compile(s) "
-                           f"(cache miss) in a {render:.1f} ms render")
-        if value(row, "new_vs") > 0:
-            return Verdict(stage, "render: shader creation", f"{int(value(row, 'new_vs'))} new vertex shader(s) loaded from cache")
+        # Creation includes cache lookup, compilation and driver work. A
+        # cache miss alone says nothing about a hitch's duration.
+        create = value(row, "vs_create_ms")
+        compile_ms = value(row, "vs_compile_ms")
+        if create >= 0.4 * render and create > uploads:
+            cause = "creation"
+            if compile_ms >= 0.4 * render and compile_ms >= create - compile_ms and compile_ms > uploads:
+                cause = "compile"
+            return Verdict(stage, f"render: shader {cause}", shader_work(row))
         if uploads >= 0.4 * render:
             return Verdict(stage, "render: resource uploads",
-                           f"{uploads:.1f} of {render:.1f} ms uploading: images {int(value(row, 'image_uploads'))}/"
-                           f"{value(row, 'image_kib'):.0f} KiB {value(row, 'image_ms'):.1f} ms, geometry "
+                           f"{uploads:.1f} of {render:.1f} ms uploading: images {image_detail}, geometry "
                            f"{int(value(row, 'geometry_uploads'))}/{value(row, 'geometry_kib'):.0f} KiB "
-                           f"{value(row, 'geometry_ms'):.1f} ms, decode {value(row, 'decode_ms'):.1f} ms, surfaces "
+                           f"{value(row, 'geometry_ms'):.1f} ms, transient {value(row, 'transient_ms'):.1f} ms, "
+                           f"decode {value(row, 'decode_ms'):.1f} ms, surfaces "
                            f"{int(value(row, 'surface_creates'))} {value(row, 'surface_ms'):.1f} ms")
-        cpu = value(row, "display_cpu_ms")
+        cpu = row.get("display_cpu_ms", -1)
         busy = render + value(row, "pump_ms") + value(row, "tail_ms")
         if cpu >= 0 and busy > 16 and cpu < 0.5 * busy:
             return Verdict(stage, "render: thread stalled", f"render took {render:.1f} ms but the display thread used "
                            f"{cpu:.1f} ms CPU (blocked in driver or descheduled)")
-        if gpu >= 0 and value(row, "gpu_idle_before_ms") >= 0 and value(row, "gpu_idle_before_ms") < 0.5 and gpu >= budget:
+        if gpu >= budget and 0 <= row.get("gpu_idle_before_ms", -1) < 0.5:
             return Verdict(stage, "gpu-bound", f"GPU span {gpu:.1f} ms with no idle gap; render calls blocked on the GPU")
+        if cpu < 0:
+            return Verdict(stage, "render: cause unknown",
+                           f"render took {render:.1f} ms with no display-thread CPU measurement")
         return Verdict(stage, "render: submission CPU", f"{render:.1f} ms submitting {int(value(row, 'draws'))} draws")
     if stage == "present":
         if gpu >= 0.8 * budget:
             return Verdict(stage, "gpu-bound", f"Present blocked {stages['present']:.1f} ms; GPU span {gpu:.1f} ms")
         if value(row, "vsync"):
             return Verdict(stage, "present: vsync", f"Present waited {stages['present']:.1f} ms for vertical blank")
-        return Verdict(stage, "present: blocked", f"Present blocked {stages['present']:.1f} ms with GPU span "
-                       f"{gpu:.1f} ms (driver/compositor queue)")
+        detail = f"GPU span {gpu:.1f} ms" if gpu >= 0 else "GPU timing unavailable"
+        return Verdict(stage, "present: blocked", f"Present blocked {stages['present']:.1f} ms ({detail})")
     if stage == "tail":
+        preload = value(row, "preload_ms")
+        if preload >= 0.4 * stages["tail"]:
+            return Verdict(stage, "host: texture preload", f"{int(value(row, 'preload_uploads'))} preloads "
+                           f"took {preload:.1f} of {stages['tail']:.1f} ms after Present")
         if value(row, "report"):
-            return Verdict(stage, "host: 5 s report", f"{stages['tail']:.1f} ms after Present in the periodic log report")
-        if value(row, "image_uploads") > 0:
-            return Verdict(stage, "host: texture preload", f"{stages['tail']:.1f} ms after Present; "
-                           f"{int(value(row, 'image_uploads'))} image upload(s) {value(row, 'image_ms'):.1f} ms")
+            return Verdict(stage, "host: 5 s report", f"{stages['tail']:.1f} ms after Present including the periodic log report")
         return Verdict(stage, "host: post-present work", f"{stages['tail']:.1f} ms between Present and the next loop")
     if stage == "pacer":
         return Verdict(stage, "frame limiter", f"frame limiter slept {stages['pacer']:.1f} ms (timer wake-up late)")
@@ -332,6 +363,90 @@ def marker_report(rows: list[dict[str, float]], logged: list[float]) -> list[str
     return lines
 
 
+def cadence_report(rows: list[dict[str, float]], top: int) -> list[str]:
+    """Find uneven engine publication when the display stays near the cap."""
+    fields = ("t_ms", "interval_ms", "engine_boundary_ms", "engine_latency_ms", "engine_wall_ms")
+    previous = None
+    run = checked = early = late = ready_checked = 0
+    examples = []
+    ready_examples = []
+    previous_ready = None
+    for row in rows:
+        fps = row.get("target_fps", 0)
+        if (fps <= 0 or row.get("world") != 1 or row.get("present_not_ok") != 0
+                or row.get("frame", -1) < 0 or row.get("engine_frame", -1) < 0
+                or row.get("engine_parts", 0) < 1 or row.get("vsync") not in (0, 1)
+                or not all(0 <= row.get(k, -1) < inf for k in fields)):
+            previous, run = None, 0
+            continue
+        period = 1000 / fps
+        # The CSV stores milliseconds to three decimal places. Both the
+        # boundary and the end of Present use the same steady clock.
+        if (abs(row["interval_ms"] - period) > period * .2
+                or abs(row["t_ms"] - row["engine_boundary_ms"] - row["engine_latency_ms"]) > .05):
+            previous, run = None, 0
+            continue
+        before, previous = previous, row
+        if (before is None or row["frame"] != before["frame"] + 1
+                or row["engine_frame"] != before["engine_frame"] + 1
+                or fps != before["target_fps"] or row["vsync"] != before["vsync"]
+                or abs(row["t_ms"] - before["t_ms"] - row["interval_ms"]) > .05
+                or row["engine_boundary_ms"] <= before["engine_boundary_ms"]
+                or abs(row["engine_boundary_ms"] - before["engine_boundary_ms"] - row["engine_wall_ms"]) > .05):
+            run = 1
+            previous_ready = None
+            continue
+        # The final publication can wait for the consumer. Its entry time
+        # isolates the cadence before that wait, including earlier batches.
+        start, end = previous_ready, row.get("engine_ready_ms", -1)
+        previous_ready = end if before["engine_boundary_ms"] <= end <= row["engine_boundary_ms"] else None
+        run += 1
+        if run < 6:
+            continue
+        checked += 1
+        if start is not None and previous_ready is not None and end > start:
+            ready_checked += 1
+            gap = end - start
+            if abs(gap - period) > period * .5:
+                ready_examples.append((gap - period, gap, row))
+        change = row["engine_latency_ms"] - before["engine_latency_ms"]
+        if abs(change) <= period * .5:
+            continue
+        if change > 0:
+            early += 1
+        else:
+            late += 1
+        examples.append((change, before, row))
+
+    if not checked:
+        return []
+    unit = "interval" if checked == 1 else "intervals"
+    lines = ["", "ENGINE TIMING DURING STEADY PRESENTATION",
+             f"Of {checked} {unit} near the frame cap, {early + late} showed a change of over half a frame "
+             "in the delay from engine publication to Present.",
+             f"The engine ran ahead in {early} and fell behind in {late}."]
+    for change, before, row in sorted(examples, key=lambda item: -abs(item[0]))[:max(0, top)]:
+        parts = f"{before['engine_parts']} to {row['engine_parts']} batches"
+        if before["engine_parts"] == row["engine_parts"]:
+            parts = f"both frames used {row['engine_parts']} " + ("batch" if row["engine_parts"] == 1 else "batches")
+        lines.append(f"  Frame {row['frame']} at {row['t_ms'] / 1000:.3f} s "
+                     f"had {row['interval_ms']:.2f} ms between Presents and {row['engine_wall_ms']:.2f} ms "
+                     f"between engine frames. Delay to Present changed by {change:+.2f} ms "
+                     f"({parts}).")
+    if ready_checked:
+        unit = "interval" if ready_checked == 1 else "intervals"
+        lines.append(f"Before final publication, {len(ready_examples)} of {ready_checked} {unit} between "
+                     "final batches differed from the target by over half a frame.")
+        for _, gap, row in sorted(ready_examples, key=lambda item: -abs(item[0]))[:max(0, top)]:
+            handoff = row["engine_boundary_ms"] - row["engine_ready_ms"]
+            lines.append(f"  Frame {row['frame']} had {gap:.2f} ms between final batches becoming ready "
+                         f"and took {handoff:.2f} ms to publish its final batch.")
+    if examples or ready_examples:
+        lines.append("These timings do not measure camera motion. If turns skip, compare Buffered and Paced "
+                     "on the same route with the same settings.")
+    return lines
+
+
 def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, top: int) -> str:
     out: list[str] = []
     say = out.append
@@ -352,16 +467,29 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
         f"{'uncapped' if not target else f'{target} FPS'}, vsync={'on' if targets and any(value(r, 'vsync') for r in rows) else 'off'}.")
     if log.display:
         say(log.display)
-    gpu_values = sorted(value(r, "gpu_ms") for r in population if value(r, "gpu_ms") >= 0)
-    say(f"Frame time (gameplay): median {median:.2f} ms ({1000 / median if median else 0:.1f} FPS), "
+    if meta.get("frame_queue") in ("paced", "buffered"):
+        say(f"Frame queue set to {meta['frame_queue'].capitalize()}.")
+    gpu_values = sorted(r["gpu_ms"] for r in population if r.get("gpu_ms", -1) >= 0)
+    scope = "gameplay" if world else "all frames, no gameplay marked"
+    say(f"Frame time ({scope}): median {median:.2f} ms ({1000 / median if median else 0:.1f} FPS), "
         f"p95 {percentile(intervals, .95):.2f}, p99 {percentile(intervals, .99):.2f}, max {intervals[-1]:.2f} ms.")
     if gpu_values:
         say(f"GPU span per frame: median {statistics.median(gpu_values):.2f} ms, p95 {percentile(gpu_values, .95):.2f} ms "
             f"(budget {typical_budget:.2f} ms).")
-    cpu_values = [value(r, "engine_cpu_ms") for r in population if value(r, "engine_cpu_ms") >= 0]
+    cpu_values = [r["engine_cpu_ms"] for r in population if r.get("engine_cpu_ms", -1) >= 0]
     wall_values = [value(r, "engine_wall_ms") for r in population if value(r, "engine_wall_ms") > 0]
     if cpu_values and wall_values:
         say(f"Engine frame: median wall {statistics.median(wall_values):.2f} ms, CPU {statistics.median(cpu_values):.2f} ms.")
+    if all("image_uploads" in r for r in population):
+        # image_uploads includes speculative work after the preceding Present.
+        # A count is useful even when the display waited for the producer.
+        uploaded = sum(int(r["image_uploads"]) for r in population)
+        affected = sum(r["image_uploads"] > 0 for r in population)
+        split = "preload split unavailable"
+        if all("preload_uploads" in r and 0 <= r["preload_uploads"] <= r["image_uploads"] for r in population):
+            preloads = sum(int(r["preload_uploads"]) for r in population)
+            split = f"{uploaded - preloads} on demand, {preloads} preloaded"
+        say(f"Image uploads in {affected} of {len(population)} frames, {uploaded} total ({split}).")
     say("")
 
     slow = []
@@ -373,7 +501,8 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
     say(f"Slow frames: {len(slow)} of {len(population)} ({100.0 * len(slow) / len(population):.2f}%), "
         f"{excess_total:.0f} ms lost beyond budget. Threshold at the most common setting: {slow_threshold(typical_budget):.1f} ms.")
     if not slow:
-        say("No gameplay frame exceeded the slow-frame threshold.")
+        say("No gameplay frame exceeded the slow-frame threshold." if world else
+            "No recorded frame exceeded the slow-frame threshold.")
     else:
         by_cause: dict[str, list[tuple[dict[str, float], float]]] = defaultdict(list)
         for row, budget, verdict in slow:
@@ -426,9 +555,11 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
             say(f"- t={value(row, 't_ms') / 1000:8.3f} s  frame {int(value(row, 'frame'))}  "
                 f"{value(row, 'interval_ms'):.1f} ms  -> {verdict.cause}")
             say(f"    {verdict.detail}")
+            gpu = row.get("gpu_ms", -1)
+            gpu_text = f"{gpu:.1f}" if gpu >= 0 else "unavailable"
             say(f"    stages: engine-wait {value(row, 'take_ms'):.1f}  render {value(row, 'render_ms'):.1f}  "
                 f"post {value(row, 'post_ms'):.1f}  pacer {value(row, 'pacer_ms'):.1f}  present {value(row, 'present_ms'):.1f}  "
-                f"tail {value(row, 'tail_ms'):.1f}  msgs {value(row, 'pump_ms'):.1f}  gpu {value(row, 'gpu_ms'):.1f}  "
+                f"tail {value(row, 'tail_ms'):.1f}  msgs {value(row, 'pump_ms'):.1f}  gpu {gpu_text}  "
                 f"loops {int(value(row, 'loops'))}")
             extra = []
             if value(row, "page_faults") > 5000:
@@ -440,6 +571,12 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
                 extra.append(f"process CPU {value(row, 'process_cpu_ms') / value(row, 'interval_ms'):.1f} cores")
             if value(row, "upload_deferred"):
                 extra.append(f"{int(value(row, 'upload_deferred'))} uploads deferred by budget")
+            if (value(row, "new_vs") or value(row, "vs_compiles")) and not verdict.cause.startswith("render: shader "):
+                extra.append(shader_work(row))
+            if value(row, "preload_uploads") and verdict.cause != "host: texture preload":
+                extra.append(f"{int(value(row, 'preload_uploads'))} preloads took {value(row, 'preload_ms'):.1f} ms after Present")
+            if "preload_ms" not in row and value(row, "image_uploads") and value(row, "tail_ms"):
+                extra.append(f"{value(row, 'image_ms'):.1f} ms of image uploads including any preloads")
             if extra:
                 say("    also: " + "; ".join(extra))
             stall = display_stall(log, int(value(row, "stall_serial")))
@@ -472,6 +609,7 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
             for (stream, function), ms in sorted(totals.items(), key=lambda item: -item[1])[:15]:
                 say(f"  {ms:9.1f}  {stream:<8} {function}")
 
+    out.extend(cadence_report(rows, top))
     out.extend(marker_report(rows, log.markers))
 
     notes = []
@@ -500,12 +638,66 @@ def analyze(meta: dict[str, str], rows: list[dict[str, float]], log: LogData, to
     return "\n".join(out) + "\n"
 
 
+def hitch_report(path: Path, top: int) -> str:
+    """Summarize sampled outliers without inferring FPS or CPU use from gaps."""
+    stages = {"pumpSum": "messages", "takeSum": "engine wait", "renderSum": "render",
+              "postSum": "post", "pacerSum": "pacer", "presentSum": "Present", "tailSum": "tail"}
+    times = {"imageMs", "preloadMs", "geometryMs", "surfaceMs", "transientMs",
+             "decodeMs", "vsCreateMs", "vsCompileMs"}
+    # Only the most recent outlier can receive its display-thread companion.
+    # Serial numbers restart on a new launch, even within a concatenated log.
+    frames = []
+    pending = None
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if "[FrameHitchTrace]" in line:
+                pending = None
+            if "[FrameOutlier]" not in line and "[FrameRenderWork]" not in line:
+                continue
+            fields = {k: float(v) for k, v in re.findall(r"\b(\w+)=(\d{1,16}(?:\.\d+)?)(?=\s|$)", line)}
+            if "[FrameOutlier]" in line:
+                pending = None
+                if not (stages.keys() <= fields.keys() and {"serial", "intervalMs", "elapsedMs"} <= fields.keys()):
+                    continue
+                pending = fields
+                frames.append(fields)
+            else:
+                if pending and fields.get("serial") == pending["serial"] and times <= fields.keys():
+                    pending.update({k: fields[k] for k in times})
+                pending = None
+    if not frames:
+        return ""
+    lines = [f"{len(frames)} logged frame outliers. Stage totals are elapsed ms.",
+             "The log samples slow intervals only. Use a frame timeline to measure FPS or frame pacing."]
+    for row in sorted(frames, key=lambda r: -r["intervalMs"])[:max(0, top)]:
+        longest = max(stages, key=row.get)
+        lines.append(f"frame {int(row['serial'])} at {row['elapsedMs'] / 1000:.3f} s, "
+                     f"{row['intervalMs']:.3f} ms, largest stage {stages[longest]} {row[longest]:.3f} ms")
+        if "vsCreateMs" not in row:
+            lines.append("  Render work unavailable for this interval.")
+            continue
+        demand = max(0.0, row["imageMs"] - row["preloadMs"])
+        lines.append(f"  Demand images {demand:.3f}, post-Present preloads {row['preloadMs']:.3f}, "
+                     f"geometry {row['geometryMs']:.3f}, transient {row['transientMs']:.3f}, "
+                     f"surfaces {row['surfaceMs']:.3f}, decode {row['decodeMs']:.3f}")
+        lines.append(f"  Vertex shader creation {row['vsCreateMs']:.3f} including compilation {row['vsCompileMs']:.3f}")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("path", type=Path, help="frame-drops run folder, or a frames.csv file")
+    parser.add_argument("path", type=Path, help="frame-drops run folder, frames.csv, or a standalone hitch log (.log)")
     parser.add_argument("--log", type=Path, help="game.log (default: beside the CSV)")
     parser.add_argument("--top", type=int, default=15, help="number of worst frames to detail")
     args = parser.parse_args(argv)
+    if args.path.is_file() and args.path.suffix.lower() == ".log":
+        report = hitch_report(args.path, args.top)
+        if not report:
+            print("No complete [FrameOutlier] records found. Use --trace-frame-hitches to record them.",
+                  file=sys.stderr)
+            return 2
+        sys.stdout.write(report)
+        return 0
     csv_path = args.path / "frames.csv" if args.path.is_dir() else args.path
     if not csv_path.is_file():
         print(f"No frame timeline at {csv_path}", file=sys.stderr)

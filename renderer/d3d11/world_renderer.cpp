@@ -1,4 +1,5 @@
 #include "world_renderer.h"
+#include "renderer/engine/scene_work.h"
 #include "stall_profile_d3d11.h"
 #include "world_render_state.h"
 #include "world_darkness_bloom.h"
@@ -25,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <set>
 #include <chrono>
@@ -327,6 +329,26 @@ bool normalIndependentDrawModes(const Native::WorldVertexOptions& o) {
     }
     return true;
 }
+constexpr unsigned kShaderBatchSize=4;
+// The worker pool joins each small batch before the display thread pumps
+// messages or publishes results. Preserve the compiler's actual error and
+// never use a partially prepared shader after a worker failure.
+template<class Work>
+void prepareShaders(Native::SceneWorkPool& pool,size_t count,Work&& prepare) {
+    std::array<std::exception_ptr,kShaderBatchSize> failures{};
+    if(count>failures.size())throw std::logic_error("Oversized shader batch");
+    const bool ready=pool.run(count,1,[&](size_t first,size_t end) {
+        for(size_t i=first;i<end;++i) {
+            try {prepare(i);}
+            catch(...) {failures[i]=std::current_exception();return false;}
+        }
+        return true;
+    });
+    if(!ready) {
+        for(const auto& failure:failures)if(failure)std::rethrow_exception(failure);
+        throw std::runtime_error("World shader preparation failed");
+    }
+}
 // Views are used only for lookup; every inserted key owns all of its bytes.
 template<class Cache> typename Cache::mapped_type& cacheEntry(Cache& cache,std::string_view key) {
     if(auto found=cache.find(key);found!=cache.end())return found->second;
@@ -459,11 +481,11 @@ float4 depthMain(VertexInput input) : SV_Position {
             entry,"vs_5_0",flags,0,&code_,&errors);
         if (FAILED(hr)) throw std::runtime_error(errors?std::string(static_cast<const char*>(errors->GetBufferPointer()),errors->GetBufferSize()):"World vertex compilation failed");
         compiled_=true;
-        const double compileMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-compileStart).count();
+        compileMs_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-compileStart).count();
         static std::atomic<unsigned> slowCompiles{};
-        if(compileMs>8.0 && slowCompiles.fetch_add(1,std::memory_order_relaxed)<16)
+        if(compileMs_>8.0 && slowCompiles.fetch_add(1,std::memory_order_relaxed)<16)
             std::fprintf(stderr,"[RenderShaderCompile] worldVS miss key=%016llX ms=%.1f weights=%u\n",
-                cacheKey.value_or(0),compileMs,o.weights);
+                cacheKey.value_or(0),compileMs_,o.weights);
         check(device->CreateVertexShader(code_->GetBufferPointer(),code_->GetBufferSize(),nullptr,&shader_),"world VS");
         if(cacheKey)cache.save(*cacheKey,code_.Get());
     }
@@ -737,6 +759,21 @@ bool WorldVertexShaderD3D11::bind(ID3D11DeviceContext* context,const Native::Wor
     return true;
 }
 namespace {
+// A UNORM8 fetch can return either byte / 255 or byte * float(1/255).
+// Compare both representations as the same code without rounding computed
+// alpha, altering the output color, or clamping a 16-bit guest reference.
+constexpr char alphaTestSource[]=R"(
+bool passesAlphaTest(float alpha,uint comparison,float reference) {
+    if(reference<1.0 && alpha==round(reference*255.0)*(1.0/255.0))alpha=reference;
+    return comparison==8 ||
+        (comparison==2 && alpha<reference) ||
+        (comparison==3 && alpha==reference) ||
+        (comparison==4 && alpha<=reference) ||
+        (comparison==5 && alpha>reference) ||
+        (comparison==6 && alpha!=reference) ||
+        (comparison==7 && alpha>=reference);
+}
+)";
 // Screen-space depth fog (renderer/engine/screen_fog.h). The original fog
 // draws test depth EQUAL, so only a pixel still holding its prepass depth is
 // eligible; the original stencil test and increment stay in the output merger.
@@ -777,14 +814,7 @@ float4 pixelMain(float4 position : SV_Position) : SV_Target {
     input.tex[1]=float4(dot(fogRows[4],v),dot(fogRows[5],v),dot(fogRows[6],v),dot(fogRows[7],v))/w;
     float4 color=originalPixelMain(input);
     if(fogControl.y!=0)return float4(0,0,color.a,1);
-    bool alphaPasses=alphaFunction==8 ||
-        (alphaFunction==2 && color.a<alphaReference) ||
-        (alphaFunction==3 && color.a==alphaReference) ||
-        (alphaFunction==4 && color.a<=alphaReference) ||
-        (alphaFunction==5 && color.a>alphaReference) ||
-        (alphaFunction==6 && color.a!=alphaReference) ||
-        (alphaFunction==7 && color.a>=alphaReference);
-    if(!alphaPasses)discard;
+    if(!passesAlphaTest(color.a,alphaFunction,alphaReference))discard;
     return color;
 }
 )";
@@ -793,7 +823,7 @@ namespace {
 std::string screenFogShaderSource(const char* original,bool multisample) {
     std::string source=multisample?"#define SCREEN_FOG_MULTISAMPLE 1\n":"#define SCREEN_FOG_MULTISAMPLE 0\n";
     source+=screenFogSamplePositionSource;
-    source+="#define pixelMain originalPixelMain\n";source+=original;source+=screenFogPixelSource;
+    source+="#define pixelMain originalPixelMain\n";source+=original;source+=alphaTestSource;source+=screenFogPixelSource;
     stripPrecise(source);
     return source;
 }
@@ -843,7 +873,7 @@ GpuPassBucket WorldRendererD3D11::classifyFragment(std::string_view n) noexcept 
     return GpuPassBucket::OtherWorld;
 }
 WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,uint32_t scale,
-                                   const std::function<void()>& startup)
+                                   const std::function<void()>& startup,unsigned shaderWorkers)
     :device_(d),context_(c),scale_(scale),transientBuffers_(d,c),
      constantRing_(d,c,16u*1024u*1024u),
      vbRing_(d,c,D3D11_BIND_VERTEX_BUFFER,8u*1024u*1024u),
@@ -912,18 +942,46 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
     const auto verticesStart=std::chrono::steady_clock::now();
     shaders_.reserve(engineWorldVertexDescriptorKeys.size()*4);
     if (startup) startup();
+    // Each variant owns its shaders, input layout and constant buffers. The
+    // immediate context and shader map stay on the display thread. Limit each
+    // batch to one job per participant so the window stays responsive.
+    DWORD_PTR allowed=0, system=0;
+    const unsigned cores=GetProcessAffinityMask(GetCurrentProcess(),&allowed,&system)?
+        std::popcount(allowed):1u;
+    const bool serial=(d->GetCreationFlags()&D3D11_CREATE_DEVICE_SINGLETHREADED)!=0;
+    Native::SceneWorkPool pool(serial || cores<=2 ? 0u : (std::min)({cores-2,shaderWorkers,kShaderBatchSize-1}));
+    const unsigned batch=pool.workers()+1;
+    std::fprintf(stderr,"[RenderShaderCache] startupWorkers=%u cores=%u singleThreaded=%u\n",
+        pool.workers(),cores,unsigned(serial));
+    const auto variants=materialVerticesEnabled()?6u:4u;
     for(const auto& descriptorKey:engineWorldVertexDescriptorKeys) {
         std::array<uint8_t,80> descriptorBytes{};
         std::copy(descriptorKey.begin(),descriptorKey.end(),descriptorBytes.begin());
         const auto options=Native::worldVertexOptions(Native::decodeEngineVertexDescriptor(descriptorBytes));
-        for(unsigned variant=0;variant<(materialVerticesEnabled()?6u:4u);++variant) {
-            const bool positionOnly=variant==3;
-            const auto key=shaderKey(options,variant);
-            auto& shader=cacheEntry(shaders_,std::string_view(key.data(),key.size()));
-            if(shader)continue;
-            shader=std::make_unique<WorldVertexShaderD3D11>(device_.Get(),options,true,variant<3?variant:0u,positionOnly,materialMask(variant));
-            vertexShaderCompileCount_+=shader->compiled();
-            if (startup) startup();
+        struct VertexJob {
+            unsigned variant;
+            std::unique_ptr<WorldVertexShaderD3D11>* slot;
+            std::unique_ptr<WorldVertexShaderD3D11> shader;
+        };
+        for(unsigned start=0;start<variants;start+=batch) {
+            std::array<VertexJob,kShaderBatchSize> jobs{};
+            unsigned count=0;
+            for(unsigned variant=start;variant<(std::min)(variants,start+batch);++variant) {
+                const auto key=shaderKey(options,variant);
+                auto& slot=cacheEntry(shaders_,std::string_view(key.data(),key.size()));
+                if(!slot)jobs[count++]={variant,&slot,{}};
+            }
+            if(!count)continue;
+            prepareShaders(pool,count,[&](size_t i) {
+                const auto variant=jobs[i].variant;
+                jobs[i].shader=std::make_unique<WorldVertexShaderD3D11>(
+                    d,options,true,variant<3?variant:0u,variant==3,materialMask(variant));
+            });
+            for(unsigned i=0;i<count;++i) {
+                vertexShaderCompileCount_+=jobs[i].shader->compiled();
+                *jobs[i].slot=std::move(jobs[i].shader);
+            }
+            if(startup)startup();
         }
         if (traceStartup && ++startupDescriptors % 32 == 0)
             Native::StartupTrace::mark("world-vertex-prewarm.progress","32-descriptors",true);
@@ -933,12 +991,10 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
         shaders_.size(),uint64_t(shaders_.size())-vertexShaderCompileCount_,vertexShaderCompileCount_,
         millisBetween(verticesStart,std::chrono::steady_clock::now()),ShaderBytecodeCache::compilerIdentity().value_or(0));
     Native::StartupTrace::mark("world-fragment-prewarm.begin");
-    unsigned fragmentCacheHits=0,fragmentCacheMisses=0;
+    std::atomic<unsigned> fragmentCacheHits{0},fragmentCacheMisses{0};
     const auto fragmentsStart=std::chrono::steady_clock::now();
     auto compile=[&](const char* source,const char* name,Ptr<ID3D11PixelShader>& shader,bool trace=true) {
-        // One detail per preparation keeps all existing fragment names inside
-        // the budget. The next begin or batch end proves this call returned;
-        // a missing successor alone does not identify the blocked API.
+        // Preparations may overlap. Only the batch end proves completion.
         if(trace)Native::StartupTrace::mark("world-fragment-prepare.begin",name,true);
         Native::StallProfiler::Scope stallCompile(Native::StallProfiler::Section::Rendering,
                                                  "WorldRendererD3D11 fragment compile");
@@ -961,8 +1017,15 @@ WorldRendererD3D11::WorldRendererD3D11(ID3D11Device* d,ID3D11DeviceContext* c,ui
     const char* detailSetting=std::getenv("DARK_LOW_SURFACE_DETAIL");
     lowSurfaceDetail_=detailSetting && std::string_view(detailSetting)=="1";
     if (lowSurfaceDetail_) std::fputs("[SurfaceDetail] geometric normals, diffuse lighting, four shadow comparisons, linear material filtering\n",stderr);
-    for(const auto& source:worldFragmentSources) {
+    // The compiler and free-threaded D3D device may prepare independent
+    // resources concurrently. Mutable containers and the immediate context
+    // are owned exclusively by the display thread.
+    struct PreparedFragment {
         FragmentProgram program;
+        std::array<Ptr<ID3D11PixelShader>,2> fog;
+    };
+    auto prepareFragment=[&](const auto& source,PreparedFragment& result) {
+        auto& program=result.program;
         // 82247FE8 maps attribute97 through82066AFC and normalizes the
         // 16-bit reference at98 by1/255. Preserve the original fragment,
         // then perform the fixed-function alpha comparison before blending.
@@ -1027,10 +1090,34 @@ float4 blurCopyPixelMain(Fragment input) {
 }
 #define originalPixelMain blurCopyPixelMain
 )";
-        const bool logicalBloom=std::string_view(source.name)=="XRUtil_ShrinkTexture8" ||
-            std::string_view(source.name)=="XREngine_GaussClamped";
+        const bool shrink=programName=="XRUtil_ShrinkTexture8";
+        const bool logicalBloom=shrink || programName=="XREngine_GaussClamped";
+        if(shrink)nativeSource+=R"(
+#define SHRINK_TEXTURE8 1
+float4 preciseShrink8(float2 center) {
+    // Some backends round filtered RGBA8 taps back to eight bits. At 1x
+    // interpolate the four clamped neighbors in float, without allocating a
+    // full-size floating-point copy of the scene.
+    uint w,h;
+    texture0.GetDimensions(w,h);
+    int2 limit=int2(w,h)-1;
+    float4 sum=0;
+    [loop] for(int y=-3;y<=3;y+=2)
+    [loop] for(int x=-3;x<=3;x+=2) {
+        float2 uv=center+float2(x,y)*env[0].xy;
+        float2 p=clamp(uv*float2(w,h)-0.5,0.0,float2(limit));
+        int2 lo=int2(p);
+        int2 hi=min(lo+1,limit);
+        float2 f=frac(p);
+        float4 a=lerp(texture0.Load(int3(lo,0)),texture0.Load(int3(hi.x,lo.y,0)),f.x);
+        float4 b=lerp(texture0.Load(int3(lo.x,hi.y,0)),texture0.Load(int3(hi,0)),f.x);
+        sum+=lerp(a,b,f.y)*sampleScale[0];
+    }
+    return sum*0.0625;
+}
+)";
         if(logicalBloom)nativeSource+=R"(
-cbuffer NativeBloom : register(b4) {float bloomRenderScale;uint bloomSnap;uint bloomClamp;uint bloomPadding;};
+cbuffer NativeBloom : register(b4) {float bloomRenderScale;uint bloomSnap;uint bloomClamp;uint bloomPreciseShrink;};
 float4 bloomPixelMain(Fragment input) {
     // Evaluate the original filter once per guest output texel. Its taps and
     // atlas clamps retain their original pitch even at 1440p and 4K.
@@ -1041,11 +1128,20 @@ float4 bloomPixelMain(Fragment input) {
     }
     // The original center fetch is not covered by the offset-tap clamps.
     if(bloomClamp)input.tex[0].xy=clamp(input.tex[0].xy,env[3].xy,env[4].xy);
+#ifdef SHRINK_TEXTURE8
+    float4 result=0;
+    [branch] if(bloomPreciseShrink)result=preciseShrink8(input.tex[0].xy);
+    else result=originalPixelMain(input);
+    return result;
+#else
     return originalPixelMain(input);
+#endif
 }
 #define originalPixelMain bloomPixelMain
 )";
-        if(std::string_view(source.name)=="XRUtil_RenderSurface" && source.flags==8)nativeSource+=R"(
+        if(programName=="XRUtil_RenderSurface" && source.flags==8) {
+            nativeSource+=alphaTestSource;
+            nativeSource+=R"(
 #undef pixelMain
 cbuffer NativeAlphaTest : register(b2) {uint alphaFunction;float alphaReference;uint eyeFade;float eyeProjection;float4 eyeRay;};
 float4 pixelMain(Fragment input) : SV_Target {
@@ -1068,14 +1164,7 @@ float4 pixelMain(Fragment input) : SV_Target {
         angleGain=lerp(angleGain,1.0,smoothstep(1.5,2.5,nearDistance));
     }
     float4 color=originalPixelMain(input);
-    bool alphaPasses=alphaFunction==8 ||
-        (alphaFunction==2 && color.a<alphaReference) ||
-        (alphaFunction==3 && color.a==alphaReference) ||
-        (alphaFunction==4 && color.a<=alphaReference) ||
-        (alphaFunction==5 && color.a>alphaReference) ||
-        (alphaFunction==6 && color.a!=alphaReference) ||
-        (alphaFunction==7 && color.a>=alphaReference);
-    if(!alphaPasses)discard;
+    if(!passesAlphaTest(color.a,alphaFunction,alphaReference))discard;
     if(eyeFade & 1u) {
         // Fade only the eye's layered light volume within one near-plane
         // distance of the camera. Opaque head pixels and authored alpha stay.
@@ -1085,7 +1174,7 @@ float4 pixelMain(Fragment input) : SV_Target {
     return color;
 }
 )";
-        else {
+        } else {
             std::string opaqueSource=nativeSource+R"(
 #undef pixelMain
 float4 pixelMain(Fragment input) : SV_Target {
@@ -1226,19 +1315,13 @@ float4 pixelMain(Fragment input) : SV_Target {
                 const std::string unitName=std::string(source.name)+".fastunit";
                 compile(unitSource.c_str(),unitName.c_str(),program.fastUnitShader,false);
             }
+            nativeSource+=alphaTestSource;
             nativeSource+=R"(
 #undef pixelMain
 cbuffer NativeAlphaTest : register(b2) {uint alphaFunction;float alphaReference;uint2 alphaPadding;};
 float4 pixelMain(Fragment input) : SV_Target {
     float4 color=originalPixelMain(input);
-    bool alphaPasses=alphaFunction==8 ||
-        (alphaFunction==2 && color.a<alphaReference) ||
-        (alphaFunction==3 && color.a==alphaReference) ||
-        (alphaFunction==4 && color.a<=alphaReference) ||
-        (alphaFunction==5 && color.a>alphaReference) ||
-        (alphaFunction==6 && color.a!=alphaReference) ||
-        (alphaFunction==7 && color.a>=alphaReference);
-    if(!alphaPasses)discard;
+    if(!passesAlphaTest(color.a,alphaFunction,alphaReference))discard;
     return color;
 }
 )";
@@ -1331,21 +1414,34 @@ float4 pixelMain(Fragment input) : SV_Target {
         const auto captureMask=Native::worldFragmentTextureMask(source.name,source.flags);
         if(captureMask!=source.textures || (program.textures&~captureMask))
             throw std::runtime_error("Native capture omits a compiled original texture binding");
-        fragments_.emplace(std::string(source.name)+":"+std::to_string(source.flags),std::move(program));
         if(std::string_view(source.name)=="XREngine_DepthFog" && source.flags<screenFogPixel_.size()) {
             // Screen-space depth fog: the same original fragment, fed from
             // the stored depth instead of interpolated vertex outputs.
             for(unsigned multisample=0;multisample<2;++multisample) {
                 const auto fogSource=screenFogShaderSource(source.source,multisample!=0);
                 compile(fogSource.c_str(),multisample?"XREngine_DepthFog.screen.multisample":"XREngine_DepthFog.screen",
-                    screenFogPixel_[source.flags][multisample],false);
+                    result.fog[multisample],false);
             }
         }
-        if (startup) startup();
+    };
+    for(size_t offset=0;offset<std::size(worldFragmentSources);offset+=batch) {
+        const auto count=(std::min)(size_t(batch),std::size(worldFragmentSources)-offset);
+        std::array<PreparedFragment,kShaderBatchSize> prepared{};
+        prepareShaders(pool,count,[&](size_t i) {
+            prepareFragment(worldFragmentSources[offset+i],prepared[i]);
+        });
+        for(size_t i=0;i<count;++i) {
+            const auto& source=worldFragmentSources[offset+i];
+            auto& result=prepared[i];
+            fragments_.emplace(std::string(source.name)+":"+std::to_string(source.flags),std::move(result.program));
+            if(result.fog[0])screenFogPixel_[source.flags]=std::move(result.fog);
+        }
+        if(startup)startup();
     }
     Native::StartupTrace::mark("world-fragment-prewarm.end");
+    std::fprintf(stderr,"[RenderShaderCache] startupBatches=%llu assisted=%llu\n",pool.batches(),pool.assistedChunks());
     std::fprintf(stderr,"[RenderShaderCache] fragments=%zu hits=%u misses=%u initMs=%.2f compiler=%016llX\n",
-        std::size(worldFragmentSources),fragmentCacheHits,fragmentCacheMisses,
+        std::size(worldFragmentSources),fragmentCacheHits.load(),fragmentCacheMisses.load(),
         millisBetween(fragmentsStart,std::chrono::steady_clock::now()),ShaderBytecodeCache::compilerIdentity().value_or(0));
     constexpr char transferSource[]=R"(
 cbuffer Transfer : register(b0) {float4 area;float4 originScale;};
@@ -1468,6 +1564,8 @@ WorldRendererD3D11::Surface WorldRendererD3D11::resizedSurface(Surface& source,u
        source.height>D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION/scale)
         throw std::invalid_argument("Scaled retained surface exceeds GPU dimensions");
     Surface result;result.width=source.width;result.height=source.height;
+    // The next partial resolve must reuse the migrated allocation.
+    result.format=source.format;result.arraySize=source.arraySize;
     result.texture=resizedTexture(source.texture.Get(),source.width*scale,source.height*scale);
     if(source.view) {
         D3D11_SHADER_RESOURCE_VIEW_DESC desc{};source.view->GetDesc(&desc);
@@ -1601,20 +1699,51 @@ void WorldRendererD3D11::stopTextureMods() noexcept {
         std::fputs("[TextureMods] worker stopped and joined.\n",stderr);
     }
 }
-bool WorldRendererD3D11::preloadImage(const std::shared_ptr<const ColorImage>& source) {
+size_t WorldRendererD3D11::preloadImage(const std::shared_ptr<const ColorImage>& source) {
     Native::StallProfiler::Scope stallRender(Native::StallProfiler::Section::Rendering, "WorldRendererD3D11::preloadImage");
-    if(!source || !source->authoredMips || source->firstMip || !source->valid())return false;
-    return cachedImage(source,true)!=nullptr;
+    if(!source || !source->authoredMips || source->firstMip || !source->worldValid())return 0;
+    const auto* entry = cachedImage(source, true);
+    return entry ? entry->bytes : 0;
 }
 void WorldRendererD3D11::recordFastImageHit(Image& entry) noexcept {
     // Record reuse before an incoming scan can fill the cache. Below the
     // pressure threshold, the first hit per frame is sufficient.
-    if(entry.lastHitFrame!=orphanSweep_ || !entry.used || imageBytes_*4>=imageBudget_*3)
+    if(entry.reuse.last!=orphanSweep_ || !entry.used || imageBytes_*4>=imageBudget_*3)
         entry.hit(++resourceUse_,orphanSweep_);
 }
 ID3D11ShaderResourceView* WorldRendererD3D11::image(const std::shared_ptr<const ColorImage>& source) {
     const auto* entry=cachedImage(source);
     return entry?entry->view.Get():nullptr;
+}
+static HRESULT createWorldTextureView(ID3D11Device* device,ID3D11Texture2D* texture,
+                                      const D3D11_TEXTURE2D_DESC& desc,ID3D11ShaderResourceView** view) noexcept {
+    if(!(desc.MiscFlags&D3D11_RESOURCE_MISC_TEXTURECUBE))
+        return device->CreateShaderResourceView(texture,nullptr,view);
+    // DXVK may infer a 2D array from a six-slice texture. The projected
+    // lighting shaders sample a TextureCube, including all authored levels.
+    D3D11_SHADER_RESOURCE_VIEW_DESC cube{};
+    cube.Format=desc.Format;
+    cube.ViewDimension=D3D11_SRV_DIMENSION_TEXTURECUBE;
+    cube.TextureCube.MipLevels=desc.MipLevels;
+    return device->CreateShaderResourceView(texture,&cube,view);
+}
+static bool uploadNativeBlocks(ID3D11Device* device,D3D11_TEXTURE2D_DESC desc,const OriginalBCTexture& bc,
+                               ID3D11ShaderResourceView** view) noexcept {
+    desc.Usage=D3D11_USAGE_IMMUTABLE;
+    desc.Format=bc.format==OriginalBCFormat::bc1?DXGI_FORMAT_BC1_UNORM:DXGI_FORMAT_BC3_UNORM;
+    // A validated chain has at most twelve levels and six cube faces.
+    std::array<D3D11_SUBRESOURCE_DATA,12*6> data;
+    if(size_t(desc.MipLevels)*desc.ArraySize>data.size())return false;
+    for(unsigned mip=0;mip<desc.MipLevels;++mip) {
+        const unsigned row=(((std::max)(1u,bc.width>>mip)+3)/4)*bc.blockBytes();
+        const unsigned faceBytes=unsigned(bc.levelFaceBytes(mip));
+        for(unsigned face=0;face<desc.ArraySize;++face)
+            data[D3D11CalcSubresource(mip,face,desc.MipLevels)]={
+                bc.levels[mip].data()+size_t(face)*faceBytes,row,faceBytes};
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    return SUCCEEDED(device->CreateTexture2D(&desc,data.data(),&texture)) &&
+           SUCCEEDED(createWorldTextureView(device,texture.Get(),desc,view));
 }
 WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr<const ColorImage>& source,bool speculative) {
     if (!source)return nullptr;
@@ -1629,7 +1758,7 @@ WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr
         }
         return &it->second;
     }
-    if (!source->valid())return nullptr;
+    if (!source->worldValid())return nullptr;
     const unsigned levels=std::bit_width((std::max)(source->width,source->height));
     const auto imageStart=std::chrono::steady_clock::now();
     Native::StallProfiler::Scope stallUpload(Native::StallProfiler::Section::Rendering,
@@ -1645,21 +1774,21 @@ WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr
     // A draw's reference may own nothing; the cache entry must (unowned_reference.h).
     Image result;result.source=ownerOf(source);result.used=speculative?0:++resourceUse_;
     if(!speculative && imageDemandHistory_.repeated(orphanSweep_,reinterpret_cast<uintptr_t>(source.get())))
-        result.lastHitFrame=orphanSweep_;
+        result.reuse.hit(orphanSweep_);
     for(unsigned mip=0;mip<desc.MipLevels;++mip)
         result.bytes+=size_t((std::max)(1u,source->width>>mip))*(std::max)(1u,source->height>>mip)*source->faces*4;
+    const auto rgbaBytes=result.bytes;
+    const auto* bc=source->nativeBlocks();
+    if(bc)result.bytes=bc->bytes();
     if(source->generatedSubtitleFont && result.bytes>imageBudget_)return nullptr;
     if(speculative && (imageBytes_>imageBudget_ || result.bytes>imageBudget_-imageBytes_))return nullptr;
     auto makeRoom=[&] {
         while(!images_.empty() && imageBytes_+result.bytes>imageBudget_) {
-            const auto evictionKey=[this](const auto& entry) {
-                return std::pair{entry.lastHitFrame && orphanSweep_-entry.lastHitFrame<=1,entry.used};
-            };
-            auto oldest=std::min_element(images_.begin(),images_.end(),[&](const auto& l,const auto& r){
-                return evictionKey(l.second)<evictionKey(r.second);
-            });
             // A draw in progress may already have chosen this view for an earlier slot.
-            if(drawDepth_)retiredViews_.push_back(std::move(oldest->second.view));
+            // Reserve its lifetime before taking a victim out of the index.
+            if(drawDepth_)retiredViews_.emplace_back();
+            const auto oldest=imageVictims_.oldest(images_,orphanSweep_,true);
+            if(drawDepth_)retiredViews_.back()=std::move(oldest->second.view);
             imageMemo_.fill({});
             if(auto& e=imageFast_[fastPtrHash(oldest->first,kImageFastShift)];e.key==oldest->first)e={};
             if(oldest->second.source && oldest->second.source->gpuImgLink.owner==instanceId_) {
@@ -1669,15 +1798,36 @@ WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr
         }
     };
     if(!source->generatedSubtitleFont)makeRoom();
+    if(bc) {
+        if(uploadNativeBlocks(device_.Get(),desc,*bc,result.view.GetAddressOf())) {
+            ++bcUploads_;bcUploadBytes_+=result.bytes;bcExpandedBytes_+=rgbaBytes;
+        } else {
+            // Unsupported format or allocation failure. Retry the unchanged
+            // decoded source only after rechecking the larger residency cost.
+            ++bcFallbacks_;
+            result.view.Reset();
+            result.bytes=rgbaBytes;
+            if(speculative && (imageBytes_>imageBudget_ || result.bytes>imageBudget_-imageBytes_))return nullptr;
+            makeRoom();
+        }
+    }
+    // A driver can decline an immutable BC image. Restore the exact RGBA
+    // bytes without a guest-memory read or a new generation in the cache.
+    ColorImage fallback;
+    const auto* rgba=source.get();
+    if(!result.view && source->blocksOnly) {
+        if(!Native::expandWorldImage(*source,fallback))return nullptr;
+        rgba=&fallback;
+    }
     Ptr<ID3D11Texture2D> texture;
-    if(source->authoredMips && source->firstMip==0) {
+    if(!result.view && source->authoredMips && source->firstMip==0) {
         // Owned authored levels are complete and never written after upload.
         // Initialize every face/mip at creation to avoid separate immediate-
         // context transfers (and their driver synchronization) per level.
         desc.Usage=D3D11_USAGE_IMMUTABLE;
         std::vector<D3D11_SUBRESOURCE_DATA> initial(size_t(desc.MipLevels)*desc.ArraySize);
         for(unsigned mip=0;mip<desc.MipLevels;++mip) {
-            const auto& pixels=mip?source->mips[mip-1]:source->pixels;
+            const auto& pixels=mip?rgba->mips[mip-1]:rgba->pixels;
             const unsigned width=(std::max)(1u,source->width>>mip),height=(std::max)(1u,source->height>>mip);
             const unsigned faceBytes=width*height*4;
             for(unsigned f=0;f<source->faces;++f)
@@ -1685,25 +1835,32 @@ WorldRendererD3D11::Image* WorldRendererD3D11::cachedImage(const std::shared_ptr
                     pixels.data()+size_t(f)*faceBytes,width*4,faceBytes};
         }
         check(device_->CreateTexture2D(&desc,initial.data(),&texture),"world authored image");
-    } else {
+    } else if(!result.view) {
         check(device_->CreateTexture2D(&desc,nullptr,&texture),"world image");
         for(unsigned mip=source->firstMip;mip<=source->mips.size();++mip) {
-            const auto& pixels=mip?source->mips[mip-1]:source->pixels;
+            const auto& pixels=mip?rgba->mips[mip-1]:rgba->pixels;
             const unsigned width=(std::max)(1u,source->width>>mip),height=(std::max)(1u,source->height>>mip);
             for(unsigned f=0;f<source->faces;++f)context_->UpdateSubresource(texture.Get(),D3D11CalcSubresource(mip,f,desc.MipLevels),nullptr,
                 pixels.data()+size_t(f)*width*height*4,width*4,0);
         }
     }
-    check(device_->CreateShaderResourceView(texture.Get(),nullptr,&result.view),"world image view");
+    if(!result.view)check(createWorldTextureView(device_.Get(),texture.Get(),desc,&result.view),"world image view");
     if(!source->authoredMips)context_->GenerateMips(result.view.Get());
     if(source->generatedSubtitleFont)makeRoom();
     const auto cached=images_.emplace(source.get(),std::move(result)).first;
+    imageVictims_.admitted(cached->first,cached->second,orphanSweep_);
     if(cached->second.source) {
         cached->second.source->gpuImgLink.entry=&cached->second;
         cached->second.source->gpuImgLink.owner=instanceId_;
     }
     imageBytes_+=cached->second.bytes;++imageUploads_;
-    noteWorstUpload(millisBetween(imageStart,std::chrono::steady_clock::now()),cached->second.bytes,"image");
+    const double uploadMs=millisBetween(imageStart,std::chrono::steady_clock::now());
+    noteWorstUpload(uploadMs,cached->second.bytes,"image");
+    if(speculative) {
+        ++workTotals_.preloadUploads;
+        workTotals_.preloadBytes+=cached->second.bytes;
+        workTotals_.preloadMs+=uploadMs;
+    }
     if(!speculative) {
         imageFast_[fastPtrHash(source.get(),kImageFastShift)]={
             source.get(),&cached->second,cached->second.view.Get(),
@@ -1930,7 +2087,7 @@ bool WorldRendererD3D11::resolve(const Native::WorldResolve& r) {
             rtv.Texture2DArray.FirstArraySlice=f;rtv.Texture2DArray.ArraySize=1;
             check(device_->CreateRenderTargetView(dest.texture.Get(),&rtv,&dest.faces[f]),"resolved cube face");
         }
-        check(device_->CreateShaderResourceView(dest.texture.Get(),nullptr,&dest.view),"resolved view");
+        check(createWorldTextureView(device_.Get(),dest.texture.Get(),desc,&dest.view),"resolved view");
         const float zero[4]{};
         if(dest.color)context_->ClearRenderTargetView(dest.color.Get(),zero);
         else for(auto& face:dest.faces)context_->ClearRenderTargetView(face.Get(),zero);
@@ -3373,7 +3530,7 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
         if(!postQuadChecked) {postQuad=flatPostQuad(draw,scale_,repeat);postQuadChecked=true;}
         return postQuad?&*postQuad:nullptr;
     };
-    struct BloomControl {float renderScale;uint32_t snap;uint32_t clamp;uint32_t padding;};
+    struct BloomControl {float renderScale;uint32_t snap;uint32_t clamp;uint32_t preciseShrink;};
     BloomControl bloomControl{float(scale_),0,0,0};
     bool hasAtlasMax=false;
     Native::EngineVector atlasMax{};
@@ -3577,14 +3734,19 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
                     double((*maximum)[0]),double((*maximum)[1]),unsigned(bool(boundaryQuad)));
             }
         }
-        if(scale_>1 && bloomInput && resolvedSurface &&
+        const bool preciseShrink=scale_==1 && bloomFilter && !(fragFeatures&kFeatGaussClamped) &&
+            texture.format==6 && resolvedSurface && resolvedSurface->format==DXGI_FORMAT_R8G8B8A8_UNORM;
+        if((scale_>1 || preciseShrink) && bloomInput && resolvedSurface &&
            !cube && texture.faces==1 && texture.mipLevels==1 && texture.firstMip==0 &&
            captured.valid && captured.minLinear && captured.magLinear && captured.anisotropy==1 &&
            captured.address[0]==2 && captured.address[1]==2 && captured.bias==0 &&
            captured.minLevel==0 && (captured.maxLevel==0 || captured.baseOnly) &&
            (texture.format==6 || texture.format==26 || texture.format==54)) {
-            views[slot]=logicalBloomView(*resolvedSurface);
-            if(bloomFilter)bloomControl.snap=1;
+            if(preciseShrink)bloomControl.preciseShrink=1;
+            else {
+                views[slot]=logicalBloomView(*resolvedSurface);
+                if(bloomFilter)bloomControl.snap=1;
+            }
         }
         if(scale_>1 && slot==0 && (fragFeatures&kFeatTexEnv01Flags0) &&
            draw.material==Native::WorldMaterial::fixed &&
@@ -3894,7 +4056,10 @@ bool WorldRendererD3D11::drawImpl(const Native::WorldDraw& draw,const Native::Wo
     if(!shaderPtr) {
         const auto key=shaderKey(draw.options,rasterVariant);auto& shader=cacheEntry(shaders_,std::string_view(key.data(),key.size()));
         if (!shader) {
+            const auto createStart=Clock::now();
             shader=std::make_unique<WorldVertexShaderD3D11>(device_.Get(),draw.options,true,userClip,positionOnly,materialMask(rasterVariant));
+            workTotals_.vertexShaderCreateMs+=millisBetween(createStart,Clock::now());
+            workTotals_.vertexShaderCompileMs+=shader->compileMs();
             vertexShaderCompileCount_+=shader->compiled();
         }
         shaderPtr = shader.get();
@@ -5277,6 +5442,10 @@ void WorldRendererD3D11::smokeEvidence(const Native::WorldDraw& draw,uint32_t fl
     }
 }
 void WorldRendererD3D11::printPerformance() {
+    if(captureOriginalBC())
+        std::fprintf(stderr,"[OriginalBC] uploads=%llu uploadBytes=%llu rgbaEquivalentBytes=%llu fallbacks=%llu retainedCpuBytes=%zu\n",
+            bcUploads_,bcUploadBytes_,bcExpandedBytes_,bcFallbacks_,
+            OriginalBCDetail::retainedBytes.load(std::memory_order_relaxed));
     std::fprintf(stderr,"[TransientGeometry] created=%llu reused=%llu evicted=%llu retainedEntries=%zu retainedKiB=%.2f fenceDeferred=%llu\n",
         transientBuffers_.created(),transientBuffers_.reused(),transientBuffers_.evicted(),transientBuffers_.retainedEntries(),double(transientBuffers_.retainedBytes())/1024,transientBuffers_.fenceDeferred());
     size_t expandedCpuBytesAvoided=0;
@@ -5349,7 +5518,7 @@ bool WorldRendererD3D11::applyImageBudget(size_t budget) {
     if(budget==imageBudget_)return false;
     imageBudget_=budget;
     while(!images_.empty() && imageBytes_>imageBudget_) {
-        const auto oldest=std::min_element(images_.begin(),images_.end(),[](const auto& l,const auto& r){return l.second.used<r.second.used;});
+        const auto oldest=imageVictims_.oldest(images_,orphanSweep_,false);
         imageMemo_.fill({});
         if(auto& e=imageFast_[fastPtrHash(oldest->first,kImageFastShift)];e.key==oldest->first)e={};
         if(oldest->second.source && oldest->second.source->gpuImgLink.owner==instanceId_) {

@@ -63,11 +63,19 @@ static void worldPrewarmContract(ID3D11Device* device,ID3D11DeviceContext* conte
         for(unsigned lane=0;lane<4;++lane)
             putWord(geometry->vertices.data()+vertex*geometry->stride+slot*16+lane*4,std::bit_cast<uint32_t>(value[lane]));
     }
-    context->ClearState();WorldRendererD3D11 renderer(device,context);
+    context->ClearState();
+    const auto displayThread=GetCurrentThreadId();
+    unsigned callbacks=0;
+    auto pump=[&] {
+        require(GetCurrentThreadId()==displayThread,"Shader worker called the display message pump");
+        ++callbacks;
+    };
+    WorldRendererD3D11 renderer(device,context,1,pump);
     const auto shaders=renderer.vertexShaderCount(),compiles=renderer.vertexShaderCompileCount();
     const char* materialVertices=std::getenv("DARK_MATERIAL_VERTEX");
     const unsigned variants=materialVertices && std::string_view(materialVertices)=="1"?6u:4u;
     require(shaders==191*variants,"Authored raster permutation count changed");
+    require(callbacks>191,"Shader startup stopped servicing display messages");
     WorldClear clear;clear.targets={1,0,0,0,2};clear.viewport={0,0,32,32};clear.flags=49;
     WorldDraw draw;draw.geometry.vertices=draw.geometry.indices=geometry;draw.geometry.indexCount=3;
     draw.viewport=clear.viewport;draw.targets=clear.targets;draw.attributes[97]=8;
@@ -93,7 +101,26 @@ static void worldPrewarmContract(ID3D11Device* device,ID3D11DeviceContext* conte
         }
     }
     context->ClearState();
-    WorldRendererD3D11 warm(device,context);
+    // Interrupt substantial work while preparing vertices, then near the end
+    // of the fragment batches. Both must unwind before the next construction
+    // on the same immediate context. Only the display thread may cancel.
+    const auto total=callbacks;
+    struct Cancelled {};
+    for(const unsigned stop:{8u,total-10}) {
+        callbacks=0;
+        try {
+            WorldRendererD3D11 interrupted(device,context,1,[&] {
+                pump();
+                if(callbacks==stop)throw Cancelled{};
+            });
+            throw std::runtime_error("Shader preparation ignored startup cancellation");
+        } catch(const Cancelled&) {
+            require(callbacks==stop,"Unexpected message pump after cancellation");
+        }
+    }
+    callbacks=0;
+    WorldRendererD3D11 warm(device,context,1,pump,0);
+    require(callbacks>=shaders && callbacks>=total,"Serial startup lost a shader progress check");
     require(warm.vertexShaderCount()==shaders && !warm.vertexShaderCompileCount(),
             "Authored vertex shader bytecode failed persistence across renderer initialization");
     std::printf("World shader prewarm passed: %u authored draws, zero first-use shader creation/compilation, clip/cull depth pixels and persistent warm cache.\n",submitted);

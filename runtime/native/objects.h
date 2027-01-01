@@ -17,6 +17,7 @@ struct KernelObject {
     bool writable = false;
     bool hostUnbuffered = false;
     uint32_t fileOpenOptions = 0;
+    std::shared_ptr<DarkRecomp::Native::Storage::SaveWrite> saveWrite;
     std::shared_ptr<const DarkRecomp::Native::CachedWeaponFile> cachedWeaponFile;
     std::shared_ptr<const DarkRecomp::Native::VideoModFile> videoModFile;
     std::shared_ptr<const DarkRecomp::Native::VideoModReadLease> videoModReadLease;

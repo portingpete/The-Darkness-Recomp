@@ -1,4 +1,5 @@
 #include "developer_weapon_assets.h"
+#include "scene_texture_cache.h"
 #include "user_data_paths.h"
 #include "runtime.h"
 #include "objects.h"
@@ -163,7 +164,7 @@ constexpr std::array<StreamedMip, 39> arsenalMips{{
 
 [[noreturn]] void invalid(const char* message) { throw std::runtime_error(message); }
 uint32_t word(std::span<const uint8_t> bytes, size_t at) {
-    if (at > bytes.size() || bytes.size() - at < 4) invalid("Truncated developer weapon cache.");
+    if (at > bytes.size() || bytes.size() - at < 4) invalid("Truncated XDF cache.");
     return uint32_t(bytes[at]) | uint32_t(bytes[at + 1]) << 8 |
         uint32_t(bytes[at + 2]) << 16 | uint32_t(bytes[at + 3]) << 24;
 }
@@ -177,21 +178,21 @@ std::span<const uint8_t> cachedBytes(const File& file, uint32_t offset, uint32_t
     }
     invalid("Developer weapon mip metadata is not cached.");
 }
-uint32_t mipPayloadSize(std::span<const uint8_t> metadata) {
+uint32_t mipPayloadSize(std::span<const uint8_t> metadata, uint32_t limit = maximumMipPayload) {
     if (metadata.size() < mipMetadataSize || word(metadata, 0) != 0x300 ||
-        !(word(metadata, 4) & 0x1000)) invalid("Unsupported developer weapon streamed mip format.");
+        !(word(metadata, 4) & 0x1000)) invalid("Unsupported XTC streamed mip format.");
     const auto size = word(metadata, 8), width = word(metadata, 12), height = word(metadata, 16);
-    if (!size || size > maximumMipPayload || !width || width > 16384 || !height || height > 16384)
-        invalid("Invalid developer weapon streamed mip dimensions or size.");
+    if (!size || size > limit || !width || width > 16384 || !height || height > 16384)
+        invalid("Invalid XTC streamed mip dimensions or size.");
     return size;
 }
 std::string normalized(std::string_view input) {
     if (input.empty() || input.front() == '/' || input.front() == '\\')
-        invalid("Invalid developer weapon cache filename.");
+        invalid("Invalid XDF cache filename.");
     std::string name(input);
     for (auto& c : name) {
         if (!c || static_cast<unsigned char>(c) >= 128 || c == ':')
-            invalid("Invalid developer weapon cache filename.");
+            invalid("Invalid XDF cache filename.");
         if (c == '/') c = '\\';
         if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     }
@@ -201,11 +202,11 @@ std::string normalized(std::string_view input) {
         const auto part = std::string_view(name).substr(begin,
             (end == std::string::npos ? name.size() : end) - begin);
         if (part.empty() || part == "." || part == "..")
-            invalid("Invalid developer weapon cache filename.");
+            invalid("Invalid XDF cache filename.");
         if (end == std::string::npos) return name;
         begin = end + 1;
     }
-    invalid("Invalid developer weapon cache filename.");
+    invalid("Invalid XDF cache filename.");
 }
 bool wanted(std::string_view name, bool arsenal) {
     if (std::find(requiredNames.begin(), requiredNames.end(), name) != requiredNames.end() ||
@@ -239,33 +240,33 @@ struct Header {
     uint64_t payloadSize = 0;
 };
 Header header(std::span<const uint8_t> bytes) {
-    if (word(bytes, 0) != 0x101) invalid("Unsupported developer weapon cache version.");
+    if (word(bytes, 0) != 0x101) invalid("Unsupported XDF cache version.");
     Header result;
     result.strings = word(bytes, 4);
     if (bytes.size() < 8 || result.strings > bytes.size() - 8)
-        invalid("Invalid developer weapon cache string table.");
+        invalid("Invalid XDF cache string table.");
     result.files = 8 + result.strings + 4;
     result.fileCount = word(bytes, result.files - 4);
     if (!result.fileCount || result.fileCount > 65536 || result.files > bytes.size() ||
         result.fileCount > (bytes.size() - result.files) / 24)
-        invalid("Invalid developer weapon cache file table.");
+        invalid("Invalid XDF cache file table.");
     result.blocks = result.files + size_t(result.fileCount) * 24 + 4;
     result.blockCount = word(bytes, result.blocks - 4);
     if (!result.blockCount || result.blockCount > 1048576 || result.blocks > bytes.size() ||
         result.blockCount > (bytes.size() - result.blocks) / 20)
-        invalid("Invalid developer weapon cache read table.");
+        invalid("Invalid XDF cache read table.");
     result.stream = result.blocks + size_t(result.blockCount) * 20;
     if (bytes.size() - result.stream < 6 || (bytes[result.stream] & 15) != 8 ||
         bytes[result.stream] >> 4 > 7 ||
         ((unsigned(bytes[result.stream]) << 8) | bytes[result.stream + 1]) % 31 ||
-        (bytes[result.stream + 1] & 32)) invalid("Invalid developer weapon cache zlib header.");
+        (bytes[result.stream + 1] & 32)) invalid("Invalid XDF cache zlib header.");
     for (uint32_t index = 0; index < result.blockCount; ++index) {
         const auto at = result.blocks + size_t(index) * 20;
         const auto length = word(bytes, at + 8);
         if (!length || word(bytes, at + 16) != result.payloadSize)
-            invalid("Invalid developer weapon cache stream offset.");
+            invalid("Invalid XDF cache stream offset.");
         result.payloadSize += length;
-        if (result.payloadSize > maximumPayload) invalid("Developer weapon cache payload is too large.");
+        if (result.payloadSize > maximumPayload) invalid("XDF cache payload is too large.");
     }
     return result;
 }
@@ -273,11 +274,11 @@ Bytes read(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
     if (!input || size <= 0 || uint64_t(size) > 128ull * 1024 * 1024)
-        invalid("Missing or invalid developer weapon donor archive.");
+        invalid("Missing or invalid XDF archive.");
     Bytes bytes(static_cast<size_t>(size));
     input.seekg(0);
     if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size()))
-        invalid("Cannot read developer weapon donor archive.");
+        invalid("Cannot read XDF archive.");
     return bytes;
 }
 class SourceHash {
@@ -286,10 +287,10 @@ class SourceHash {
 public:
     SourceHash() {
         if (BCryptOpenAlgorithmProvider(&algorithm_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-            invalid("Developer weapon SHA256 is unavailable.");
+            invalid("XDF SHA256 is unavailable.");
         if (BCryptCreateHash(algorithm_, &hash_, nullptr, 0, nullptr, 0, 0) < 0) {
             BCryptCloseAlgorithmProvider(algorithm_, 0); algorithm_ = nullptr;
-            invalid("Cannot initialize developer weapon SHA256.");
+            invalid("Cannot initialize XDF SHA256.");
         }
     }
     ~SourceHash() {
@@ -299,7 +300,7 @@ public:
     void add(std::span<const uint8_t> bytes) {
         if (bytes.size() > ULONG_MAX ||
             BCryptHashData(hash_, const_cast<PUCHAR>(bytes.data()), ULONG(bytes.size()), 0) < 0)
-            invalid("Cannot hash developer weapon source.");
+            invalid("Cannot hash XDF source.");
     }
     void add(std::string_view text) {
         add(std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
@@ -307,7 +308,7 @@ public:
     std::string finish() {
         std::array<uint8_t, 32> bytes{};
         if (BCryptFinishHash(hash_, bytes.data(), ULONG(bytes.size()), 0) < 0)
-            invalid("Cannot finish developer weapon SHA256.");
+            invalid("Cannot finish XDF SHA256.");
         std::string value;
         constexpr char hex[] = "0123456789abcdef";
         for (auto byte : bytes) { value += hex[byte >> 4]; value += hex[byte & 15]; }
@@ -322,21 +323,21 @@ public:
     explicit StreamedFile(const std::filesystem::path& path) : input_(path, std::ios::binary | std::ios::ate) {
         const auto length = input_.tellg();
         if (!input_ || length < 4 || uint64_t(length) > UINT32_MAX)
-            invalid("Missing or invalid developer weapon streamed texture file.");
+            invalid("Missing or invalid XTC streamed texture file.");
         size = uint64_t(length);
         const auto prefix = readAt(0, 4);
         const auto count = word(prefix, 0);
-        if (!count || count > 65536) invalid("Invalid developer weapon streamed texture table.");
+        if (!count || count > 65536) invalid("Invalid XTC streamed texture table.");
         table = readAt(0, 4 + count * 8);
     }
-    Bytes readAt(uint32_t offset, uint32_t length) {
-        if (!length || length > maximumMipPayload + mipMetadataSize ||
+    Bytes readAt(uint32_t offset, uint32_t length, uint32_t limit = maximumMipPayload) {
+        if (!length || length > limit + mipMetadataSize ||
             offset > size || length > size - offset)
-            invalid("Developer weapon streamed texture read is outside its source.");
+            invalid("XTC streamed texture read is outside its source.");
         Bytes bytes(length);
         input_.seekg(offset);
         if (!input_.read(reinterpret_cast<char*>(bytes.data()), bytes.size()))
-            invalid("Cannot read complete developer weapon streamed texture bytes.");
+            invalid("Cannot read complete XTC streamed texture bytes.");
         return bytes;
     }
 };
@@ -476,7 +477,7 @@ bool sameFile(const std::filesystem::path& path, const File& file) {
 }
 void store(const std::filesystem::path& path, const File& file) {
     if (std::filesystem::exists(path)) {
-        if (!sameFile(path, file)) invalid("Private developer weapon cache differs from its source.");
+        if (!sameFile(path, file)) invalid("Private XDF cache differs from its source.");
         return;
     }
     std::filesystem::create_directories(path.parent_path());
@@ -488,7 +489,7 @@ void store(const std::filesystem::path& path, const File& file) {
     const auto temporary = path.parent_path() / temporaryName;
     HANDLE output = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (output == INVALID_HANDLE_VALUE) invalid("Cannot create private developer weapon cache.");
+    if (output == INVALID_HANDLE_VALUE) invalid("Cannot create private XDF cache.");
     struct Temporary {
         HANDLE handle; std::filesystem::path path;
         ~Temporary() {
@@ -498,21 +499,21 @@ void store(const std::filesystem::path& path, const File& file) {
     } pending{output, temporary};
     DWORD bytes = 0;
     if (!DeviceIoControl(output, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes, nullptr))
-        invalid("Private developer weapon cache requires sparse-file support.");
+        invalid("Private XDF cache requires sparse-file support.");
     LARGE_INTEGER position{}; position.QuadPart = file.size;
     if (!SetFilePointerEx(output, position, nullptr, FILE_BEGIN) || !SetEndOfFile(output))
-        invalid("Cannot size private developer weapon cache.");
+        invalid("Cannot size private XDF cache.");
     for (const auto& segment : file.segments) {
         position.QuadPart = segment.offset;
         DWORD written = 0;
         if (!SetFilePointerEx(output, position, nullptr, FILE_BEGIN) ||
             !WriteFile(output, segment.bytes.data(), DWORD(segment.bytes.size()), &written, nullptr) ||
-            written != segment.bytes.size()) invalid("Cannot write private developer weapon cache.");
+            written != segment.bytes.size()) invalid("Cannot write private XDF cache.");
     }
-    if (!FlushFileBuffers(output)) invalid("Cannot flush private developer weapon cache.");
+    if (!FlushFileBuffers(output)) invalid("Cannot flush private XDF cache.");
     CloseHandle(output); pending.handle = INVALID_HANDLE_VALUE;
     if (!MoveFileExW(temporary.c_str(), path.c_str(), 0)) {
-        if (!sameFile(path, file)) invalid("Cannot publish private developer weapon cache.");
+        if (!sameFile(path, file)) invalid("Cannot publish private XDF cache.");
     } else pending.path.clear();
 }
 bool guestSpan(uint8_t* base, uint32_t address, uint32_t size, bool writable) {
@@ -549,7 +550,7 @@ bool cachedLogicalRead(PPCContext& ctx, uint8_t* base) {
     auto fail = [&](const char* reason) {
         if (guestSpan(base, context + 88, 1, true)) PPC_STORE_U8(context + 88, 0);
         ctx.r3.u64 = 0;
-        std::fprintf(stderr, "[Weapons] Logical read failed '%ls' offset=%llu bytes=%u: %s.\n",
+        std::fprintf(stderr, "[XDF] Logical read failed '%ls' offset=%llu bytes=%u: %s.\n",
             file->path.filename().wstring().c_str(), position, requested, reason);
     };
     // The original logical reader updates these counters only after memcpy,
@@ -679,44 +680,60 @@ void mergeStreamedMip(File& destination, uint32_t imageStart, uint32_t imageEnd,
         Bytes(serializedMip.begin() + mipMetadataSize, serializedMip.end())}}};
     mergeFile(destination, addition);
 }
-std::vector<File> parseArchive(std::span<const uint8_t> archive, std::span<const uint8_t> payload, bool arsenal) {
+static std::vector<File> parseSelected(std::span<const uint8_t> archive, std::span<const uint8_t> payload,
+    bool arsenal, File* scene, uint64_t* version) {
     const auto info = header(archive);
-    if (payload.size() != info.payloadSize) invalid("Invalid developer weapon cache payload length.");
+    uint64_t sceneBytes = 0;
+    if (scene) for (const auto& segment : scene->segments) sceneBytes += segment.bytes.size();
+    if (payload.size() != info.payloadSize) invalid("Invalid XDF cache payload length.");
     std::vector<bool> seen(info.blockCount, false);
     std::map<std::string, bool> names;
     std::vector<File> result;
     for (uint32_t index = 0; index < info.fileCount; ++index) {
         const auto record = info.files + size_t(index) * 24;
         const auto nameAt = word(archive, record);
-        if (nameAt >= info.strings) invalid("Invalid developer weapon cache filename offset.");
+        if (nameAt >= info.strings) invalid("Invalid XDF cache filename offset.");
         const auto first = archive.begin() + 8 + nameAt;
-        const auto end = std::find(first, archive.begin() + 8 + info.strings, uint8_t(0));
-        if (end == archive.begin() + 8 + info.strings)
-            invalid("Unterminated developer weapon cache filename.");
+        const auto available = info.strings - nameAt;
+        const auto limit = first + (scene ? (std::min)(available, size_t(1024)) : available);
+        const auto end = std::find(first, limit, uint8_t(0));
+        if (end == limit) invalid("Unterminated or oversized XDF filename.");
         const auto name = normalized(std::string_view(reinterpret_cast<const char*>(archive.data() + 8 + nameAt),
             size_t(end - first)));
-        if (!names.emplace(name, true).second) invalid("Duplicate developer weapon cache filename.");
+        if (!names.emplace(name, true).second) invalid("Duplicate XDF cache filename.");
         File file{name, word(archive, record + 12), {}};
+        const bool selected = scene && scene->name == name;
+        if (selected) {
+            const auto stamp = (uint64_t(word(archive, record + 20)) << 32) | word(archive, record + 16);
+            if (file.size != scene->size || !stamp || (*version && stamp != *version))
+                invalid("XDF texture file identity differs between archives.");
+            *version = stamp;
+        }
         auto block = word(archive, record + 4);
         const auto last = word(archive, record + 8);
         if (block == absent) {
-            if (last != absent) invalid("Invalid empty developer weapon cache read list.");
+            if (last != absent) invalid("Invalid empty XDF cache read list.");
         } else for (;;) {
-            if (block >= info.blockCount || seen[block]) invalid("Invalid developer weapon cache read link.");
+            if (block >= info.blockCount || seen[block]) invalid("Invalid XDF cache read link.");
             seen[block] = true;
             const auto at = info.blocks + size_t(block) * 20;
             const auto next = word(archive, at), owner = word(archive, at + 4);
             const auto length = word(archive, at + 8), offset = word(archive, at + 12);
             const auto stream = word(archive, at + 16);
             if (owner != index || offset > file.size || length > file.size - offset)
-                invalid("Invalid developer weapon cache read range.");
-            if (wantedRange(name, offset, length, arsenal)) {
+                invalid("Invalid XDF cache read range.");
+            if (selected) {
+                sceneBytes += length;
+                if (sceneBytes > 96ull * 1024 * 1024 || scene->segments.size() >= 32768)
+                    invalid("XDF texture ranges exceed the cache limit.");
+                scene->segments.push_back({offset, Bytes(payload.begin() + stream, payload.begin() + stream + length)});
+            } else if (!scene && wantedRange(name, offset, length, arsenal)) {
                 File addition{name, file.size, {{offset, Bytes(payload.begin() + stream,
                     payload.begin() + stream + length)}}};
                 mergeFile(file, addition);
             }
             if (next == absent) {
-                if (block != last) invalid("Invalid developer weapon cache last read.");
+                if (block != last) invalid("Invalid XDF cache last read.");
                 break;
             }
             block = next;
@@ -724,10 +741,138 @@ std::vector<File> parseArchive(std::span<const uint8_t> archive, std::span<const
         if (wanted(name, arsenal) && !file.segments.empty()) result.push_back(std::move(file));
     }
     if (std::find(seen.begin(), seen.end(), false) != seen.end())
-        invalid("Unowned developer weapon cache read records.");
+        invalid("Unowned XDF cache read records.");
     return result;
 }
+std::vector<File> parseArchive(std::span<const uint8_t> archive, std::span<const uint8_t> payload, bool arsenal) {
+    return parseSelected(archive, payload, arsenal, nullptr, nullptr);
 }
+}
+
+#if defined(DARK_XDF_TEXTURES)
+namespace SceneTextureDetail {
+void collect(File& file, const std::filesystem::path& path, uint64_t& version) {
+    const auto archive = read(path);
+    const auto info = header(archive);
+    // A failed guest open can be inside the loader. Do not re-enter the
+    // guest allocator, advance its decompression cursor or allocate a sparse
+    // file until the complete compressed stream has been checked.
+    if (info.payloadSize > 128ull * 1024 * 1024) invalid("XDF scene payload too large.");
+    Bytes payload(size_t(info.payloadSize));
+    if (!dark_xdf_inflate(archive.data() + info.stream, uint32_t(archive.size() - info.stream),
+                          payload.data(), uint32_t(payload.size())))
+        invalid("XDF scene payload length or checksum mismatch.");
+    const auto old = file.segments.size();
+    DeveloperWeaponAssetDetail::parseSelected(archive, payload, false, &file, &version);
+    if (file.segments.size() == old) invalid("XDF scene has no reads for the selected texture.");
+}
+
+static std::span<const uint8_t> findBytes(const File& file, uint32_t start, uint32_t bytes) {
+    const auto after = std::upper_bound(file.segments.begin(), file.segments.end(), start,
+        [](uint32_t offset, const Segment& s) { return offset < s.offset; });
+    if (after == file.segments.begin()) return {};
+    const auto& s = *std::prev(after);
+    const auto skip = start - s.offset;
+    if (skip > s.bytes.size() || bytes > s.bytes.size() - skip) return {};
+    return std::span(s.bytes).subspan(skip, bytes);
+}
+
+size_t completeImages(File& file, const std::filesystem::path& texture) {
+    const auto prefix = findBytes(file, 0, 48);
+    if (prefix.empty() || file.size < 96 || word(prefix, 24) != file.size - 96)
+        invalid("Missing XTC header.");
+    const auto& last = file.segments.back();
+    if (last.bytes.size() != file.size - last.offset || last.bytes.size() < 96)
+        invalid("Missing XTC directory.");
+    auto first = texture, second = texture;
+    first += L".xt0"; second += L".xt1";
+    requireOrdinaryUserDataPath(first, UserDataPathKind::File);
+    requireOrdinaryUserDataPath(second, UserDataPathKind::File);
+    StreamedFile sources[]{StreamedFile(first), StreamedFile(second)};
+    Table tables[2]{};
+    for (int i = 0; i < 2; ++i)
+        tables[i] = {sources[i].table.data(), uint32_t(sources[i].table.size()), uint32_t(sources[i].size)};
+    static_assert(sizeof(Mapping) == 20 && sizeof(Table) == 16);
+    std::vector<Mapping> images(65536);
+    const auto count = dark_xtc_map(last.bytes.data(), uint32_t(last.bytes.size()), file.size,
+                                    tables, images.data(), uint32_t(images.size()));
+    if (!count || count > images.size()) invalid("Invalid XTC image or streaming directory.");
+    // These scenes include a 1024 x 1024 resident mip with an opaque
+    // 16-byte prefix. Preserve it and keep the stricter weapon limit.
+    constexpr uint32_t sceneMipLimit = 1024 * 1024 + 16;
+    std::vector<Segment> additions;
+    uint64_t total = 0;
+    for (const auto& s : file.segments) total += s.bytes.size();
+    for (size_t i = 0; i < count; ++i) {
+        const auto& image = images[i];
+        if (image.source == absent) continue;
+        if (image.first >= image.end || image.end > file.size || image.source >= 2 ||
+            image.offset >= image.limit || image.limit > sources[image.source].size)
+            invalid("Invalid streamed texture mapping.");
+        if (!findBytes(file, image.first, image.end - image.first).empty()) continue;
+        const auto pointer = findBytes(file, image.first, 4);
+        if (pointer.empty()) continue;
+        const auto offset = word(pointer, 0);
+        if (offset < uint64_t(image.first) + 4 || uint64_t(offset) + mipMetadataSize > image.end)
+            invalid("Invalid embedded XTC mip pointer.");
+        const auto metadata = findBytes(file, offset, mipMetadataSize);
+        if (metadata.empty() || word(metadata, 0) != 0x300 || !(word(metadata, 4) & 0x1000))
+            continue;
+        const auto length = mipPayloadSize(metadata, sceneMipLimit);
+        const auto begin = offset + mipMetadataSize;
+        if (length > image.end - begin) invalid("XTC mip exceeds its image bounds.");
+        if (!findBytes(file, begin, length).empty()) continue;
+        // Fill only a bounded hole within one existing recorded image. A
+        // physical top mip proves nothing about missing lower levels.
+        if (findBytes(file, image.first, begin - image.first).empty()) continue;
+        const auto end = begin + length;
+        if (end != image.end && findBytes(file, end, image.end - end).empty()) continue;
+        if (mipMetadataSize + length > image.limit - image.offset)
+            invalid("Streamed mip exceeds its physical record.");
+        total += length;
+        if (total > 256ull * 1024 * 1024) invalid("XTC recovery exceeds its cache limit.");
+        auto bytes = sources[image.source].readAt(image.offset, mipMetadataSize + length, sceneMipLimit);
+        if (!std::equal(metadata.begin(), metadata.end(), bytes.begin()))
+            invalid("Physical and logical XTC mip metadata disagree.");
+        bytes.erase(bytes.begin(), bytes.begin() + mipMetadataSize);
+        additions.push_back({begin, std::move(bytes)});
+    }
+    for (auto& extra : additions) file.segments.push_back(std::move(extra));
+    compact(file); // Includes equality checks for every overlapping byte.
+    return additions.size();
+}
+
+std::shared_ptr<const CachedWeaponFile> publish(const File& file, const std::filesystem::path& cacheRoot) {
+    SourceHash hash;
+    hash.add("DarkRecomp XDF texture ranges v1\n");
+    hash.add(file.name); hash.add("\n");
+    hash.add(std::to_string(file.size)); hash.add("\n");
+    struct LeasedFile : CachedWeaponFile {
+        HANDLE lease = INVALID_HANDLE_VALUE;
+        ~LeasedFile() { if (lease != INVALID_HANDLE_VALUE) CloseHandle(lease); }
+    };
+    auto prepared = std::make_shared<LeasedFile>();
+    prepared->size = file.size;
+    for (const auto& segment : file.segments) {
+        hash.add(std::to_string(segment.offset)); hash.add(":");
+        hash.add(std::to_string(segment.bytes.size())); hash.add("\n");
+        hash.add(segment.bytes);
+        prepared->ranges.emplace_back(segment.offset, uint32_t(segment.bytes.size()));
+    }
+    prepared->path = cacheRoot / (hash.finish() + ".xtc");
+    prepared->path.make_preferred(); // Native NT paths require backslashes, including build_native/run.
+    requireOrdinaryUserDataPath(prepared->path, UserDataPathKind::File);
+    if (!std::filesystem::exists(prepared->path)) store(prepared->path, file);
+    // Logical reads reopen the file by name. Prevent another handle from
+    // changing or replacing the verified bytes while a reader holds it.
+    prepared->lease = CreateFileW(prepared->path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (prepared->lease == INVALID_HANDLE_VALUE || !sameFile(prepared->path, file))
+        invalid("Prepared XDF texture data differs from its source.");
+    return prepared;
+}
+}
+#endif
 
 DeveloperWeaponAssets prepareDeveloperWeaponAssets(PPCContext& ctx, uint8_t* base,
     const std::filesystem::path& gameDirectory, const std::filesystem::path& cacheDirectory, bool arsenal) {
@@ -789,7 +934,7 @@ DeveloperWeaponAssets prepareDeveloperWeaponAssets(PPCContext& ctx, uint8_t* bas
 }
 
 // Keep the original CFile reader for every ordinary native file. Only private
-// developer cached resources need logical reads rather than loose read-ahead.
+// cached resources need logical reads rather than loose read-ahead.
 extern "C" PPC_FUNC(__imp__sub_82209560);
 PPC_FUNC(sub_82209560) {
     if (!DarkRecomp::Native::cachedLogicalRead(ctx, base)) __imp__sub_82209560(ctx, base);

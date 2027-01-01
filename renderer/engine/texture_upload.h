@@ -50,7 +50,7 @@ public:
         }
         if ((seed_ && !updateEnd) || (updateEnd && first_) ||
             (!seed_ && updateEnd && updateEnd != levels_) || end_ > levels_ ||
-            (seed_ && (first_ || !seed_->valid() || !seed_->authoredMips || seed_->mips.size() + 1 != levels_ ||
+            (seed_ && (first_ || !validSeed(*seed_) || !seed_->authoredMips || seed_->mips.size() + 1 != levels_ ||
                        seed_->firstMip > end_ || seed_->faces != faces_))) {
             fail("invalid prefix update seed or range");
             return;
@@ -61,7 +61,7 @@ public:
                 fail("texture upload seed budget exceeded");
                 return;
             }
-            // The seed is already RGBA. Its decoder provenance may be a native
+            // The seed's decoder provenance may be a native
             // fetch format rather than a CImage codec, so only fresh slots
             // participate in the upload codec consistency check below.
         }
@@ -140,7 +140,7 @@ public:
                     return fail("upload pixels do not identify owned BC stream");
             }
             const uint64_t bytes = uint64_t(w) * h * 4;
-            // Current decoder bounds: RGBA output <=16 MiB and temporary raw
+            // Current decoder bounds: RGBA output <=24 MiB and temporary raw
             // input <=8192*2048 bytes. Include both while pending slots live.
             // Keep this bound in step with decodeUploadImage's supported formats.
             constexpr uint64_t decoderScratch = 8192ull * 2048;
@@ -155,7 +155,6 @@ public:
                 return fail("decoder returned incompatible upload image");
             if (haveCodec_ && codec_ != decoded.sourceCodec)
                 return fail("upload codec changed");
-#if defined(__APPLE__)
             if(originalEligible_) {
                 const auto& original=decoded.originalBC.value;
                 // Only an observed original stream matching the COMPLETED
@@ -167,7 +166,6 @@ public:
                     dropOriginal();
                 else level.original[face]=original;
             }
-#endif
             // Compare actual bytes, not a digest. Source allocations may be
             // reused/released between calls, so retained data is always owned.
             if (level.seen & bit) {
@@ -261,6 +259,18 @@ public:
             // Copy their owned vectors so neither success nor failure mutates
             // an older published generation. first_ is necessarily zero here.
             for (unsigned mip = end_; mip < levels_; ++mip) {
+#if defined(_WIN32)
+                if (seed_->blocksOnly) {
+                    auto& output = result->mips[mip - 1];
+                    const uint64_t used = ownedBytes() + published;
+                    if (used > byteBudget || !expandWorldMip(*seed_, mip, output, byteBudget - used)) {
+                        fail("compact texture upload seed merge failed");
+                        return {};
+                    }
+                    published += output.size();
+                    continue;
+                }
+#endif
                 const auto& source = seed_->mips[mip - 1];
                 if (!fitsBudget(ownedBytes() + published, source.size())) {
                     fail("texture upload seed merge budget exceeded");
@@ -269,10 +279,8 @@ public:
                 result->mips[mip - 1] = source;
                 published += source.size();
             }
-#if defined(__APPLE__)
             finishOriginal(*result);
             dropOriginal();
-#endif
             seed_.reset();
             seedBytes_ = 0;
             return result;
@@ -283,12 +291,17 @@ public:
     }
 
 private:
-    static constexpr unsigned maxLevels = 12; // 2048 through 1, inclusive.
+    static bool validSeed(const ColorImage& seed) noexcept {
+#if defined(_WIN32)
+        return seed.worldValid();
+#else
+        return seed.valid();
+#endif
+    }
+    static constexpr unsigned maxLevels = 12; // bit_width(3072).
     struct Level {
         std::array<std::vector<uint8_t>, 6> pixels;
-#if defined(__APPLE__)
         std::array<std::shared_ptr<const OriginalBCTexture>,6> original;
-#endif
         std::array<std::array<uint8_t, 48>, 6> headers{};
         uint8_t seen = 0, completed = 0, skipped = 0;
     };
@@ -302,9 +315,7 @@ private:
         if (!error_) error_ = reason;
         for (auto& level : slots_)
             for (auto& pixels : level.pixels) std::vector<uint8_t>().swap(pixels);
-#if defined(__APPLE__)
         dropOriginal();
-#endif
         owned_ = 0;
         promptOrigin_ = 0;
         promptSeen_ = false;
@@ -313,8 +324,8 @@ private:
         seedBytes_ = 0;
         return false;
     }
-#if defined(__APPLE__)
     void dropOriginal() noexcept {
+        if(!originalEligible_)return;
         originalEligible_=false;
         for(auto& level:slots_)for(auto& original:level.original)original.reset();
     }
@@ -341,7 +352,6 @@ private:
             result.originalBC.value=original.finish();
         } catch(...) { /* RGBA ownership remains valid when optional proof fails. */ }
     }
-#endif
     bool bindResource(uint8_t* base, uint32_t resource) noexcept {
         std::array<uint8_t, 24> bytes{};
         if (!base || !resource || (resource_ && (resource != resource_ || base != base_)) ||
@@ -359,16 +369,15 @@ private:
         const unsigned last = (fetch[4] >> 6) & 15;
         if ((fetch[0] & 3) != 2 || (dimension != 1 && dimension != 3) ||
             (fetch[3] & 0x80000000u) || (fetch[1] & 0x400) ||
-            w > 2048 || h > 2048 || faces_ != (dimension == 3 ? 6u : 1u) ||
+            !validAuthoredColorExtent(w, h, dimension == 1 && (fetch[1] & 63) == 18) ||
+            faces_ != (dimension == 3 ? 6u : 1u) ||
             (dimension == 1 && (fetch[2] >> 26) != 0) ||
             (dimension == 3 && ((fetch[2] >> 26) != 5 || w != h || !std::has_single_bit(w))) ||
             last >= std::bit_width((std::max)(w, h)) || levels_ != last + 1)
             return fail("unsupported or inconsistent resource descriptor");
         if (seed_ && (seed_->width != w || seed_->height != h))
             return fail("prefix update seed dimensions mismatch");
-#if defined(__APPLE__)
         if(!originalBCIdentitySelectors(fetch[3])||((fetch[1]&63u)!=18&&(fetch[1]&63u)!=20))dropOriginal();
-#endif
         base_ = base;
         resource_ = resource;
         fetch_ = fetch;
@@ -388,9 +397,7 @@ private:
     uint64_t owned_ = 0, seedBytes_ = 0;
     const char* error_ = nullptr;
     bool haveCodec_ = false, closed_ = false;
-#if defined(__APPLE__)
-    bool originalEligible_=true;
-#endif
+    bool originalEligible_=captureOriginalBC();
 };
 
 } // namespace DarkRecomp::Native

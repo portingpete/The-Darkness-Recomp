@@ -237,9 +237,15 @@ def compile_source(source, logical_lookup_slot=None, *, metal_native_ops=False, 
                 declarations.append(f'precise float4 {name} = 0;')
             continue
         if statement.startswith('KIL '):
-            # ARB discards if any source lane is negative. A scalar swizzle
-            # replicates that lane; clip preserves zero as a surviving pixel.
-            body.append(f'clip({operand(statement[4:].strip())});')
+            # GE-Proton 11-12 loses the UV bounds of projected decals when
+            # clip sees repeated XY lanes. ARB KIL rejects any negative lane
+            # and keeps zero. Reduce vectors before clipping to preserve both.
+            arg = statement[4:].strip()
+            value = operand(arg)
+            # A single component (including explicit .wwww) already has one sign.
+            if not re.fullmatch(r'-?\w+\.([xyzwrgba])\1*', arg):
+                value = f'min(min({value}.x, {value}.y), min({value}.z, {value}.w))'
+            body.append(f'clip({value});')
             continue
         match = re.fullmatch(r'(\w+)\s+(\w+)(?:\.([xyzwrgba]{1,4}))?,\s*(.+)', statement)
         if not match or match[2] not in symbols:
@@ -372,14 +378,16 @@ float nativeShadow4x4(float4 position) {
     float coverage = 0;
     if (shadowScale > 1) {
         float2 pitch = env[9].xy / shadowScale;
-        int width = 3 * (int)shadowScale;
+        // Keep the atlas scale and loop bounds unsigned. GE-Proton 11-12
+        // produced zero shadow coverage with a signed width at 2x scale.
+        uint width = 3u * shadowScale;
         float2 nativePixel = position.xy / pitch - 0.5 * width;
         float2 nativeBase = floor(nativePixel);
         float2 nativeFraction = frac(nativePixel);
         float nativeTotal = 0;
-        [loop] for (int ny = 0; ny <= width; ++ny) {
+        [loop] for (uint ny = 0u; ny <= width; ++ny) {
             float wy = ny == 0 ? 1 - nativeFraction.y : ny == width ? nativeFraction.y : 1;
-            [loop] for (int nx = 0; nx <= width; ++nx) {
+            [loop] for (uint nx = 0u; nx <= width; ++nx) {
                 float wx = nx == 0 ? 1 - nativeFraction.x : nx == width ? nativeFraction.x : 1;
                 float2 nativeUv = (nativeBase + float2(nx, ny) + 0.5) * pitch;
                 float nativeDepth = texture0.SampleLevel(sampler0, nativeUv, 0).r * sampleScale[0].x;

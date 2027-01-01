@@ -168,7 +168,10 @@ bool KeyboardMenuState::keyEvent(unsigned key, bool down, bool repeat, bool alt)
     // keys pressed with Alt remain reserved shortcut combinations.
     if ((alt && key != VK_MENU) || !assignableKeyboardKey(key)) { status_ = Status::Reserved; return true; }
     const unsigned selectedKey = key == VK_DELETE ? 0 : key;
-    assignKeyboardKey(staged_, KeyboardAction(captureAction_), captureSlot_, selectedKey);
+    if (!assignKeyboardKey(staged_, KeyboardAction(captureAction_), captureSlot_, selectedKey)) {
+        status_ = Status::Reserved;
+        return true;
+    }
     captureAction_ = kKeyboardActionCount; status_ = Status::Updated;
     return true;
 }

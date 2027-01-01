@@ -512,6 +512,11 @@ std::shared_ptr<const ColorImage> subtitleFontReplacementFor(uint32_t textureId,
     try {
 #if defined(__APPLE__)
         const auto& owner = source; // Metal packets already retain each sampled image.
+#elif defined(_WIN32)
+        // Font registration retained the RGBA view of this exact generation.
+        // Never substitute the atlas of a newer upload at the same texture ID.
+        const auto owner=source && source->blocksOnly
+            ? previewColorImageForSubtitleFont(textureId,source.get()) : ownerOf(source);
 #else
         const auto owner = ownerOf(source);
 #endif

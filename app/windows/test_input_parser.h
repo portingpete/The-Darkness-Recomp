@@ -24,8 +24,23 @@
 #include <utility>
 #include <vector>
 
-inline constexpr size_t kTestInputMaxLines = 64;
-inline constexpr size_t kTestInputMaxFileBytes = 64 * 4096;
+inline constexpr size_t kTestInputMaxLines = 256;
+inline constexpr size_t kTestInputMaxFileBytes = 256 * 1024;
+
+struct TestMouseMotion {
+    LONG dx, dy;
+    bool fixedRate;
+};
+
+inline std::optional<TestMouseMotion> parseTestMouseMotion(const std::string& line) {
+    std::istringstream fields(line);
+    std::string token, extra;
+    LONG dx, dy;
+    if (!(fields >> token >> dx >> dy) || (fields >> extra) ||
+        (token != "mouse" && token != "mouse125") ||
+        dx < -10000 || dx > 10000 || dy < -10000 || dy > 10000) return {};
+    return TestMouseMotion{dx, dy, token == "mouse125"};
+}
 
 // Newline terminates a command: an append/rewrite must not turn a partially
 // written key or duration into an input event. Preserve CRLF and line indexes.

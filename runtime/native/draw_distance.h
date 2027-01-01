@@ -1,11 +1,13 @@
 #pragma once
+#include <array>
 #include <cstdint>
 
 namespace DarkRecomp::Native {
 // Client draw distance, in world units. Zero (Original) keeps the game's own
 // ranges, which most levels leave unlimited. Otherwise generic client-rendered
-// objects and physics objects farther than this from the camera are not drawn;
-// a level's own shorter range still applies. Characters, pickups and engine
+// objects and physics objects outside this range are culled. For objects
+// spanning the range, use the nearest point on their world bounds. The
+// level's own ranges still apply. Characters, pickups and engine
 // paths always keep the game's ranges. Settings without a saved value use
 // kDefaultDrawDistance (Near), which roughly halves world draws in large open
 // views such as the Chapter 2 village seen from above.
@@ -22,4 +24,10 @@ inline constexpr uint32_t kClientRangeGeneric = 0x10, kClientRangeObject = 0x02,
 // Pure: shorten the generic and object ranges to `units` (squared), keeping a
 // shorter enabled range. Zero leaves everything unchanged.
 void applyDrawDistance(uint32_t& flags, float& genericSquared, float& objectSquared, unsigned units) noexcept;
+
+struct ClientDrawBounds {
+    std::array<float, 3> origin, minimum, maximum;
+};
+bool nearbyLargeSurface(const ClientDrawBounds& bounds, const std::array<float, 3>& camera,
+                        unsigned units, float authoredRange, float originDistanceSquared) noexcept;
 }

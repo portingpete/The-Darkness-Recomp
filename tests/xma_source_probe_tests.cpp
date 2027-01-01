@@ -70,12 +70,12 @@ struct Fixture {
         at.r26.u64=group; at.r30.u64=records+96;
         at.r31.u64=records+160; at.r3.u64=records+160; at.lr=0x828B1898;
     }
-    void observe(bool wrongOutput=false, bool registerMismatch=false) const {
+    void observe(bool wrongOutput=false, bool registerMismatch=false, bool localOpener=false) const {
         std::array<PPCRegister,8> args{};
         args[0].u64=container; args[1].s64=index; args[2].u64=slice;
         args[3].u64=slice+(registerMismatch ? 4u : 0u);
         args[4].u64=file; args[5].u64=0x123456; args[6].u64=0x45678;
-        args[7].u64=frame+104+(wrongOutput ? 4u : 0u);
+        args[7].u64=localOpener ? 0 : frame+104+(wrongOutput ? 4u : 0u);
         const auto before=args;
         ObserveXmaSourceSliceMidAsmHook(args[0],args[1],args[2],args[3],
                                        args[4],args[5],args[6],args[7]);
@@ -141,6 +141,25 @@ void wrapperEffects() {
     fixture.observe(); // No scope after wrapper return.
     p->created(guest.base,1,0x60010040);
     check(sink.lines().empty(),"scope restored after loader exits");
+}
+void waveOpening() {
+    using namespace DarkRecomp::Native;
+    Guest guest; Fixture fixture(guest); Sink sink;
+    auto p=std::make_unique<XmaSourceProbe>(sink.file);
+    invoke(fixture,*p,[](PPCContext&, uint8_t* base) {
+        activeFixture->observe(false, false, true);
+        check(!takeXmaWaveSlice(base+1), "another guest cannot take a pending wave");
+        check(takeXmaWaveSlice(base)==XmaWaveSlice{37,0x123456,0x45678}, "local r16 lost original wave");
+        check(!takeXmaWaveSlice(base), "one opening must not bind a second decoder");
+    });
+    invoke(fixture,*p,[](PPCContext&, uint8_t* base) {
+        activeFixture->observe();
+        ++activeFixture->index;
+        activeFixture->observe();
+        check(!takeXmaWaveSlice(base), "ambiguous opens must fall back to packet matching");
+    });
+    invoke(fixture,*p,[](PPCContext&, uint8_t*) { activeFixture->observe(); });
+    check(!takeXmaWaveSlice(guest.base), "wave survived return from streamed load");
 }
 void validAndQuietUnrelated() {
     Guest guest; Fixture fixture(guest); Sink sink;
@@ -288,6 +307,7 @@ int main(int argc, char** argv) {
     check(DarkRecomp::Native::xmaSourceProbeEnabled()==expected,"enable policy cached per process");
     wrapperEffects();
     if (expected) {
+        waveOpening();
         validAndQuietUnrelated();
         lifecycleAndReuse();
         nestedScope();

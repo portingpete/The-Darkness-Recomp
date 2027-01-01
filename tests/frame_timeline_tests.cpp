@@ -38,6 +38,30 @@ int main() {
                     "header must name GPU and engine columns");
         }
         {
+            // Exercise every delta and the order and units of the published
+            // columns. A nonzero baseline excludes all previous work.
+            const DarkRecomp::RenderWorkCounters baseline{
+                1, 2, 1024, 3, 2048, 3072, 4, 5, 6, 7,
+                10, 11, 12, 13, 14, 8, 4096, 15, 16, 17};
+            const DarkRecomp::RenderWorkCounters total{
+                102, 104, 6656, 106, 8704, 10240, 108, 110, 105, 113,
+                30, 32, 34, 36, 38, 10, 6656, 18, 42, 36};
+            Row r;
+            r.stallSerial = 107;
+            r.work = total.since(baseline);
+            require(std::string(csvHeader()).ends_with(
+                ",draws,image_uploads,image_kib,image_ms,geometry_uploads,geometry_kib,geometry_ms,transient_kib,transient_ms,"
+                "surface_creates,surface_ms,decode_ms,new_vs,vs_compiles,upload_deferred,stall_serial,"
+                "preload_uploads,preload_kib,preload_ms,vs_create_ms,vs_compile_ms,engine_ready_ms\n"), "CSV columns changed");
+            r.engineReadyMs = 123.456;
+            require(formatRow(r).ends_with(
+                ",101,102,5.5,20.000,103,6.5,21.000,7.0,22.000,104,23.000,24.000,105,99,106,107,"
+                "2,2.5,3.000,26.000,19.000,123.456\n"), "render-work delta, units or field order");
+            r.work = total.since(total);
+            require(formatRow(r).ends_with(",0,0.0,0.000,0.000,0.000,123.456\n"), "work leaked across accepted frames");
+            require(formatRow(Row{}).ends_with(",-1.000\n"), "missing ready timestamp");
+        }
+        {
             require(std::fabs(budgetMs(60) - 1000.0 / 60) < 1e-9, "60 FPS budget");
             require(std::fabs(slowThresholdMs(60) - 25.0) < 1e-9, "60 FPS threshold is 1.5x budget");
             require(std::fabs(slowThresholdMs(144) - (1000.0 / 144 + 4.0)) < 1e-9, "high caps keep a 4 ms margin");

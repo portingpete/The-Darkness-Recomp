@@ -1,0 +1,205 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "portingpete/The-Darkness-Recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your extracted Xbox 360 copy of The Darkness. Choose the folder containing default.xex, Content and System.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "default.xex", "ids": ["545407EE"] }
+    }
+  ],
+  "prepare": {
+    "program": ["build_native/Release/DarkRecomp.exe", "usr/share/darkrecomp/release/build_native/Release/DarkRecomp.exe"],
+    "args": ["--prepare", "--game-dir", "{input:game}"],
+    "done": ["{data}/.1414793198.1"],
+    "label": "Verify your Xbox 360 copy and prepare the game profile"
+  },
+  "start": {
+    "program": ["build_native/Release/DarkRecomp.exe", "usr/share/darkrecomp/release/build_native/Release/DarkRecomp.exe"],
+    "args": ["--game-dir", "{input:game}"]
+  },
+  "saves": ["{data}/saves", "{data}/DarkRecomp.settings.ini"],
+  "folders": {
+    "saves": [{ "path": "{data}/saves" }],
+    "data": [{ "path": "{data}" }]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/DarkRecomp.settings.ini" }]
+    }
+  ],
+  "settings": [
+    {
+      "id": "window", "label": "Window mode", "group": "Display",
+      "choices": [
+        { "label": "Borderless fullscreen", "set": { "Display/Fullscreen": "1" } },
+        { "label": "Windowed", "set": { "Display/Fullscreen": "0" } }
+      ],
+      "defaults": { "Display/Fullscreen": "1" }
+    },
+    {
+      "id": "resolution", "label": "Render resolution", "group": "Display",
+      "help": "Applies at launch. Lower resolutions reduce GPU load. At 16:9, starting at 360p also allows live switches to 720p or 1080p in the game menu.",
+      "choices": [
+        { "label": "360p", "set": { "Display/RenderHeight": "360" } },
+        { "label": "432p", "set": { "Display/RenderHeight": "432" } },
+        { "label": "480p", "set": { "Display/RenderHeight": "480" } },
+        { "label": "540p", "set": { "Display/RenderHeight": "540" } },
+        { "label": "600p", "set": { "Display/RenderHeight": "600" } },
+        { "label": "720p", "set": { "Display/RenderHeight": "720" } },
+        { "label": "900p", "set": { "Display/RenderHeight": "900" } },
+        { "label": "1080p", "set": { "Display/RenderHeight": "1080" } },
+        { "label": "1440p", "set": { "Display/RenderHeight": "1440" } },
+        { "label": "2160p", "set": { "Display/RenderHeight": "2160" } }
+      ],
+      "defaults": { "Display/RenderHeight": "720" }
+    },
+    {
+      "id": "fps", "label": "Frame rate limit", "group": "Display",
+      "choices": [
+        { "label": "30 FPS", "set": { "Display/FrameRateLimit": "30" } },
+        { "label": "40 FPS", "set": { "Display/FrameRateLimit": "40" } },
+        { "label": "60 FPS", "set": { "Display/FrameRateLimit": "60" } },
+        { "label": "90 FPS", "set": { "Display/FrameRateLimit": "90" } },
+        { "label": "120 FPS", "set": { "Display/FrameRateLimit": "120" } },
+        { "label": "144 FPS", "set": { "Display/FrameRateLimit": "144" } },
+        { "label": "Unlimited", "set": { "Display/FrameRateLimit": "0" } }
+      ],
+      "defaults": { "Display/FrameRateLimit": "60" }
+    },
+    {
+      "id": "vsync", "label": "Vertical sync", "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "Display/VerticalSync": "0" } },
+        { "label": "On", "set": { "Display/VerticalSync": "1" } }
+      ],
+      "defaults": { "Display/VerticalSync": "0" }
+    },
+    {
+      "id": "distance", "label": "Object draw distance", "group": "Display",
+      "help": "Shorter distances reduce the number of distant props in open areas. Original uses the game's own limits.",
+      "choices": [
+        { "label": "Very near", "set": { "Display/DrawDistance": "1000" } },
+        { "label": "Near", "set": { "Display/DrawDistance": "1500" } },
+        { "label": "Medium", "set": { "Display/DrawDistance": "2000" } },
+        { "label": "Far", "set": { "Display/DrawDistance": "3000" } },
+        { "label": "Original", "set": { "Display/DrawDistance": "0" } }
+      ],
+      "defaults": { "Display/DrawDistance": "1500" }
+    },
+    {
+      "id": "bloom", "label": "Bloom", "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "Display/Bloom": "0" } },
+        { "label": "On", "set": { "Display/Bloom": "1" } }
+      ],
+      "defaults": { "Display/Bloom": "1" }
+    },
+    {
+      "id": "counter", "label": "Show frame rate", "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "Display/ShowFps": "0" } },
+        { "label": "On", "set": { "Display/ShowFps": "1" } }
+      ],
+      "defaults": { "Display/ShowFps": "0" }
+    },
+    {
+      "id": "gpu", "label": "Graphics processor", "group": "Display", "in": "args",
+      "help": "On a laptop with two GPUs, choose high performance for the dedicated GPU or use your system preference.",
+      "choices": [
+        { "label": "High performance", "args": ["--gpu", "high-performance"] },
+        { "label": "System default", "args": ["--gpu", "system"] },
+        { "label": "Power saving", "args": ["--gpu", "power-saving"] }
+      ]
+    },
+    {
+      "id": "frame_queue", "label": "Frame queue", "group": "Display", "in": "args",
+      "help": "Try Paced if camera turns skip despite a steady frame rate. Return to Buffered if performance drops.",
+      "choices": [
+        { "label": "Buffered", "args": ["--frame-queue", "buffered"] },
+        { "label": "Paced (experimental)", "args": ["--frame-queue", "paced"] }
+      ]
+    },
+    {
+      "id": "cpu_wait", "label": "CPU use between frames", "group": "Display", "in": "args",
+      "help": "If one CPU core stays busy, try waiting for work. Switch back to Standard if frame pacing gets worse.",
+      "choices": [
+        { "label": "Standard", "args": ["--app-poll", "yield"] },
+        { "label": "Wait for work (experimental)", "args": ["--app-poll", "notify"] }
+      ]
+    },
+    {
+      "id": "flicker", "label": "Reduce light flicker", "group": "Accessibility",
+      "choices": [
+        { "label": "Off", "set": { "Display/ReduceLightFlicker": "0" } },
+        { "label": "On", "set": { "Display/ReduceLightFlicker": "1" } }
+      ],
+      "defaults": { "Display/ReduceLightFlicker": "0" }
+    },
+    {
+      "id": "subtitle_size", "label": "Subtitle size", "group": "Accessibility",
+      "choices": [
+        { "label": "100%", "set": { "Display/SubtitleScalePercent": "100" } },
+        { "label": "125%", "set": { "Display/SubtitleScalePercent": "125" } },
+        { "label": "150%", "set": { "Display/SubtitleScalePercent": "150" } },
+        { "label": "175%", "set": { "Display/SubtitleScalePercent": "175" } },
+        { "label": "200%", "set": { "Display/SubtitleScalePercent": "200" } }
+      ],
+      "defaults": { "Display/SubtitleScalePercent": "100" }
+    },
+    {
+      "id": "controller", "label": "Controller input", "group": "Controls", "in": "args",
+      "help": "Automatic checks both XInput and DualSense. For Steam Input use the Gamepad layout and choose XInput. For a direct PS5 connection, turn off Steam Input for this game and choose DualSense.",
+      "choices": [
+        { "label": "Automatic", "args": ["--controller", "auto"] },
+        { "label": "XInput / Steam Input", "args": ["--controller", "xinput"] },
+        { "label": "DualSense USB / Bluetooth", "args": ["--controller", "dualsense"] }
+      ]
+    },
+    {
+      "id": "mouse_smoothing", "label": "Mouse smoothing", "group": "Controls", "in": "args",
+      "help": "Spread uneven mouse input over 16 ms. This can smooth camera movement at the cost of a little input delay.",
+      "choices": [
+        { "label": "Off", "args": ["--mouse-smoothing", "off"] },
+        { "label": "On", "args": ["--mouse-smoothing", "on"] }
+      ]
+    },
+    {
+      "id": "combat_assists", "label": "Combat assists", "group": "Accessibility", "in": "args",
+      "help": "Apply F5 assists on launch. Infinite ammo preserves loaded rounds. Scripted events can still occur. Assisted sessions are casual and disable live Proton achievement export.",
+      "choices": [
+        { "label": "Off", "args": [] },
+        { "label": "Invincible", "args": ["--invincible"] },
+        { "label": "Infinite ammo", "args": ["--infinite-ammo"] },
+        { "label": "Invincible and infinite ammo", "args": ["--invincible", "--infinite-ammo"] }
+      ]
+    },
+    {
+      "id": "shader_workers", "label": "Shader compilation at startup", "group": "Graphics", "in": "args",
+      "help": "Automatic uses up to three helper threads. Limit compilation if the system runs low on memory during startup.",
+      "choices": [
+        { "label": "Automatic", "args": ["--shader-workers", "3"] },
+        { "label": "Up to two helpers", "args": ["--shader-workers", "2"] },
+        { "label": "One helper", "args": ["--shader-workers", "1"] },
+        { "label": "Single thread", "args": ["--shader-workers", "0"] }
+      ]
+    },
+    {
+      "id": "texture_storage", "label": "Texture storage", "group": "Graphics", "in": "args",
+      "help": "Original BC uses the game's compressed textures where available to reduce GPU cache pressure. Try RGBA if a texture looks wrong.",
+      "choices": [
+        { "label": "RGBA", "args": ["--texture-storage", "rgba"] },
+        { "label": "Original BC (experimental)", "args": ["--texture-storage", "original-bc"] }
+      ]
+    }
+  ],
+  "actions": [
+    { "id": "saves", "label": "Open saves", "open": "saves" },
+    { "id": "data", "label": "Open user data", "open": "data" }
+  ],
+  "system": { "windows": { "graphics": { "d3d11": "11.0" } } }
+}

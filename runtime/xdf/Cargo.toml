@@ -1,0 +1,16 @@
+[package]
+name = "dark-xdf"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+miniz_oxide = { version = "=0.9.1", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+codegen-units = 2

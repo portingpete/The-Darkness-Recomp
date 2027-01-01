@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <span>
@@ -143,10 +144,15 @@ void uncachedMenu(Bytes& bytes, size_t originalMenuSize) {
     std::copy(privateName.begin(), privateName.end(), bytes.begin() + 8 + menuAt);
 }
 
-std::pair<std::string, std::string> sourceHashes(const std::filesystem::path& path) {
-    const auto bytes = read(path, 132);
+constexpr std::string_view patchMagic = "DRMENU01";
+struct Sources { std::string menu, archive; bool patched; };
+Sources sourceHashes(const std::filesystem::path& path) {
+    const auto bytes = read(path, 142);
     std::string text(bytes.begin(), bytes.end());
     text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+    const bool patched = text.starts_with(patchMagic) && text.size() > patchMagic.size()
+                         && text[patchMagic.size()] == '\n';
+    if (patched) text.erase(0, patchMagic.size() + 1);
     if (text.size() != 130 || text[64] != '\n' || text[129] != '\n')
         throw std::runtime_error("invalid native menu source hashes");
     auto valid = [](std::string_view value) {
@@ -156,7 +162,31 @@ std::pair<std::string, std::string> sourceHashes(const std::filesystem::path& pa
     };
     const auto menu = text.substr(0, 64), archive = text.substr(65, 64);
     if (!valid(menu) || !valid(archive)) throw std::runtime_error("invalid native menu source hashes");
-    return {menu, archive};
+    return {menu, archive, patched};
+}
+
+#if defined(DARK_XDF_TEXTURES)
+extern "C" uint32_t dark_menu_patch(const uint8_t*, uint32_t, const uint8_t*, uint32_t, uint8_t*, uint32_t);
+#endif
+
+Bytes applyPatch(const Bytes& original, const std::filesystem::path& path) {
+#if defined(DARK_XDF_TEXTURES)
+    const auto patch = read(path, 1024 * 1024);
+    constexpr size_t digestAt = patchMagic.size() + 4, commands = digestAt + 64;
+    const std::string_view header(reinterpret_cast<const char*>(patch.data()), patch.size());
+    if (!header.starts_with(patchMagic) || patch.size() <= commands)
+        throw std::runtime_error("invalid menu patch header");
+    const auto size = word(patch, patchMagic.size());
+    if (!size || size > 128 * 1024 * 1024) throw std::runtime_error("invalid menu patch size");
+    Bytes output(size);
+    if (!dark_menu_patch(original.data(), uint32_t(original.size()), patch.data() + commands,
+                         uint32_t(patch.size() - commands), output.data(), size) ||
+        hash(output) != header.substr(digestAt, 64))
+        throw std::runtime_error("invalid menu patch or output checksum");
+    return output;
+#else
+    throw std::runtime_error("menu patch decoder unavailable");
+#endif
 }
 
 void store(const std::filesystem::path& path, const Bytes& bytes) {
@@ -165,8 +195,14 @@ void store(const std::filesystem::path& path, const Bytes& bytes) {
         return;
     }
     std::filesystem::create_directories(path.parent_path());
-    const auto temporary = path.wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
-                           L"." + std::to_wstring(GetTickCount64());
+    // Appending a suffix can push an otherwise usable launcher profile past
+    // MAX_PATH. Both numbers fit in ten digits, so this sibling is at most
+    // as long as GameContext_Create.pc.xdf. CREATE_NEW still protects a
+    // pre-existing file and the rename stays on the same filesystem.
+    static std::atomic<uint32_t> sequence{uint32_t(GetTickCount64())};
+    const auto temporary = path.parent_path() /
+        (std::to_wstring(GetCurrentProcessId()) + L"." +
+         std::to_wstring(sequence.fetch_add(1, std::memory_order_relaxed)) + L".tmp");
     HANDLE output = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
     if (output == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot create private menu cache");
@@ -188,24 +224,46 @@ NativeMenuAssets prepareNativeMenuAssets(const std::filesystem::path& gameDirect
                                         const std::filesystem::path& cacheDirectory) noexcept {
     try {
         const auto cacheRoot = userDataCacheDirectory(gameDirectory, cacheDirectory, L"build_native/run/native-menu");
-        const auto menuPath = bundledAssetsDirectory / (russianMenu ? L"CubeWnd.pc.ru.xcr" : L"CubeWnd.pc.xcr");
+        auto menuPath = bundledAssetsDirectory / (russianMenu ? L"CubeWnd.pc.ru.xcr" : L"CubeWnd.pc.xcr");
         const auto archivePath = bundledAssetsDirectory / L"GameContext_Create.pc.xdf";
-        const auto [menuHash, archiveHash] = sourceHashes(bundledAssetsDirectory / L"CubeWnd.pc.xcr.source.sha256");
+        const auto [menuHash, archiveHash, patched] = sourceHashes(bundledAssetsDirectory / L"CubeWnd.pc.xcr.source.sha256");
         const auto sourceMenu = read(gameDirectory / L"Content/Gui/CubeWnd.xcr");
         if (hash(sourceMenu) != menuHash) {
             std::fputs("[Menu] Dump menu differs from the PC menu source; using original menus.\n", stderr);
             return {};
         }
-        read(menuPath);
         auto sourceArchive = read(gameDirectory / L"Content/Xdf/GameContext_Create.XDF");
-        if (!russianMenu && hash(sourceArchive) == archiveHash) {
-            read(archivePath);
-            return {menuPath, archivePath};
+        if (patched) {
+            // Releases carry only the edits. Rebuild under the active profile,
+            // keeping the installed game, release and other profiles untouched.
+            const auto menu = applyPatch(sourceMenu, menuPath);
+            if (hash(sourceArchive) == archiveHash)
+                sourceArchive = applyPatch(sourceArchive, archivePath);
+            else
+                uncachedMenu(sourceArchive, sourceMenu.size());
+            menuPath = cacheRoot / (hash(menu) + ".xcr");
+            requireOrdinaryUserDataPath(menuPath, UserDataPathKind::File);
+            store(menuPath, menu);
+        } else {
+            // Local builds still produce complete private menu files.
+            const auto localMenu = read(menuPath);
+            if (std::string_view(reinterpret_cast<const char*>(localMenu.data()), localMenu.size()).starts_with(patchMagic))
+                throw std::runtime_error("menu patch without its matching source file");
+            if (!russianMenu && hash(sourceArchive) == archiveHash) {
+                read(archivePath);
+                return {menuPath, archivePath};
+            }
+            uncachedMenu(sourceArchive, sourceMenu.size());
         }
-        uncachedMenu(sourceArchive, sourceMenu.size());
-        const auto privateArchive = cacheRoot /
-            hash(sourceArchive) / L"GameContext_Create.pc.xdf";
-        if (!cacheDirectory.empty()) requireOrdinaryUserDataPath(privateArchive, UserDataPathKind::File);
+        const auto digest = hash(sourceArchive);
+        auto privateArchive = cacheRoot / digest / L"GameContext_Create.pc.xdf";
+#if defined(_WIN32)
+        // Keep existing cache entries usable. If even the final path is too
+        // long for Win32, use the same full content hash as the filename.
+        if (privateArchive.native().size() >= MAX_PATH)
+            privateArchive = cacheRoot / (digest + ".xdf");
+#endif
+        if (patched || !cacheDirectory.empty()) requireOrdinaryUserDataPath(privateArchive, UserDataPathKind::File);
         store(privateArchive, sourceArchive);
         std::fputs("[Menu] Preserving this dump's startup assets; PC menu reads use the loose override.\n", stderr);
         return {menuPath, privateArchive};

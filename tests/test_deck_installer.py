@@ -84,13 +84,25 @@ Path(os.environ["DECK_SETUP_CAPTURE"]).write_text(
     json.dumps({"argv": args, "cwd": os.getcwd()}), encoding="utf-8"
 )
 install = Path(args[args.index("--install-dir") + 1])
-install.mkdir(parents=True, exist_ok=True)
+install.mkdir(mode=0o700, parents=True, exist_ok=True)
 # This is an inert test fixture, and the installer must never execute it.
 (install / "play-linux.sh").write_text("#!/bin/sh\nexit 93\n", encoding="utf-8")
 (install / "play-linux.sh").chmod(0o755)
 if os.environ.get("DECK_SETUP_FAIL") == "1":
     print("backend fixture failure", file=sys.stderr)
     raise SystemExit(37)
+release = install / "game/build_native/Release"
+release.mkdir(parents=True, exist_ok=True)
+source = Path(args[args.index("--source") + 1])
+binary, = (p for p in (source / "build_native/Release").iterdir() if p.name.lower() == "darkrecomp.exe")
+(release / binary.name).write_bytes(b"fixture")
+launch = install / "game/Launch.sh"
+launch.write_text("#!/bin/sh\nexit 94\n")
+launch.chmod(0o755)
+if os.environ.get("DECK_SETUP_INCOMPLETE") == "marker":
+    (install / ".darkrecomp-update").write_text("setup in progress")
+if os.environ.get("DECK_SETUP_INCOMPLETE") != "manifest":
+    (install / "LINUX_SETUP.json").write_text("{}")
 '''
 
 
@@ -161,6 +173,8 @@ class DeckInstallerProcessTests(unittest.TestCase):
         self.qdbus_record = self.root / "qdbus call.json"
 
         self.env = os.environ.copy()
+        for variable in ("APPIMAGE", "RECOMPLAUNCHER_DATA", "DECK_SETUP_INCOMPLETE"):
+            self.env.pop(variable, None)
         system_path = os.pathsep.join(path for path in ("/usr/bin", "/bin") if Path(path).is_dir())
         self.env.update(
             {
@@ -193,7 +207,7 @@ class DeckInstallerProcessTests(unittest.TestCase):
             {"code": 0},
         )
 
-    def run_installer(self, *args, binary=BINARY, extra_env=None):
+    def run_installer(self, *args, binary=BINARY, extra_env=None, umask=-1):
         environment = self.env.copy()
         if extra_env:
             environment.update(extra_env)
@@ -201,6 +215,7 @@ class DeckInstallerProcessTests(unittest.TestCase):
             [str(binary), *map(str, args)],
             cwd=self.root,
             env=environment,
+            umask=umask,
             text=True,
             capture_output=True,
             timeout=30,
@@ -274,6 +289,209 @@ class DeckInstallerProcessTests(unittest.TestCase):
         self.assertEqual(len(self.dialog_calls()), 1)
         self.assertIn("--getexistingdirectory", self.dialog_calls()[0]["args"])
 
+    def installed_fixture(self, install):
+        install.mkdir(mode=0o700, parents=True)
+        (install / "LINUX_SETUP.json").write_text("{}", encoding="ascii")
+        binary = install / "game/build_native/Release/DarkRecomp.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"fixture")
+        executable(install / "game/Launch.sh", "#!/bin/sh\nexit 94\n")
+        capture = self.root / "play argv"
+        executable(install / "play-linux.sh",
+                   '#!/bin/sh\nprintf "%s\\0" "$@" > "$PLAY_CAPTURE"\nexit 37\n')
+        return capture
+
+    def test_mixed_case_release_name_survives_apprun_setup_and_relaunch(self):
+        original = self.source / "build_native/Release/DarkRecomp.exe"
+        original.rename(original.with_name("DARKRECOMP.EXE"))
+        bundled_binary, _, _ = self.bundled_layout()
+        app_run = bundled_binary.parents[2] / "AppRun"
+        executable(app_run, (ROOT / "tools/appimage/AppRun").read_text(encoding="utf-8"))
+        image = self.root / "package name.AppImage"
+        install = image.parent / "The-Darkness-Recomp-data"
+        environment = {"APPIMAGE": str(image)}
+        result = self.run_installer("--yes", "--game-dir", self.game, binary=app_run,
+                                    extra_env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = install / "game/build_native/Release/DARKRECOMP.EXE"
+        self.assertIn(str(target), result.stdout)
+        self.assertTrue((install / "LINUX_SETUP.json").is_file())
+        self.setup_capture.unlink()
+        executable(install / "play-linux.sh", "#!/bin/sh\nexit 37\n")
+        result = self.run_installer("--yes", "--play", binary=app_run, extra_env=environment)
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertFalse(self.setup_capture.exists())
+
+    def test_backend_success_without_commit_does_not_publish_a_shortcut(self):
+        for fault, diagnostic in (("manifest", "LINUX_SETUP.json"), ("marker", "with the same source")):
+            with self.subTest(fault=fault):
+                install = self.destination_parent / fault
+                result = self.run_installer("--yes", "--setup", "--source", self.source, "--game-dir",
+                                            self.game, "--install-dir", install,
+                                            extra_env={"DECK_SETUP_INCOMPLETE": fault})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertIn("Full log:", result.stderr)
+                self.assertFalse((install / "Play-The-Darkness.desktop").exists())
+                self.assertNotIn("Installation complete.", result.stdout)
+
+    def test_damaged_release_does_not_dispatch_play_or_restart_setup(self):
+        capture = self.installed_fixture(self.install)
+        binary = self.install / "game/build_native/Release/DarkRecomp.exe"
+        alternate = binary.with_name("DARKRECOMP.EXE")
+        script = self.install / "game/Launch.sh"
+
+        def rejected(detail):
+            result = self.run_installer("--yes", "--play", "--install-dir", self.install,
+                                        extra_env={"PLAY_CAPTURE": str(capture)})
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(detail, result.stderr)
+            self.assertFalse(capture.exists())
+            self.assertFalse(self.setup_capture.exists())
+
+        alternate.write_bytes(b"duplicate")
+        rejected("Multiple files")
+        alternate.unlink()
+        binary.rename(alternate)
+        target = self.root / "unmanaged"
+        alternate.rename(target)
+        alternate.symlink_to(target)
+        rejected("DarkRecomp.exe")
+        alternate.unlink()
+        target.rename(alternate)
+        script.chmod(0o644)
+        rejected("Launch.sh")
+        script.unlink()
+        rejected("Launch.sh")
+
+    def test_unfinished_update_never_runs_the_old_launcher(self):
+        capture = self.installed_fixture(self.install)
+        marker = self.install / ".darkrecomp-update"
+        marker.write_text("setup in progress")
+        result = self.run_installer("--install-dir", self.install, "--play", "--yes",
+                                    extra_env={"PLAY_CAPTURE": str(capture)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("incomplete", result.stderr)
+        self.assertIn("--setup", result.stderr)
+        self.assertFalse(capture.exists())
+        self.assertFalse(self.setup_capture.exists())
+        self.assertEqual(marker.read_text(), "setup in progress")
+
+    def test_aliased_install_never_runs_setup_play_or_creates_a_log(self):
+        capture = self.installed_fixture(self.install)
+        alias = self.root / "install alias"
+        alias.symlink_to(self.destination_parent, target_is_directory=True)
+        for flags in (["--play"], ["--setup", "--source", self.source, "--game-dir", self.game]):
+            with self.subTest(flags=flags):
+                result = self.run_installer("--yes", "--install-dir", alias / self.install.name,
+                                            *flags, extra_env={"PLAY_CAPTURE": str(capture)})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("symlink", result.stderr)
+                self.assertFalse(capture.exists())
+                self.assertFalse(self.setup_capture.exists())
+                self.assertFalse(list(self.install.glob("darkrecomp-setup-*")))
+
+    def test_linked_game_subdirectory_cannot_trigger_installed_play(self):
+        capture = self.installed_fixture(self.install)
+        game = self.install / "game"
+        game.rename(self.root / "external")
+        game.symlink_to(self.root / "external", target_is_directory=True)
+        result = self.run_installer("--yes", "--install-dir", self.install, "--play",
+                                    extra_env={"PLAY_CAPTURE": str(capture)})
+        self.assertIn("symlink", result.stderr)
+        self.assertFalse(capture.exists())
+
+    def test_managed_install_forwards_relative_paths_from_the_caller(self):
+        data = self.root / "profile & saves"
+        capture = self.installed_fixture(data / "linux-install")
+        env = {"RECOMPLAUNCHER_DATA": str(data), "PLAY_CAPTURE": str(capture),
+               "APPIMAGE": str(self.root / "unrelated.AppImage")}
+        result = self.run_installer("--gpu", "power-saving", "--frame-queue", "paced",
+                                    "--", "--game",
+                                    Path(self.game.name) / "default.xex", "--audio-pack", "my voices",
+                                    "--windowed", "--app-poll", "original", "--shader-workers", "0",
+                                    extra_env=env)
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(capture.read_bytes().split(b"\0"), [
+            b"--game-dir", os.fsencode(self.game), b"--gpu", b"power-saving",
+            b"--frame-queue", b"paced", b"--audio-pack", os.fsencode(self.root / "my voices"), b"--windowed",
+            b"--app-poll", b"original", b"--shader-workers", b"0", b""])
+        capture.unlink()
+        conflict = self.run_installer("--game-dir", self.game, "--", "--game", "other", extra_env=env)
+        self.assertIn("Select the game once", conflict.stderr)
+        self.assertFalse(capture.exists())
+        self.assertFalse(self.setup_capture.exists())
+
+    def test_first_setup_retains_prepare_game_path(self):
+        capture = self.root / 'headless preparation'
+        backend = self.source / 'tools/setup_linux.py'
+        play = '#!/bin/sh\nprintf "%s\\0" "$@" > "$PLAY_CAPTURE"\n'
+        backend.write_text(FAKE_SETUP + f"\n(install / 'play-linux.sh').write_text({play!r})\n",
+                           encoding='utf-8')
+        result = self.run_installer("--yes", "--source", self.source, "--install-dir", self.install,
+                                    "--", "--prepare", "--game-dir", self.game.name,
+                                    extra_env={"PLAY_CAPTURE": str(capture)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(capture.read_bytes(), b"--game-dir\0" + os.fsencode(self.game) + b"\0--prepare\0")
+
+    def test_managed_source_wizard_uses_its_default_unless_asked(self):
+        self.install_dialog("kdialog")
+        managed = self.root / "managed data"
+        env = {"RECOMPLAUNCHER_DATA": str(managed)}
+        options = ["--source", self.source, "--game-dir", self.game]
+        self.configure_responses({"code": 0})
+        result = self.run_installer(*options, extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("--getexistingdirectory" in rec["args"] for rec in self.dialog_calls()))
+        args = json.loads(self.setup_capture.read_text())["argv"]
+        self.assertEqual(args[args.index("--install-dir") + 1], str(managed / "linux-install"))
+
+        self.configure_responses({"code": 0, "stdout": str(self.destination_parent) + "\n"}, {"code": 0})
+        result = self.run_installer(*options, "--choose-install-dir", extra_env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any("--getexistingdirectory" in rec["args"] for rec in self.dialog_calls()))
+        args = json.loads(self.setup_capture.read_text())["argv"]
+        self.assertEqual(args[args.index("--install-dir") + 1], str(self.install))
+
+    def test_explicit_install_precedes_managed_and_profile_can_be_overridden(self):
+        capture = self.installed_fixture(self.install)
+        data = self.root / "managed data"
+        result = self.run_installer("--build-dir", self.install, "--user-data-dir", "external profile",
+                                    extra_env={"RECOMPLAUNCHER_DATA": str(data), "PLAY_CAPTURE": str(capture)})
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(capture.read_bytes().split(b"\0"), [
+            b"--user-data-dir", os.fsencode(self.root / "external profile"), b""])
+        self.assertFalse(data.exists())
+
+    def test_relaunch_uses_portable_install_without_setup_or_dialog(self):
+        image = self.root / "package name.AppImage"
+        install = image.parent / "The-Darkness-Recomp-data"
+        capture = self.installed_fixture(install)
+        result = self.run_installer("--rom", self.game / "default.xex", "--fullscreen", "--", "one & two",
+                                    extra_env={"APPIMAGE": str(image), "PLAY_CAPTURE": str(capture)})
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertEqual(capture.read_bytes(),
+                         b"--game-dir\0" + os.fsencode(self.game) + b"\0--fullscreen\0one & two\0")
+        # Resolve a relative selection in the caller, before exec changes directory.
+        for flag, value in (("--game", Path(self.game.name) / "default.xex"),
+                            ("--game-dir", self.game.name),
+                            ("--rom", Path(self.game.name) / "default.xex")):
+            with self.subTest(flag=flag):
+                result = self.run_installer(flag, value,
+                                            extra_env={"APPIMAGE": str(image), "PLAY_CAPTURE": str(capture)})
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertEqual(capture.read_bytes(), b"--game-dir\0" + os.fsencode(self.game) + b"\0")
+        missing = self.run_installer("--game-dir", self.root / "missing", "--play", "--yes",
+                                     extra_env={"APPIMAGE": str(image), "PLAY_CAPTURE": str(capture)})
+        self.assertNotEqual(missing.returncode, 37)
+        self.assertIn("Cannot read game dump", missing.stderr)
+        replay = self.run_installer("--windowed",
+                                    extra_env={"APPIMAGE": str(image), "PLAY_CAPTURE": str(capture)})
+        self.assertEqual(replay.returncode, 37, replay.stderr)
+        self.assertEqual(capture.read_bytes(), b"--windowed\0")
+        self.assertFalse(self.setup_capture.exists())
+        self.assertFalse(self.dialog_records.exists())
+
     def test_destination_picker_cancellation_has_no_install_side_effects(self):
         self.install_dialog("kdialog")
         self.configure_responses(
@@ -325,6 +543,7 @@ class DeckInstallerProcessTests(unittest.TestCase):
             "--proton-archive",
             self.proton_archive,
             "--skip-download",
+            umask=0o022,
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -362,6 +581,16 @@ class DeckInstallerProcessTests(unittest.TestCase):
                 [":1.42", "/MainApplication", "close"],
             ],
         )
+
+    def test_desktop_shortcut_respects_private_umask(self):
+        result = self.run_installer(
+            "--yes", "--setup", "--source", self.source, "--game-dir", self.game,
+            "--install-dir", self.install, "--skip-download", umask=0o077,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        launcher = self.install / "Play-The-Darkness.desktop"
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(os.access(launcher, os.X_OK))
 
     def test_zenity_fallback_closes_its_progress_process(self):
         self.install_dialog("zenity")
@@ -442,7 +671,7 @@ class DeckInstallerProcessTests(unittest.TestCase):
         self.assertEqual(self.parent_snapshot(), snapshot)
         self.assertFalse(self.dialog_records.exists(), "--yes should not open a GUI")
 
-    def test_bundled_layout_uses_sibling_engine_instead_of_release_tools_script(self):
+    def bundled_layout(self):
         appdir = self.root / "synthetic AppDir"
         bundled_binary = appdir / "usr" / "bin" / "darkrecomp-deck-installer"
         release = appdir / "usr" / "share" / "darkrecomp" / "release"
@@ -452,6 +681,27 @@ class DeckInstallerProcessTests(unittest.TestCase):
         bundled_binary.chmod(0o755)
         shutil.copytree(self.source, release)
         engine.write_text(FAKE_SETUP, encoding="utf-8")
+        return bundled_binary, release, engine
+
+    def test_same_explicit_dump_reaches_first_and_later_play(self):
+        binary, _, engine = self.bundled_layout()
+        capture = self.root / "play arguments"
+        play = '#!/bin/sh\nprintf "%s\\0" "$@" > "$PLAY_CAPTURE"\n'
+        engine.write_text(FAKE_SETUP + f"""
+(install / 'play-linux.sh').write_text({play!r})
+""", encoding="utf-8")
+        for first in (True, False):
+            result = self.run_installer("--yes", "--rom", self.game / "default.xex",
+                                        "--install-dir", self.install, "--play",
+                                        binary=binary, extra_env={"PLAY_CAPTURE": str(capture)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.setup_capture.exists(), first)
+            self.assertEqual(capture.read_bytes().split(b"\0"), [b"--game-dir", os.fsencode(self.game), b""])
+            self.setup_capture.unlink(missing_ok=True)
+            capture.unlink()
+
+    def test_bundled_layout_uses_sibling_engine_instead_of_release_tools_script(self):
+        bundled_binary, release, _ = self.bundled_layout()
 
         poison_capture = self.root / "release tools script was used"
         (release / "tools" / "setup_linux.py").write_text(

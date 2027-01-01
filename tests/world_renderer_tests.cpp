@@ -1522,6 +1522,14 @@ static void passes(ID3D11Device* device,ID3D11DeviceContext* context) {
         require(halfFloat(h[face])>.01 && halfFloat(h[1-face])==0 && halfFloat(h[2])==0,"Resolved cube faces alias or select wrong axis");
     }
     {
+        ComPtr<ID3D11ShaderResourceView> srv;context->PSGetShaderResources(4,1,&srv);
+        require(srv!=nullptr,"Resolved cube view missing");
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc{};srv->GetDesc(&desc);
+        require(desc.ViewDimension==D3D11_SRV_DIMENSION_TEXTURECUBE &&
+                desc.TextureCube.MostDetailedMip==0 && desc.TextureCube.MipLevels==1,
+                "Resolved cube view type or mip range changed");
+    }
+    {
         auto cube=std::make_shared<ColorImage>();cube->width=cube->height=8;cube->faces=6;
         cube->authoredMips=true;cube->firstMip=1;cube->mips.resize(3);
         for(unsigned mip=1;mip<4;++mip) {
@@ -2001,10 +2009,11 @@ static void worldRendererDebugContract(ID3D11Device* device) {
 int main(int argc,char** argv) {
     ComPtr<ID3D11Device> device;
     try {
-        bool eyeGlowOnly=false,promptOnly=false,packedPagesOnly=false;
+        bool eyeGlowOnly=false,promptOnly=false,packedPagesOnly=false,portableMsaa=false;
         bool warp=false,cpuOnly=false,colorGradeOnly=false,guiFadeOnly=false,resolutionSwitchOnly=false,frontbufferOnly=false,clipPlanesOnly=false,bloomOnly=false,postCopyOnly=false,finalCaptureOnly=false,armBloomOnly=false,textureBudgetOnly=false,subtitleFontOnly=false,screenFogCompilerOnly=false;
         for(int i=1;i<argc;++i) {
             if(std::strcmp(argv[i],"--warp")==0)warp=true;
+            else if(std::strcmp(argv[i],"--portable-msaa-oracle")==0)portableMsaa=true;
             else if(std::strcmp(argv[i],"--eye-glow-only")==0)eyeGlowOnly=true;
             else if(std::strcmp(argv[i],"--prompt-only")==0)promptOnly=true;
             else if(std::strcmp(argv[i],"--cpu-only")==0)cpuOnly=true;
@@ -2021,10 +2030,12 @@ int main(int argc,char** argv) {
             else if(std::strcmp(argv[i],"--packed-pages-only")==0)packedPagesOnly=true;
             else if(std::strcmp(argv[i],"--subtitle-font-only")==0)subtitleFontOnly=true;
             else if(std::strcmp(argv[i],"--screen-fog-compiler-only")==0)screenFogCompilerOnly=true;
-            else throw std::runtime_error("Unknown argument; expected --warp, --cpu-only, --color-grade-only, --gui-fade-only, --resolution-switch-only, --frontbuffer-only, --clip-planes-only, --bloom-only, --post-copy-only, --final-capture-only, --arm-bloom-only, --texture-budget-only, --subtitle-font-only or --screen-fog-compiler-only");
+            else throw std::runtime_error("Unknown argument; expected --warp, --portable-msaa-oracle, --cpu-only, --color-grade-only, --gui-fade-only, --resolution-switch-only, --frontbuffer-only, --clip-planes-only, --bloom-only, --post-copy-only, --final-capture-only, --arm-bloom-only, --texture-budget-only, --subtitle-font-only or --screen-fog-compiler-only");
         }
         require(unsigned(promptOnly)+unsigned(eyeGlowOnly)+unsigned(cpuOnly)+unsigned(colorGradeOnly)+unsigned(guiFadeOnly)+unsigned(resolutionSwitchOnly)+unsigned(frontbufferOnly)+unsigned(clipPlanesOnly)+unsigned(bloomOnly)+unsigned(postCopyOnly)+unsigned(finalCaptureOnly)+unsigned(armBloomOnly)+unsigned(textureBudgetOnly)+unsigned(subtitleFontOnly)+unsigned(screenFogCompilerOnly)<=1,
             "Focused contract modes are mutually exclusive");
+        require(!portableMsaa || argc==2+int(warp),
+                "--portable-msaa-oracle requires the full renderer test");
         if(screenFogCompilerOnly) {
             WorldRendererD3D11::validateScreenFogShaderCompiler();return 0;
         }
@@ -2278,7 +2289,7 @@ int main(int argc,char** argv) {
         format19GpuContract(device.Get(),context.Get());
         shadowExtrusionGpuContract(device.Get(),context.Get());
         passes(device.Get(),context.Get());
-        worldMsaaContract(device.Get(),context.Get());
+        worldMsaaContract(device.Get(),context.Get(),portableMsaa);
         colorGradeChainContract(device.Get(),context.Get());
         colorGradeChainContract(device.Get(),context.Get(),26,4);
         colorGradeEligibilityContract(device.Get(),context.Get());

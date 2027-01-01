@@ -75,39 +75,59 @@ fn encode(
     filter: &str,
     file: &File,
     keyframes_only: bool,
+    mpeg_rate: Option<(u32, u32)>,
 ) -> Result<()> {
     let mut command = Command::new(program);
-    command
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-xerror",
-            "-protocol_whitelist",
-            "file",
-            "-i",
-        ])
-        .arg(input)
-        .args([
-            "-map",
-            "0:V:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-vf",
-            filter,
-            "-c:v",
-            "libtheora",
-            "-q:v",
-            "8",
+    command.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-xerror",
+        "-protocol_whitelist",
+        "file",
+    ]);
+    let rate = mpeg_rate.map(|(n, d)| format!("{n}/{d}"));
+    if let Some(rate) = &rate {
+        command.args([
+            "-filter_threads",
+            "1",
+            "-threads",
+            "1",
+            "-err_detect",
+            "explode",
+            "-abort_on",
+            "empty_output",
+            "-f",
+            "mpegvideo",
+            "-r",
+            rate,
         ]);
+    }
+    command.arg("-i").arg(input).args([
+        "-map",
+        "0:V:0",
+        "-an",
+        "-sn",
+        "-dn",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-vf",
+        filter,
+        "-c:v",
+        "libtheora",
+        "-q:v",
+        "8",
+    ]);
     if keyframes_only {
         command.args(["-g", "1"]);
+    }
+    if let Some(rate) = &rate {
+        // The extra-TV filter assigns one timestamp per decoded picture on
+        // this exact time base. The output check rejects any frame count drift.
+        command.args(["-threads", "1", "-r", rate, "-fps_mode", "cfr"]);
     }
     let status = command
         .arg("-fs")
@@ -123,8 +143,12 @@ fn encode(
     Ok(())
 }
 
-fn decodes(program: &OsStr, path: &Path) -> Result<bool> {
-    let mut child = Command::new(program)
+fn decodes(program: &OsStr, path: &Path, serial: bool) -> Result<bool> {
+    let mut command = Command::new(program);
+    if serial {
+        command.args(["-filter_threads", "1"]);
+    }
+    command
         .args([
             "-nostdin",
             "-hide_banner",
@@ -142,7 +166,12 @@ fn decodes(program: &OsStr, path: &Path) -> Result<bool> {
             "-i",
         ])
         .arg(path)
-        .args(["-map", "0:v:0", "-f", "null", "-"])
+        .args(["-map", "0:v:0"]);
+    if serial {
+        command.args(["-threads", "1"]);
+    }
+    let mut child = command
+        .args(["-f", "null", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -165,7 +194,7 @@ fn decodes(program: &OsStr, path: &Path) -> Result<bool> {
 
 pub(super) fn verify_import(path: &Path) -> Result<()> {
     let program = std::env::var_os("DARK_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
-    if !decodes(&program, path)? {
+    if !decodes(&program, path, false)? {
         return Err(
             "Theora replacement failed full decode; re-encode from the source footage".into(),
         );
@@ -173,12 +202,7 @@ pub(super) fn verify_import(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn encode_slot(
-    original: &Path,
-    input: &Path,
-    output: &Path,
-    scale: u32,
-) -> Result<EncodedSlot> {
+pub(super) fn check_output(output: &Path) -> Result<&Path> {
     if !output
         .extension()
         .and_then(|v| v.to_str())
@@ -191,6 +215,16 @@ pub(super) fn encode_slot(
     if output.try_exists()? {
         return Err("output already exists".into());
     }
+    Ok(parent)
+}
+
+pub(super) fn encode_slot(
+    original: &Path,
+    input: &Path,
+    output: &Path,
+    scale: u32,
+) -> Result<EncodedSlot> {
+    let parent = check_output(output)?;
     let original_file = source(original)?;
     container(&original_file, Container::Theora)?;
     let (stock, stock_probe) = probe(original)?;
@@ -200,6 +234,30 @@ pub(super) fn encode_slot(
         return Err("authored input must be a local file".into());
     }
 
+    encode_new(input, output, parent, &filter, None, |staged| {
+        let encoded = source(staged)?;
+        container(&encoded, Container::Theora)?;
+        let (result, authored_probe) = probe(staged)?;
+        media::compatible(&stock, &result, false)?;
+        if result.width != stock.width * scale || result.height != stock.height * scale {
+            return Err("converted dimensions differ from the requested scale".into());
+        }
+        Ok(EncodedSlot {
+            bytes: encoded.metadata()?.len(),
+            stock_probe,
+            authored_probe,
+        })
+    })
+}
+
+pub(super) fn encode_new<T>(
+    input: &Path,
+    output: &Path,
+    parent: &Path,
+    filter: &str,
+    mpeg_rate: Option<(u32, u32)>,
+    verify: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let staged = parent.join(format!(
         ".darkrecomp-theora-{}-{stamp}.ogg",
@@ -210,39 +268,33 @@ pub(super) fn encode_slot(
         .write(true)
         .create_new(true)
         .open(&staged)?;
-    let convert = || -> Result<EncodedSlot> {
+    let convert = || -> Result<T> {
         let program = std::env::var_os("DARK_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
-        encode(&program, input, &filter, &file, false)?;
+        // The long PS3 broadcasts consistently needed the independent-frame
+        // retry in retail Theora. Avoid encoding an entire episode twice.
+        let extra_tv = mpeg_rate.is_some();
+        encode(&program, input, filter, &file, extra_tv, mpeg_rate)?;
         super::theora::make_retail_compatible(&mut file)?;
-        if !decodes(&program, &staged)? {
+        if !decodes(&program, &staged, extra_tv)? {
+            if extra_tv {
+                return Err("independent-frame TV stream failed to decode".into());
+            }
             eprintln!(
                 "The converted stream failed to decode. Retrying with independent keyframes."
             );
             file.rewind()?;
             file.set_len(0)?;
-            encode(&program, input, &filter, &file, true)?;
+            encode(&program, input, filter, &file, true, mpeg_rate)?;
             super::theora::make_retail_compatible(&mut file)?;
-            if !decodes(&program, &staged)? {
+            if !decodes(&program, &staged, false)? {
                 return Err("the keyframe stream also failed to decode".into());
             }
         }
         file.sync_all()?;
         drop(file);
-        let encoded = source(&staged)?;
-        container(&encoded, Container::Theora)?;
-        let (result, authored_probe) = probe(&staged)?;
-        media::compatible(&stock, &result, false)?;
-        if result.width != stock.width * scale || result.height != stock.height * scale {
-            return Err("converted dimensions differ from the requested scale".into());
-        }
-        let bytes = encoded.metadata()?.len();
-        drop(encoded);
+        let value = verify(&staged)?;
         publish_new(&staged, output)?;
-        Ok(EncodedSlot {
-            bytes,
-            stock_probe,
-            authored_probe,
-        })
+        Ok(value)
     };
     let result = convert();
     if result.is_err() {

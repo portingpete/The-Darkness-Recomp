@@ -1,6 +1,6 @@
 # Windows PowerShell 5.1. Update to the exact official main commit, build and
 # test locally, then launch only after success. Source checkouts fast-forward;
-# portable installs use a retained external clone and transactional installation.
+# portable installs retain a private build clone and install updates transactionally.
 # Exit: 0 current/declined/installed; 2 update available; 10 network unavailable;
 # 20 unsafe checkout, missing prerequisites, or failed build/installation.
 [CmdletBinding()]
@@ -176,14 +176,6 @@ function Write-SuccessfulBuildCommit([string]$Root, [string]$Commit) {
     else { [IO.File]::Move($temporary, $path) }
 }
 
-function New-CommitUpdateWork {
-    $work = Join-Path ([IO.Path]::GetTempPath()) ('DarkRecomp-commit-update-' + [Guid]::NewGuid().ToString('N'))
-    [IO.Directory]::CreateDirectory($work) | Out-Null
-    Assert-NoReparseTree $work
-    Write-Host "Build logs, update files and recovery backups are retained at: $work"
-    return $work
-}
-
 function Invoke-SourceCommitBuild([string]$Root, [string]$Log) {
     Push-Location -LiteralPath $Root
     try {
@@ -224,27 +216,24 @@ function Sync-OfficialCommit([string]$Root, [string]$Commit, [switch]$Detached) 
 }
 
 function Get-CommitCacheSource([string]$Root, [string]$RequestedSource) {
+    $portable = Join-Path $Root 'build_native\updates\source-build\source'
     if ($RequestedSource) { $source = [IO.Path]::GetFullPath($RequestedSource).TrimEnd('\') }
-    else {
-        $digest = [Security.Cryptography.SHA256]::Create()
-        try { $key = ([BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant())))).Replace('-', '').ToLowerInvariant() }
-        finally { $digest.Dispose() }
-        $source = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) ("TheDarknessRecomp/source-builds/$key/source")
-    }
-    if ($source -ieq $Root -or $source.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase) -or
-        $Root.StartsWith($source + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'The retained build clone must be outside the installation.' }
+    else { $source = $portable }
+    if ($source -ine $portable -and ($source -ieq $Root -or $source.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase) -or
+        $Root.StartsWith($source + '\', [StringComparison]::OrdinalIgnoreCase))) { throw 'Choose the portable source cache or a separate external clone.' }
+    $ownerRoot = if ($source -ieq $portable) { '.' } else { $Root }
     $parent = [IO.Path]::GetDirectoryName($source)
     [IO.Directory]::CreateDirectory($parent) | Out-Null
     Assert-NoReparseTree $parent
     $ownerPath = Join-Path $parent 'source-owner.json'
     if (!(Test-Path -LiteralPath $ownerPath)) {
         if (@(Get-ChildItem -LiteralPath $parent -Force).Count) { throw "The source-cache directory is not empty or owned by this updater: $parent" }
-        [IO.File]::WriteAllText($ownerPath, ([ordered]@{ schema = 1; installation = $Root; repository = $script:ReleaseRepository } | ConvertTo-Json))
+        [IO.File]::WriteAllText($ownerPath, ([ordered]@{ schema = 1; installation = $ownerRoot; repository = $script:ReleaseRepository } | ConvertTo-Json))
     }
     $ownerItem = Get-Item -LiteralPath $ownerPath -Force
     if ($ownerItem.PSIsContainer -or $ownerItem.Length -gt 4096) { throw 'Invalid source-cache ownership record.' }
     $owner = [IO.File]::ReadAllText($ownerPath) | ConvertFrom-Json
-    if ($owner.schema -ne 1 -or $owner.installation -ine $Root -or $owner.repository -cne $script:ReleaseRepository) { throw 'This source cache belongs to a different installation.' }
+    if ($owner.schema -ne 1 -or $owner.installation -ine $ownerRoot -or $owner.repository -cne $script:ReleaseRepository) { throw 'This source cache belongs to a different installation.' }
     if (!(Test-Path -LiteralPath (Join-Path $source '.git'))) {
         if (Test-Path -LiteralPath $source) { throw "Incomplete source clone retained at $source. Preserve or move it, then retry; no files were removed." }
         $clone = Invoke-CommitGit $parent @('clone', '--no-checkout', '--config', 'core.autocrlf=false', '--', "https://github.com/$script:ReleaseRepository.git", $source)
@@ -322,6 +311,10 @@ function Invoke-SourceUpdateBuild([string]$Root, [string]$Commit, [string]$Work)
 }
 
 function Invoke-DarkRecompCommitUpdate([string]$Root, [string]$Game = '', [string]$CacheSource = '', [switch]$CheckOnly, [switch]$AcceptUpdate, [switch]$NonInteractive) {
+    if ($env:RECOMPLAUNCHER -eq '1') {
+        Write-Host 'RecompLauncher manages updates for this installation.'
+        return 0
+    }
     $lock = $null
     try {
         $Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
@@ -352,7 +345,7 @@ function Invoke-DarkRecompCommitUpdate([string]$Root, [string]$Game = '', [strin
             $answer = Read-Host 'Build and install this commit before playing? [y/N]'
             if ($answer -notmatch '^(?i)y(es)?$') { Write-Host 'Keeping the installed build.'; return 0 }
         }
-        $work = New-CommitUpdateWork
+        $work = New-DarkRecompUpdateWork $Root 'commit'
         $lock = Open-DarkRecompUpdateLock $Root
         Assert-NoReparseTree $Root
         Assert-NoRunningGame $Root
@@ -362,7 +355,17 @@ function Invoke-DarkRecompCommitUpdate([string]$Root, [string]$Game = '', [strin
         } else {
             $source = Get-CommitCacheSource $Root $CacheSource
             Sync-OfficialCommit $source $commit -Detached
-            if (!$Game) { $Game = Join-Path $Root 'Darkness' }
+            if (!$Game) {
+                $Game = Join-Path $Root 'Darkness'
+                $selection = Join-Path $Root 'build_native\Release\DarkRecomp.dump-path'
+                if (Test-Path -LiteralPath $selection -PathType Leaf) {
+                    $remembered = [IO.File]::ReadAllText($selection, [Text.Encoding]::UTF8)
+                    if ($remembered) {
+                        $selected = [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($selection), $remembered))
+                        if (Test-Path -LiteralPath (Join-Path $selected 'default.xex') -PathType Leaf) { $Game = $selected }
+                    }
+                }
+            }
             Copy-OwnedBuildGame $Game $source
             Invoke-SourceCommitBuild $source (Join-Path $work 'build.log')
             Assert-NoReparseTree $source

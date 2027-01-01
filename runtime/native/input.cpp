@@ -9,11 +9,27 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 
 namespace DarkRecomp::Native {
+struct MouseRemainder { int64_t x, y; bool active; };
+static_assert(sizeof(MouseSample) == 24 && MouseHistory{}.size() == 321);
+extern "C" void dark_mouse_report_us(MouseSample* history, uint64_t now, int32_t dx, int32_t dy);
+extern "C" MouseRemainder dark_mouse_remainder_us(const MouseSample* history, uint64_t now);
 namespace {
+bool smoothMouse() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("DARK_MOUSE_SMOOTHING");
+        return value && value[0] == '1' && !value[1];
+    }();
+    return enabled;
+}
+uint64_t mouseTimestamp() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
 unsigned mouseMessageKey(UINT message, WPARAM parameter) {
     switch (message) {
     case WM_LBUTTONDOWN: case WM_LBUTTONUP: return VK_LBUTTON;
@@ -261,47 +277,90 @@ void NativeInput::stopControllerWorker() {
     controllerChanged_.notify_one();
     if (controllerThread_.joinable()) controllerThread_.join();
 }
-DWORD NativeInput::physicalState(uint32_t user, XINPUT_STATE& state, uint64_t& generation) {
-    if (!backgroundController_) { generation = UINT64_MAX; return api_.state(user, &state); }
+DWORD NativeInput::physicalState(uint32_t user, XINPUT_STATE& state, uint64_t& generation,
+                                 uint64_t& disconnectGeneration) {
+    if (!backgroundController_) {
+        generation = UINT64_MAX;
+        disconnectGeneration = 0;
+        return api_.state(user, &state);
+    }
     auto lock = StallProfiler::lock(controllerMutex_, "NativeInput::physicalState cache mutex");
-    state = physicalSlots_[user].state;
-    generation = physicalSlots_[user].generation;
-    return physicalSlots_[user].status;
+    const auto& slot = physicalSlots_[user];
+    state = slot.state;
+    generation = slot.generation;
+    disconnectGeneration = slot.disconnectGeneration;
+    return slot.status;
 }
 DWORD NativeInput::primaryStateLocked(XINPUT_STATE& state, uint64_t& generation, uint32_t& hostUser) {
     // Host device indices are not profile identities. Only guest user 0 has
     // local sign-in, saves and achievements; exposing host slots 1-3 as guest
     // users sends the original frontend into the Xbox sign-in UI.
-    if (primaryController_ >= 0) {
-        hostUser = uint32_t(primaryController_);
-        const DWORD status = physicalState(hostUser, state, generation);
-        if (status != ERROR_DEVICE_NOT_CONNECTED) return status;
-        if (hostRumbling_[hostUser]) physicalVibration(hostUser, {});
-        hostRumbling_[hostUser] = false;
-        primaryController_ = -1;
-        slots_[0].connected = false;
-        resetPromptLocked();
+    // The first connected device can be an idle virtual slot. Keep its
+    // capabilities available, but let the player claim any pad by using it.
+    const auto active = [&](uint32_t host, const XINPUT_STATE& sample, uint64_t sampleGeneration) {
+        if ((window_ && !focused_) || settingsOpen_ || captureWasBlocked_ ||
+            sampleGeneration < controllerFreshAfter_[host]) return false;
+        const bool engaged = controllerEdgeLocked(sample.Gamepad, {}, false);
+        if (!engaged) waitForControllerRelease_[host] = false;
+        return engaged && !waitForControllerRelease_[host];
+    };
+    const int previous = primaryController_;
+    if (previous >= 0) {
+        hostUser = uint32_t(previous);
+        uint64_t disconnectGeneration = 0;
+        const DWORD status = physicalState(hostUser, state, generation, disconnectGeneration);
+        if (status == ERROR_SUCCESS) {
+            // An unplug and reconnect can both reach the worker between guest
+            // polls. The replacement must claim input like any new device.
+            if (disconnectGeneration != primaryDisconnectGeneration_) {
+                primaryDisconnectGeneration_ = disconnectGeneration;
+                controllerClaimed_ = false;
+                hostRumbling_[hostUser] = false;
+                slots_[0].connected = false;
+                resetPromptLocked();
+            }
+            if (controllerClaimed_ || active(hostUser, state, generation)) {
+                controllerClaimed_ = true;
+                return status;
+            }
+        } else if (status == ERROR_DEVICE_NOT_CONNECTED) {
+            primaryController_ = -1;
+            controllerClaimed_ = false;
+        } else return status;
     }
     DWORD fallback = ERROR_DEVICE_NOT_CONNECTED;
     for (uint32_t host = 0; host < api_.hostCount; ++host) {
+        if (int(host) == previous) continue;
         XINPUT_STATE candidate{};
-        uint64_t candidateGeneration = 0;
-        const DWORD status = physicalState(host, candidate, candidateGeneration);
-        if (host == 0) {
+        uint64_t candidateGeneration = 0, disconnectGeneration = 0;
+        const DWORD status = physicalState(host, candidate, candidateGeneration, disconnectGeneration);
+        if (host == 0 && primaryController_ < 0) {
             fallback = status;
             state = candidate;
             generation = candidateGeneration;
         }
         if (status != ERROR_SUCCESS) continue;
+        const bool claimed = active(host, candidate, candidateGeneration);
+        if (primaryController_ >= 0 && !claimed) continue;
         primaryController_ = int(host);
+        primaryDisconnectGeneration_ = disconnectGeneration;
+        controllerClaimed_ = claimed;
         hostUser = host;
         state = candidate;
         generation = candidateGeneration;
+        if (claimed) break;
+    }
+    if (previous != primaryController_) {
+        if (previous >= 0 && hostRumbling_[previous]) {
+            physicalVibration(uint32_t(previous), {});
+            hostRumbling_[previous] = false;
+        }
         slots_[0].connected = false;
         resetPromptLocked();
-        std::fprintf(stderr, "[Input] host controller=%u -> local user=0\n", host);
-        return ERROR_SUCCESS;
+        if (primaryController_ >= 0)
+            std::fprintf(stderr, "[Input] host controller=%u -> local user=0\n", hostUser);
     }
+    if (primaryController_ >= 0) return ERROR_SUCCESS;
     hostUser = 0;
     return fallback;
 }
@@ -338,11 +397,14 @@ void NativeInput::controllerWorker() {
     using Clock = std::chrono::steady_clock;
     constexpr auto connectedInterval = std::chrono::milliseconds(2);
     constexpr auto discoveryInterval = std::chrono::milliseconds(500);
+    constexpr auto hidInterval = std::chrono::milliseconds(32);
+    const uint32_t hidSlots = (std::min)(api_.hidSlotCount, api_.hostCount);
     std::array<uint64_t, kMaxHostControllers> sent{};
     std::array<XINPUT_VIBRATION, kMaxHostControllers> lastSent{};
     std::array<Clock::time_point, kMaxHostControllers> nextCaps{};
     auto nextDiscovery = Clock::time_point{};
-    uint32_t discoverySlot = 0;
+    auto nextHid = Clock::time_point{};
+    uint32_t discoverySlot = 0, hidSlot = 0;
     const auto stopped = [&] {
         std::lock_guard lock(controllerMutex_);
         return controllerStop_;
@@ -398,6 +460,8 @@ void NativeInput::controllerWorker() {
             std::lock_guard lock(controllerMutex_);
             auto& physical = physicalSlots_[user];
             const bool newlyConnected = physical.status != ERROR_SUCCESS && status == ERROR_SUCCESS;
+            if (status == ERROR_DEVICE_NOT_CONNECTED && physical.status != status)
+                physical.disconnectGeneration = generation;
             physical.status = status;
             physical.generation = generation;
             physical.state = status == ERROR_SUCCESS ? state : XINPUT_STATE{};
@@ -442,12 +506,35 @@ void NativeInput::controllerWorker() {
         // burst of four potentially slow Windows device-enumeration calls.
         for (uint32_t user = 0; user < connected.size(); ++user)
             if (connected[user]) refresh(user);
-        if (Clock::now() >= nextDiscovery) {
-            for (uint32_t count = 0; count < api_.hostCount; ++count) {
-                const uint32_t user = discoverySlot++ % api_.hostCount;
+        // HID discovery uses the Rust worker's path snapshots. A newly
+        // opened handle may have no report on its very first poll. Revisit it
+        // without waiting behind four potentially slow XInput probes, and let
+        // Steam Input's first slot run on the next tick after Sony slot zero.
+        const auto probe = [&](uint32_t first, uint32_t count, uint32_t& cursor) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (cursor >= count) cursor = 0;
+                const uint32_t user = first + cursor++;
                 if (!connected[user]) { refresh(user); break; }
             }
-            nextDiscovery = Clock::now() + discoveryInterval;
+        };
+        // Only one absent-slot probe per tick. Serve the older deadline
+        // first so neither provider can starve if a device call runs long.
+        const auto now = Clock::now();
+        if (hidSlots && now >= nextHid && (hidSlots == api_.hostCount || nextHid <= nextDiscovery)) {
+            probe(0, hidSlots, hidSlot);
+            nextHid = Clock::now() + hidInterval;
+        } else if (hidSlots < api_.hostCount && now >= nextDiscovery) {
+            probe(hidSlots, api_.hostCount - hidSlots, discoverySlot);
+            const auto finished = Clock::now();
+            // With no pad yet, give Steam Input the same discovery rate as
+            // XInput-only mode. Once a controller is live, restore the mixed
+            // sweep's lower XInput rate and back off after a slow probe.
+            auto interval = discoveryInterval;
+            if (hidSlots && std::find(connected.begin(), connected.end(), true) != connected.end()) {
+                interval += discoveryInterval;
+                if (finished - now >= hidInterval) interval += discoveryInterval;
+            }
+            nextDiscovery = finished + interval;
         }
         drainMotors();
         std::unique_lock lock(controllerMutex_);
@@ -476,6 +563,7 @@ void NativeInput::clearKeysLocked() {
     clearMouseLocked();
 }
 void NativeInput::clearMouseLocked() {
+    cancelPowerRingLocked();
     ++mouseEpoch_;
     for (const unsigned key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}) {
         if (keys_[key] && heldKeys_) --heldKeys_;
@@ -486,6 +574,7 @@ void NativeInput::clearMouseLocked() {
         keyboardMenuKeyEvent(key, false);
     }
     mouseX_ = mouseY_ = 0;
+    mouseHistory_ = {};
     mousePending_ = false;
     wheelPending_ = wheelRemainder_ = 0; wheelKey_ = 0; wheelNext_ = 0;
 }
@@ -558,6 +647,7 @@ void NativeInput::setGuestMenuActive(bool active, bool dialogueChoicesActive) {
             }
     }
     guestMenuContextKnown_ = true;
+    cancelPowerRingLocked();
     guestMenuActive_ = active;
     dialogueChoicesActive_ = dialogueChoicesActive;
     if (dialogueChanged) updateBindingLabelsLocked();
@@ -579,6 +669,7 @@ float NativeInput::mouseSensitivity() {
     return mouseSensitivity_;
 }
 void NativeInput::suppressMenuActivationKeysLocked() {
+    cancelPowerRingLocked();
     const bool held = heldKeys_ || wheelPending_ || wheelKey_;
     for (size_t key = 0; key < keys_.size(); ++key) {
         capturedKeys_[key] = capturedKeys_[key] || keys_[key];
@@ -692,25 +783,80 @@ bool NativeInput::guestMenuAllowsPointer() {
     std::lock_guard lock(mutex_);
     return !guestMenuContextKnown_ || guestMenuActive_;
 }
+PowerRingView NativeInput::powerRingView() {
+    if (!ringActive_.load(std::memory_order_relaxed)) return {};
+    std::lock_guard lock(mutex_);
+    return powerRing_.view();
+}
+void NativeInput::observePowers(Memory& owner, uint32_t state) {
+    if (!ringActive_.load(std::memory_order_relaxed)) return;
+    std::lock_guard lock(mutex_);
+    if (!powerRing_.active()) return;
+    // Original 821CB398 cycles the four low bits of +7660 and stores the
+    // selected index at +7657. The other two unlocks are passive abilities.
+    if (!state || !guestSpan(owner, state, 7661, false)) return cancelPowerRingLocked();
+    powerRing_.observe(state, *PPCGuestPointer(owner.base(), state + 7660),
+                       *PPCGuestPointer(owner.base(), state + 7657));
+    ringActive_.store(powerRing_.active(), std::memory_order_relaxed);
+}
+void NativeInput::powerKeyLocked(unsigned key, bool down) {
+#ifdef _WIN32
+    const auto& slots = bindings_.keys[size_t(KeyboardAction::PowerRing)];
+    if (key != slots[0] && key != slots[1]) return;
+    if (down) {
+        if (!powerRing_.view().open && mouseLook_ && guestMenuContextKnown_ &&
+            !guestMenuActive_ && !dialogueChoicesActive_ && !keyboardMenuInputBlocked()) {
+            mouseX_ = mouseY_ = 0;
+            mouseHistory_ = {};
+            mousePending_ = false;
+            powerRing_.begin();
+            ringActive_.store(true, std::memory_order_relaxed);
+        }
+    } else if (!keys_[slots[0]] && !keys_[slots[1]]) {
+        powerRing_.finish(api_.ticks());
+        ringActive_.store(powerRing_.active(), std::memory_order_relaxed);
+    }
+#endif
+}
 void NativeInput::mouseMotion(LONG dx, LONG dy) {
     std::lock_guard lock(mutex_);
     if (!mouseLook_ || !focused_ || settingsOpen_ || !window_ || (!dx && !dy)) return;
     promptSource_.store(PromptInputSource::KeyboardMouse, std::memory_order_release);
     keyboardMouseEvent_ = true;
+    if (powerRing_.view().open) {
+        powerRing_.motion(dx, dy);
+        ++counters_.mouseEvents;
+        return;
+    }
     // Keep even LONG_MIN and multiple maximum-sized packets exact. The very
     // large bound only protects an unconsumed accumulator from integer overflow.
     constexpr int64_t limit = int64_t(1) << 52;
     mouseX_ = std::clamp(mouseX_ + int64_t(dx), -limit, limit);
     mouseY_ = std::clamp(mouseY_ + int64_t(dy), -limit, limit);
+    if (smoothMouse())
+        dark_mouse_report_us(mouseHistory_.data(), mouseTimestamp(), dx, dy);
     mousePending_ = true;
     ++counters_.mouseEvents;
 }
-MouseLookDelta NativeInput::consumeMouseLook() {
+MouseLookDelta NativeInput::consumeMouseLook(bool gameplay) {
     std::lock_guard lock(mutex_);
     MouseLookDelta result{0, 0, mouseSensitivity_, mouseEpoch_};
     if (window_ && focused_ && !settingsOpen_ && mouseLook_) {
         result.x = mouseX_;
         result.y = mouseY_;
+        if (smoothMouse() && mousePending_) {
+            if (gameplay && !guestMenuActive_ && !dialogueChoicesActive_) {
+                const auto due = dark_mouse_remainder_us(mouseHistory_.data(), mouseTimestamp());
+                if (due.active) {
+                    result.x -= due.x;
+                    result.y -= due.y;
+                    mouseX_ = due.x;
+                    mouseY_ = due.y;
+                    return result;
+                }
+            }
+            mouseHistory_ = {};
+        }
     }
     mouseX_ = mouseY_ = 0;
     mousePending_ = false;
@@ -731,6 +877,7 @@ void NativeInput::attachWindow(HWND window) {
     clearKeysLocked();
     resetPromptLocked();
     primaryController_ = -1;
+    controllerClaimed_ = false;
     const bool hadDialogue = dialogueChoicesActive_ && !guestMenuActive_;
     guestMenuActive_ = guestMenuContextKnown_ = dialogueChoicesActive_ = false;
     if (hadDialogue) updateBindingLabelsLocked();
@@ -813,6 +960,7 @@ bool NativeInput::windowMessage(HWND window, UINT message, WPARAM key, LPARAM de
             }
             if (down != keys_[mouseKey]) {
                 keys_[mouseKey] = down;
+                powerKeyLocked(mouseKey, down);
                 if (down) ++heldKeys_;
                 else if (heldKeys_) --heldKeys_;
             }
@@ -851,6 +999,7 @@ bool NativeInput::windowMessage(HWND window, UINT message, WPARAM key, LPARAM de
             if (down != keys_[key]) {
                 if (key == VK_ESCAPE && down) escapePauses_ = mouseLook_ && !guestMenuActive_;
                 keys_[key] = down;
+                powerKeyLocked(unsigned(key), down);
                 if (down) heldKeys_ = (std::min)(heldKeys_ + 1, uint32_t(keys_.size()));
                 else heldKeys_ = heldKeys_ ? heldKeys_ - 1 : 0;
             }
@@ -1043,6 +1192,12 @@ DWORD NativeInput::getState(Memory& owner, uint32_t user, uint32_t flags, uint32
     }
     if (keyboard) mergeKeyboard(state.Gamepad, keyboardLocked());
     else movementModifiers_.store(0, std::memory_order_release);
+    if (keyboard && powerRing_.active()) {
+        if (state.Gamepad.wButtons & (XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN |
+            XINPUT_GAMEPAD_START | XINPUT_GAMEPAD_BACK)) cancelPowerRingLocked();
+        else if (powerRing_.next(api_.ticks())) state.Gamepad.wButtons |= XINPUT_GAMEPAD_DPAD_DOWN;
+        ringActive_.store(powerRing_.active(), std::memory_order_relaxed);
+    }
     // Windows focus suppresses all input, including physical controllers.
     // Caps still report the attached device; returning neutral avoids inventing
     // a disconnect whenever the user switches to another application.

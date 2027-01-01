@@ -1,4 +1,6 @@
 #pragma once
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -60,6 +62,39 @@ public:
         if(++epoch_==0) {
             for(auto& bucket:buckets_)bucket.epoch=0;
             epoch_=1;
+        }
+    }
+};
+
+// A draw supplies distinct, non-null resource pointers. Hold the queue lock
+// between measuring and committing. Publishing can clear the set and release
+// the lock, so a draw crossing a part boundary must measure again.
+template<class T,size_t Slots> class FrameResourceCharge {
+    static_assert(Slots<=32);
+    FrameResourceSet<T>& batch_;
+    const std::array<const T*,Slots>& resources_;
+    size_t count_;
+    uint32_t missing_=0;
+    std::array<size_t,Slots> costs_; // Only slots marked in missing_ are read.
+public:
+    FrameResourceCharge(FrameResourceSet<T>& batch,const std::array<const T*,Slots>& resources,size_t count)
+        :batch_(batch),resources_(resources),count_(count) {}
+
+    size_t measure() {
+        size_t total=0;
+        missing_=0;
+        for(size_t i=0;i<count_;++i) {
+            if(batch_.contains(resources_[i]))continue;
+            costs_[i]=resources_[i]->bytes();
+            total+=costs_[i];
+            missing_|=uint32_t{1}<<i;
+        }
+        return total;
+    }
+    void commit(size_t& charged) const {
+        for(auto slots=missing_;slots;slots&=slots-1) {
+            const auto i=std::countr_zero(slots);
+            if(batch_.insert(resources_[i]))charged+=costs_[i];
         }
     }
 };

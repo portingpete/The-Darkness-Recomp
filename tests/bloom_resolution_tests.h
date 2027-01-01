@@ -124,6 +124,32 @@ static void bloomShrinkContract(WorldRendererD3D11& renderer,unsigned scale) {
     }
     std::printf("BloomShrink%u: %u checker, thin-line and fine-impulse phases; original sixteen bilinear taps retained.\n",scale,cases);
 }
+static void bloomFractionalShrinkContract(WorldRendererD3D11& renderer) {
+    // Cross both clamped edges on a non-square texture. Non-integral steps
+    // avoid point-sampler ties and catch replacing env[0] by an assumed pitch.
+    constexpr unsigned width=28,height=18,outWidth=7,outHeight=6;
+    const auto image=bloomFixture(width,height,1,3);
+    const auto source=bloomImage(*image);
+    auto draw=colorGradeDraw(colorGradeQuad(outWidth,outHeight,outWidth,outHeight),4988,outWidth,outHeight);
+    draw.fragmentName="XRUtil_ShrinkTexture8";
+    draw.fragmentConstants[0]={1.125f/width,.8125f/height,0,0};
+    draw.textureObjects[0]=bloomSeed(renderer,image,1,4989,4990);
+    draw.textureObjects[0].exponent=-1;
+    for(bool linear:{true,false,true}) {
+        draw.samplers[0]=colorGradeSampler(linear,2);
+        bloomDraw(renderer,draw);
+        std::vector<BloomPixel> expected(outWidth*outHeight);
+        for(unsigned y=0;y<outHeight;++y)for(unsigned x=0;x<outWidth;++x) {
+            auto& pixel=expected[y*outWidth+x];
+            for(int dy:{-3,-1,1,3})for(int dx:{-3,-1,1,3}) {
+                const auto tap=bloomSample(source,(x+.5)/outWidth+dx*1.125/width,
+                                           (y+.5)/outHeight+dy*.8125/height,linear);
+                for(unsigned c=0;c<4;++c)pixel[c]+=tap[c]/32; // 16 taps and a -1 fetch exponent.
+            }
+        }
+        bloomCheckSurface(renderer,draw,1,expected,linear?"fractional-linear":"fractional-point",.0003);
+    }
+}
 static std::array<float,9> bloomWeights() {
     std::array<float,9> weights{};double total=0;
     for(unsigned i=0;i<weights.size();++i) {weights[i]=float(std::exp(-double(i*i)/32));total+=weights[i]*(i?2:1);}
@@ -612,6 +638,7 @@ static void bloomResolutionContract(ID3D11Device* device,ID3D11DeviceContext* co
     for(unsigned scale:{1u,2u,3u}) {
         context->ClearState();WorldRendererD3D11 renderer(device,context,scale);
         bloomShrinkContract(renderer,scale);bloomPartialRefreshContract(renderer,scale);bloomGaussianContract(renderer,scale);
+        if(scale==1)bloomFractionalShrinkContract(renderer);
         bloomWideContract(renderer,scale);bloomFinalContract(renderer,scale);bloomRetailChainContract(renderer,scale);
         bloomAtlasFringeContract(renderer,scale);
     }

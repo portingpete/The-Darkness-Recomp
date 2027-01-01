@@ -38,7 +38,7 @@ constexpr std::string_view antialiasingModeLabel(AntialiasingMode mode) noexcept
 }
 struct GraphicsSettings {
     unsigned frameRateLimit = 60; // Zero is uncapped.
-    unsigned renderHeight = 720; // Applied at startup, with the display aspect.
+    unsigned renderHeight = 720; // Host raster height. Guest allocation changes apply at startup.
     bool verticalSync = false;
     bool fullscreen = true;
     bool bloom = true;

@@ -29,7 +29,7 @@ def generate(root: Path, stage: Path, deployment: str, groups=ASSET_GROUPS) -> N
             '--subtitle-catalog', root / 'assets/localization/subtitle_menu.json',
             '--output', assets / 'native_menu_text.generated.h')
     if 'video_menu' in groups:
-        run('compile_video_menu.py', '--source', game / 'Content/Gui/CubeWnd.xcr',
+        run('compile_video_menu.py', '--no-power-ring', '--source', game / 'Content/Gui/CubeWnd.xcr',
             '--output', assets / 'CubeWnd.pc.xcr', '--russian-output', assets / 'CubeWnd.pc.ru.xcr',
             '--russian-catalog', root / 'assets/localization/native_menu_ru.json',
             '--archive-source', game / 'Content/Xdf/GameContext_Create.XDF',

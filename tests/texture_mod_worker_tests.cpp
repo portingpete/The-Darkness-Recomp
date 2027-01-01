@@ -183,6 +183,42 @@ static void rejectedFilesAndLimits(ID3D11Device* device,const std::filesystem::p
     const auto start=GetTickCount64(); stopped->stop(); stopped->stop();
     check(GetTickCount64()-start<5000 && stopped->stats().pending==0,"queued-work shutdown did not join");
 }
+static void compactSource(ID3D11Device* device,ID3D11DeviceContext* context,const std::filesystem::path& root) {
+    auto rgba=image(4,4);rgba->sourceCodec=0;
+    for(size_t i=0;i<rgba->pixels.size();i+=4) {
+        rgba->pixels[i]=rgba->pixels[i+3]=255;
+        rgba->pixels[i+1]=rgba->pixels[i+2]=0;
+    }
+    OriginalBCTextureBuilder builder;
+    builder.texture.width=builder.texture.height=4;
+    builder.texture.levels.resize(1);
+    const std::array<uint8_t,8> red{0,0xf8};
+    check(builder.append(0,red),"could not retain the BC1 fixture");
+    rgba->originalBC.value=builder.finish();
+    const auto packed=Native::compactWorldImage(rgba);
+    const auto key=Mods::contentKey(*rgba);
+    const auto expected=Mods::sourceDds(*rgba);
+    check(packed->blocksOnly && packed->bytes()==8 && packed->rgbaBytes()==64 &&
+          Mods::contentKey(*packed)==key && Mods::sourceDds(*packed)==expected,
+          "BC storage changed the authored RGBA key or exported DDS");
+    Mods::Config config;config.packDirectory=root/L"compact-pack";
+    check(std::filesystem::create_directory(config.packDirectory),"compact pack fixture already exists");
+    const auto replacement=Mods::sourceDds(*image(4,4,91));
+    writeNew(config.packDirectory/(key+".dds"),replacement);
+    config.sourceQueueBytes=63;
+    auto bounded=Mods::makeWorker(device,config);
+    bounded->request(packed);
+    check(!bounded->stats().entries,"packed source bypassed the RGBA worker budget");
+    bounded->stop();
+    config.sourceQueueBytes=64;config.dumpDirectory=root/L"compact-dump";
+    auto worker=Mods::makeWorker(device,config);
+    worker->request(packed);
+    until([&]{return worker->stats().finished>=1;},"packed texture job never completed");
+    auto result=worker->request(packed);
+    check(result.view && worker->stats().ready==1 && read(config.dumpDirectory/(key+".dds"))==expected,
+          "compact texture lost the source dump or replacement");
+    verifyView(device,context,result,replacement);
+}
 static void dumpAndNoOverwrite(ID3D11Device* device,const std::filesystem::path& root) {
     auto source=image(3,2,0); const auto key=Mods::contentKey(*source); const auto expected=Mods::sourceDds(*source);
     Mods::Config config; config.dumpDirectory=root/L"dump-new";
@@ -210,6 +246,7 @@ int main(int argc,char** argv) {
         check(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,requested,1,D3D11_SDK_VERSION,
             &device,&level,&context)),"cannot create hidden WARP contract device");
         replacementAndOwnership(device.Get(),context.Get(),root);
+        compactSource(device.Get(),context.Get(),root);
         rejectedFilesAndLimits(device.Get(),root);
         dumpAndNoOverwrite(device.Get(),root);
         std::printf("TextureModWorkerContract PASS checks=%u; hidden WARP/synthetic files only; no guest/game/performance acceptance.\n",checks);

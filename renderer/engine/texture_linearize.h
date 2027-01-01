@@ -43,7 +43,7 @@ constexpr bool tileChunksContiguous() {
                     return false;
     return true;
 }
-static_assert(tileChunksContiguous<4>() && tileChunksContiguous<8>());
+static_assert(tileChunksContiguous<4>() && tileChunksContiguous<8>() && tileChunksContiguous<16>());
 
 template<unsigned Swap>
 inline uint32_t swapWord(uint32_t v) {
@@ -69,7 +69,9 @@ template<unsigned Bytes, unsigned Swap>
 inline bool run(const TextureMipLayout& l, bool tiled, const uint8_t* src, uint8_t* dst) {
     const uint32_t tilesPerRow = (l.pitchBlocks + 31u) >> 5;
     const uint64_t stride = l.faceStrideBytes;
-    if constexpr (Bytes == 4 || Bytes == 8) {
+    // BC3/BC5 already occupy one 16-byte chunk per block. They benefit
+    // from the same whole-tile bounds check and local traversal as BC1.
+    if constexpr (Bytes == 4 || Bytes == 8 || Bytes == 16) {
         if (tiled && ((l.originBlockX | l.originBlockY | l.blocksWide | l.blocksHigh) & 31u) == 0) {
             bool complete = true;
             constexpr uint32_t group = 16 / Bytes;
@@ -117,7 +119,7 @@ inline bool run(const TextureMipLayout& l, bool tiled, const uint8_t* src, uint8
             // Unsigned wrap matches worldTextureTiledOffset's 32-bit arithmetic.
             const uint32_t tile = (sx >> 5) + (sy >> 5) * tilesPerRow;
             const uint32_t tileBase = tile * (1024u * Bytes);
-            if constexpr (Bytes == 4 || Bytes == 8) {
+            if constexpr (Bytes == 4 || Bytes == 8 || Bytes == 16) {
                 if (localX == 0 && count == 32 && uint64_t(tileBase) + 1024u * Bytes <= stride) {
                     constexpr uint32_t group = 16 / Bytes;
                     for (uint32_t i = 0; i < 32; i += group, dst += 16)

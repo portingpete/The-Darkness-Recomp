@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
+pub mod television;
 pub mod xma;
 
 type Result<T> = std::result::Result<T, String>;

@@ -1,6 +1,6 @@
 #pragma once
-#if defined(__APPLE__)
 #include "original_bc_texture.h"
+#if defined(__APPLE__)
 #include "runtime/native/frame_lifecycle.h"
 #include "runtime/native/frame_integrity.h"
 #include "runtime/native/render_frame_witness.h"
@@ -127,6 +127,11 @@ struct AlphaImage {
     uint32_t width = 0, height = 0;
     std::vector<uint8_t> pixels;
 };
+// Several 2D BC1 comic spreads are wider than 2048 (up to 2771 x 2048).
+// The decoded base remains bounded to 24 MiB and at most 12 mip levels.
+constexpr bool validAuthoredColorExtent(uint32_t width, uint32_t height, bool bc1) {
+    return width && height && width <= (bc1 ? 3072u : 2048u) && height <= 2048;
+}
 #if defined(__APPLE__)
 struct ColorImage {
     uint32_t width = 0, height = 0;
@@ -155,13 +160,18 @@ struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
 #endif
     std::vector<uint8_t> pixels; // Owned, tightly packed RGBA8.
     uint32_t sourceCodec = 0; // Decoder provenance only; all owned levels contain RGBA8 pixels.
-    // Only host-rasterized subtitle atlases exceed the authored image cap.
+    // Host-rasterized subtitle atlases have their own width limit.
     bool generatedSubtitleFont = false;
     // Verified original prompt origin, owned with this immutable generation.
     // Unknown (0) renders the original pixels; a known origin selects a cached
     // native icon at the render boundary. Set once at publish; never mutated
     // by queued draws. Encodes Prompts::Origin without a header cycle.
     uint8_t promptOrigin = 0;
+#if defined(_WIN32)
+    // Immutable world-cache generations can own the original blocks alone.
+    // The level slots stay present so that sampler LODs never get rebased.
+    bool blocksOnly = false;
+#endif
     // Each authored lower level owns tightly packed RGBA8 for all faces.
     // A decoded resource with maxLOD=0 has one authored level. Images supplied
     // only as a base by CPU callers retain the generated-mip fallback.
@@ -170,16 +180,37 @@ struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
     // Original resource-relative index of the first uploaded level. Missing
     // leading levels stay empty; dimensions and mip indices are never rebased.
     unsigned firstMip = 0;
-#if defined(__APPLE__)
     // Optional exact source blocks, independently budgeted. Copying this
     // image drops the proof; moving/sharing unchanged ownership retains it.
-    // In-place pixel transforms must reset it before editing. Existing RGBA
-    // validation and bytes() accounting intentionally remain unchanged.
+    // In-place pixel transforms must reset it before editing.
     OriginalBCTextureCache originalBC;
+#if defined(_WIN32)
+    // D3D11 needs a block-aligned top level. Keep sparse and generated images
+    // on the regular RGBA path, including all prompt and subtitle replacements.
+    const OriginalBCTexture* nativeBlocks() const noexcept {
+        const auto* bc=originalBC.value.get();
+        if(!bc || !authoredMips || firstMip || promptOrigin || generatedSubtitleFont ||
+           (width&3) || (height&3) || !bc->matches(width,height,faces,0,mips.size()+1))return nullptr;
+        if((bc->format==OriginalBCFormat::bc1 && sourceCodec==0) ||
+           (bc->format==OriginalBCFormat::bc3 && sourceCodec==4))return bc;
+        return nullptr;
+    }
+    bool worldValid() const {
+        if(!blocksOnly)return valid();
+        if(!pixels.empty() || !nativeBlocks())return false;
+        for(const auto& level:mips)if(!level.empty())return false;
+        return true;
+    }
 #endif
+    // CPU consumers require addressable RGBA pixels at every resident level.
     bool valid() const {
-        if(!width || !height || width>(generatedSubtitleFont?4096u:2048u) || height>2048 ||
-           (generatedSubtitleFont && faces!=1) || (faces!=1 && faces!=6) ||
+#if defined(_WIN32)
+        if(blocksOnly)return false;
+#endif
+        const bool extent = generatedSubtitleFont
+            ? width && height && width <= 4096 && height <= 2048 && faces == 1
+            : validAuthoredColorExtent(width, height, sourceCodec == 0 && faces == 1);
+        if(!extent || (faces!=1 && faces!=6) ||
            (faces==6 && width!=height) || mips.size()>=unsigned(std::bit_width((std::max)(width,height))) ||
            firstMip>mips.size() || (!authoredMips && (firstMip || !mips.empty())))return false;
         for(unsigned mip=0;mip<=mips.size();++mip) {
@@ -191,9 +222,25 @@ struct alignas(64) ColorImage : std::enable_shared_from_this<ColorImage> {
         return true;
     }
     std::size_t bytes() const {
+#if defined(_WIN32)
+        if(blocksOnly)return originalBC.value ? originalBC.value->bytes() : 0;
+#endif
         std::size_t total = pixels.size();
         for (const auto& mip : mips) total += mip.size();
         return total;
+    }
+    // Charge CPU export and conversion budgets before allocating the pixels.
+    std::size_t rgbaBytes() const {
+#if defined(_WIN32)
+        if(blocksOnly) {
+            if(!worldValid())return SIZE_MAX;
+            std::size_t total=0;
+            for(unsigned mip=0;mip<=mips.size();++mip)
+                total+=size_t((std::max)(1u,width>>mip))*(std::max)(1u,height>>mip)*faces*4;
+            return total;
+        }
+#endif
+        return bytes();
     }
 };
 struct VideoFrame {
@@ -271,6 +318,17 @@ const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result);
 const char* decodeUploadImage(uint8_t* base,uint32_t image,uint32_t pixels,ColorImage& result);
 uint32_t worldTextureTiledOffset(uint32_t x,uint32_t y,uint32_t width,uint32_t bytesPerBlock);
 const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& result,unsigned firstMip=0);
+#if defined(_WIN32)
+// For world-cache misses only. Use expandWorldImage before accessing CPU pixels.
+const char* recoverWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& result,unsigned firstMip=0);
+std::shared_ptr<const ColorImage> compactWorldImage(std::shared_ptr<const ColorImage> image);
+bool expandWorldImage(const ColorImage& source, ColorImage& rgba);
+// Decode one resident level outside the capture mutex. The byte limit
+// includes the temporary face used while assembling a cube.
+bool expandWorldMip(const ColorImage& source, unsigned mip, std::vector<uint8_t>& rgba,
+                    uint64_t available);
+std::shared_ptr<const ColorImage> previewUploadSeed(uint32_t id, uint32_t resource);
+#endif
 const char* decodeVideoFrame(uint8_t* base, uint32_t frame, VideoFrame& result);
 void enableEnginePreview();
 // Configure before the game starts; tests retain the conservative default.
@@ -297,6 +355,9 @@ void previewObserveImage(uint8_t* base, uint32_t image, uint32_t textureId, uint
 // A font definition binds to this owned upload generation, never an ID alone.
 std::shared_ptr<const AlphaImage> previewAlphaImageForSubtitleFont(uint32_t textureId) noexcept;
 std::shared_ptr<const ColorImage> previewColorImageForSubtitleFont(uint32_t textureId) noexcept;
+#if defined(_WIN32)
+std::shared_ptr<const ColorImage> previewColorImageForSubtitleFont(uint32_t textureId,const ColorImage* generation) noexcept;
+#endif
 void previewObserveVideo(uint8_t* base, uint32_t container, uint32_t localId);
 // Adaptive prompt icon substitution, resolved at the render boundary.
 // Returns nullptr to keep the original controller artwork.
@@ -393,7 +454,15 @@ bool previewMotionBlurEnabled();
 // Disable before stopping the consumer to release a waiting producer.
 // Streaming bounds the live handoff without dropping the tail of a large
 // frame. Its consumer must request PreviewFramePart and present only last.
+#if defined(__APPLE__)
 void setPreviewFrameBackpressure(bool enabled,bool streamLargeFrames=false);
+#else
+// Paced waits at the end of a world frame until its first part has been
+// taken. A separate consumer must keep draining parts in publication order.
+enum class PreviewFrameQueue { Buffered, Paced };
+void setPreviewFrameBackpressure(bool enabled,bool streamLargeFrames=false,
+                                 PreviewFrameQueue mode=PreviewFrameQueue::Buffered);
+#endif
 bool previewWorldActive();
 void previewObserveResolve(uint8_t*,uint32_t device,uint32_t flags,uint32_t rectangle,uint32_t destination,
                            uint32_t offset,uint32_t color,float depth,uint32_t stencil,uint32_t face,uint32_t mip);
@@ -438,9 +507,10 @@ bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds=0
     // Populated only on the final part when explicitly configured at startup.
     std::optional<PreviewFrameDiagnostics> diagnostics;
 };
-// With backpressure, up to this many published parts wait for the consumer
-// before the producer blocks.
+// Buffered can queue three batches. In Paced mode two batches with at
+// most half of every resource allowance can share a slot.
 inline constexpr std::size_t previewReadyPartDepth=3;
+inline constexpr std::size_t previewPacedPartDepth=2*previewReadyPartDepth;
 // Configure before guest entry. No draw timers or guest input resampling.
 void setPreviewFrameTimelineEnabled(bool enabled);
 bool takePreviewFrame(std::vector<SimpleMesh>& frame,unsigned waitMilliseconds=0,PreviewFramePart* part=nullptr);

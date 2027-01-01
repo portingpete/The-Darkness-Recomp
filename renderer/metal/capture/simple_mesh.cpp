@@ -741,12 +741,12 @@ const char* decodeColorImage(uint8_t* base, uint32_t image, ColorImage& result) 
     // Other streams and linear color layouts require separate reconstruction.
     if (u32(header) != 0x82097610 || u32(header + 28) != 4 || u32(header + 32) != 0x800 ||
         (flags & 0x15200) != 0x5000) return "unsupported color image layout";
-    if (!width || !height || width > 2048 || height > 2048) return "invalid color image dimensions";
     const uint32_t allocation = u32(header + 8), storage = u32(header + 12);
     if (storage < 16 || !copyRenderMemory(base, allocation, stream, sizeof(stream))) return "unreadable block header";
     auto le32 = [](const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 |
                                            uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
     const uint32_t codec = le32(stream), length = le32(stream + 4), offset = le32(stream + 12);
+    if (!validAuthoredColorExtent(width, height, codec == 0)) return "invalid color image dimensions";
     // Only observed non-premultiplied codecs are accepted. Original switch
     // maps 0 to DXT1 (8-byte blocks), 1/2 to DXT3, and 3/4 to DXT5.
     if (codec != 0 && codec != 4) return "unsupported block codec";
@@ -839,8 +839,9 @@ const char* decodeWorldTextureImage(uint8_t* base,uint32_t object,ColorImage& re
     if(!copyRenderMemory(base,object,header,sizeof(header)))return "unreadable texture resource";
     uint32_t fetch[6]{};for(unsigned i=0;i<6;++i)fetch[i]=u32(header+28+i*4);
     const uint32_t baseWidth=(fetch[2]&8191)+1,baseHeight=((fetch[2]>>13)&8191)+1;
-    if(baseWidth>2048 || baseHeight>2048)return "unsupported streamed texture dimensions";
     const uint32_t format=fetch[1]&63,endian=(fetch[1]>>6)&3,swizzle=fetch[3];
+    if(!validAuthoredColorExtent(baseWidth,baseHeight,format==18 && ((fetch[5]>>9)&3)==1))
+        return "unsupported streamed texture dimensions";
     const bool compressed=format==18 || format==20 || format==49,tiled=(fetch[0]&0x80000000u)!=0;
     const unsigned lastMip=(std::min)((fetch[4]>>6)&15,unsigned(std::bit_width((std::max)(baseWidth,baseHeight)))-1u);
     if(firstMip>lastMip)return "resident mip range exceeds resource";

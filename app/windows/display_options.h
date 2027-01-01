@@ -5,10 +5,30 @@
 #include "runtime/native/graphics_settings.h"
 
 struct NativeDisplaySize { uint32_t width, height; };
+struct MenuResolutionTarget { NativeDisplaySize raster; uint32_t liveScale; };
+inline constexpr uint32_t kMaximumRenderWidth = 4096;
+// F6 doubles the existing viewport directly, without going through startup's
+// width clamp. A wider guest would save a mode the launcher cannot restore.
+inline uint32_t resolutionShortcutScale(NativeDisplaySize guest, uint32_t currentHeight) {
+    if (guest.height != 720 || !guest.width || guest.width > kMaximumRenderWidth / 2) return 0;
+    return currentHeight == 720 ? 2u : 1u;
+}
 // Rasterize more pixels on the PC while retaining the console's bounded
 // allocation dimensions. Integer scaling keeps tile/resolve edges coincident.
 inline uint32_t nativeResolutionScale(NativeDisplaySize render) {
     return (std::max)({1u, (render.height + 719) / 720, (render.width + 2559) / 2560});
+}
+// On a live switch the guest tiles and logical viewport already exist.
+// For example, 720p uses scale 1 at startup but scale 2 on a 360p guest.
+// Return zero when migrating the host targets would change the viewport.
+inline uint32_t liveResolutionScale(NativeDisplaySize guest, NativeDisplaySize target) {
+    if (!guest.width || !guest.height) return 0;
+    for (uint32_t scale = 1; scale <= 3; ++scale) {
+        if (uint64_t(guest.width) * scale == target.width &&
+            uint64_t(guest.height) * scale == target.height)
+            return scale;
+    }
+    return 0;
 }
 inline bool parseDisplayDimension(std::wstring_view text, uint32_t& result) {
     if (text.empty()) return false;
@@ -58,7 +78,10 @@ inline NativeDisplaySize renderSizeForDisplay(NativeDisplaySize output, uint32_t
     // logical pixels, so keep both extents aligned before publishing the mode.
     uint64_t height = (std::min)(requestedHeight, DarkRecomp::Native::kMaximumRenderHeight);
     uint64_t width = (uint64_t(output.width) * height + output.height / 2) / output.height;
-    if (width > 4096) { height = height * 4096 / width; width = 4096; }
+    if (width > kMaximumRenderWidth) {
+        height = height * kMaximumRenderWidth / width;
+        width = kMaximumRenderWidth;
+    }
     for (;;) {
         const uint64_t alignment = 4 * nativeResolutionScale({uint32_t(width), uint32_t(height)});
         width = (std::max)(alignment, width / alignment * alignment);
@@ -66,4 +89,24 @@ inline NativeDisplaySize renderSizeForDisplay(NativeDisplaySize output, uint32_t
         if (4 * nativeResolutionScale({uint32_t(width), uint32_t(height)}) == alignment)
             return {uint32_t(width), uint32_t(height)};
     }
+}
+
+inline MenuResolutionTarget menuResolutionTarget(NativeDisplaySize output, NativeDisplaySize guest,
+                                                  uint32_t requestedHeight,
+                                                  DarkRecomp::Native::DisplayAspectMode selectedAspect,
+                                                  DarkRecomp::Native::DisplayAspectMode launchAspect) {
+    const auto startup = renderSizeForDisplay(output, requestedHeight, selectedAspect);
+    if (selectedAspect != launchAspect) return {startup, 0};
+
+    // Startup dimensions can round differently from an integer multiple of
+    // the existing guest. Size eligible live requests from the guest itself.
+    if (guest.width && guest.height && requestedHeight <= DarkRecomp::Native::kMaximumRenderHeight &&
+        requestedHeight % guest.height == 0) {
+        const uint32_t scale = requestedHeight / guest.height;
+        const uint64_t width = uint64_t(guest.width) * scale;
+        if (scale >= 1 && scale <= 3 && width <= kMaximumRenderWidth)
+            return {{uint32_t(width), requestedHeight}, scale};
+    }
+    // Keep existing live matches for startup-clamped or rounded requests.
+    return {startup, liveResolutionScale(guest, startup)};
 }

@@ -191,6 +191,8 @@ class WorldFragmentTests(unittest.TestCase):
         code, metadata = compile_source((directory / 'XRShader_DecalTMProj.fp').read_text(encoding='latin-1'))
         self.assertEqual(metadata['textures'], {0: '2D'})
         self.assertEqual(code.count('clip('), 3)
+        for v in ('r2', 'r0', 'r1'):
+            self.assertIn(f'clip(min(min(({v}).x, ({v}).y), min(({v}).z, ({v}).w)));', code)
         code, _ = compile_source('OUTPUT o = result.color; PARAM c = program.env[0]; ABS_SAT o.xz, -c; MOV o.yw, 1; END')
         self.assertIn('o.xz = (saturate(abs((-c)))).xz;', code)
         with self.assertRaises(ValueError):
@@ -230,9 +232,15 @@ class WorldFragmentTests(unittest.TestCase):
                     self.assertNotIn('PixelPosV.z = ((PixelPosV) * ((float4)(0.5))).z;', code)
                     self.assertEqual(code.count('texture1.Sample('), 9)
 
+    def test_vector_kill_checks_every_lane_after_swizzling(self):
+        code, meta = compile_source('OUTPUT o = result.color; PARAM c = program.env[0]; '
+                                    'KIL c; KIL -c.baba; KIL c.wwww; MOV o, 1; END')
+        self.assertEqual(meta['instruction_count'], 4)
+        self.assertIn('clip((c.wwww));', code)
+        self.assertIn('clip(min(min((c).x, (c).y), min((c).z, (c).w)));', code)
+        self.assertIn('clip(min(min((-c.zwzw).x, (-c.zwzw).y), min((-c.zwzw).z, (-c.zwzw).w)));', code)
+
     def test_kill_operand_and_nested_platform_conditions(self):
-        code, _ = compile_source('OUTPUT o = result.color; PARAM c = program.env[0]; KIL c; MOV o, 1; END')
-        self.assertIn('clip((c));', code)
         code, _ = compile_source('''OUTPUT o = result.color;
 @if xenon
 @if platform_pc
@@ -383,6 +391,14 @@ END''')
                               variant.replace(boost + newline + fade, fade + newline + boost)):
                 with self.assertRaisesRegex(ValueError, 'GUI fade output'):
                     compile_template(malformed, 'GUIFadeToWhite', 0)
+
+    def test_shadow_projector_keeps_scaled_filter_bounds_unsigned(self):
+        source = (ROOT / 'Darkness/System/Gl/ARB_fragment_program/XREngine_ShadowProj.fp').read_text(encoding='latin-1')
+        code, _ = compile_source(select_template(source, 8))
+        self.assertIn('uint width = 3u * shadowScale;', code)
+        for axis in ('nx', 'ny'):
+            self.assertIn(f'for (uint {axis} = 0u; {axis} <= width; ++{axis})', code)
+        self.assertIn('nativeTotal / (width * width)', code)
 
     def test_shadow_projector_retains_logical_filter_for_unscaled_and_cpu_atlases(self):
         source = (ROOT / 'Darkness/System/Gl/ARB_fragment_program/XREngine_ShadowProj.fp').read_text(encoding='latin-1')

@@ -136,6 +136,13 @@ name = "ObserveXmaSourceSliceMidAsmHook"
 address = 0x827BD27C
 registers = ["r29", "r28", "r3", "r27", "r31", "r5", "r6", "r16"]
 
+# 82498DE8 has selected a per-category draw range. Keep large surfaces
+# intersecting the view from being culled by their distant origins.
+[[midasm_hook]]
+name = "AdjustClientDrawRangeMidAsmHook"
+address = 0x82498F24
+registers = ["r7", "r8", "r10", "r31", "f0", "f13"]
+
 # Evaluate the original god-mode predicates for the selected server player.
 # Only the loaded register changes; actor flags and checkpoints remain intact.
 [[midasm_hook]]

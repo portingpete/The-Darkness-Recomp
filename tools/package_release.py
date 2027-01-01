@@ -15,10 +15,26 @@ BINARIES = (
     'CubeWnd.pc.xcr', 'CubeWnd.pc.ru.xcr', 'CubeWnd.pc.xcr.source.sha256', 'GameContext_Create.pc.xdf',
 )
 DOCUMENTS = ('Launch.cmd', 'LaunchFrameDrops.cmd', 'LaunchWithSettings.cmd', 'LaunchWithUpdates.cmd', 'Launch.sh', 'SetupLinux.cmd', 'PlayLinux.cmd', 'START_HERE.txt', 'README.md', 'CONTROLS.md', 'RENDERING.md', 'STEAM_DECK.md', 'COPYING',
-             'assets/localization/README.md', 'assets/localization/native_menu_ru.json')
+             'assets/localization/README.md', 'assets/localization/native_menu_ru.json', 'recomplauncher.json')
 DIAGNOSTIC_LAUNCHERS = ('LaunchStallProfiler.cmd', 'LaunchShadowCapture.cmd')
 LINUX_SETUP_TOOLS = ('setup_linux.ps1', 'setup_linux.py', 'wsl_graphics.py')
 CRT_REQUIRED = ('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+CRT_OPTIONAL = ('concrt140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'msvcp140_atomic_wait.dll',
+                'msvcp140_codecvt_ids.dll', 'vccorlib140.dll', 'vcruntime140_threads.dll')
+
+
+def runtime_files(crt: Path) -> dict[str, Path]:
+    # Windows accepts any filename case. Emit the exact same member names
+    # that the AppImage validator and case-sensitive filesystems expect.
+    result = {}
+    for path in crt.iterdir():
+        name = path.name.lower()
+        if name not in CRT_REQUIRED + CRT_OPTIONAL or not path.is_file():
+            continue
+        if name in result:
+            raise RuntimeError(f'Ambiguous Visual C++ runtime: {result[name]} and {path}')
+        result[name] = path
+    return result
 
 
 def find_crt(root: Path) -> Path:
@@ -31,7 +47,7 @@ def find_crt(root: Path) -> Path:
     candidates = list(redist.glob('*/x64/Microsoft.VC*.CRT'))
     candidates.sort(key=lambda path: tuple(int(part) for part in path.parents[1].name.split('.')))
     for path in reversed(candidates):
-        if all((path / name).is_file() for name in CRT_REQUIRED):
+        if path.is_dir() and runtime_files(path).keys() >= set(CRT_REQUIRED):
             return path
     raise RuntimeError('Visual C++ x64 redistributable files not found; pass --crt-dir.')
 
@@ -46,11 +62,12 @@ def collect_files(root: Path, crt: Path) -> dict[str, Path]:
         files[f'tools/{name}'] = root / 'tools' / name
     for name in BINARIES:
         files[f'build_native/Release/{name}'] = root / 'build_native/Release' / name
+    runtime = runtime_files(crt)
     for name in CRT_REQUIRED:
-        if not (crt / name).is_file():
+        if name not in runtime:
             raise RuntimeError(f'Missing Visual C++ runtime: {crt / name}')
-    for path in crt.glob('*.dll'):
-        files[f'build_native/Release/{path.name}'] = path
+    for name, path in runtime.items():
+        files[f'build_native/Release/{name}'] = path
     deps = root / 'build_native/deps'
     for name in ('COPYING.LGPLv2.1', 'COPYING.winpthreads', 'LICENSE.md', 'PROVENANCE.json'):
         files[f'ThirdParty/audio/{name}'] = deps / 'ffmpeg-darkxma' / name
@@ -64,9 +81,24 @@ def collect_files(root: Path, crt: Path) -> dict[str, Path]:
 
 
 def package(root: Path, crt: Path, output: Path, version: str, revision: str) -> Path:
+    # Keep the Linux setup preflight tied to the packaged Windows revision.
+    # Source builds require Python 3.11. The installer can still run on 3.10.
+    if __package__:  # update_commits.ps1 imports tools.package_release from the checkout root.
+        from .game_revisions import load_catalog
+        from .menu_patch import release_patches
+    else:
+        from game_revisions import load_catalog
+        from menu_patch import release_patches
+
     if not re.fullmatch(r'v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
         raise ValueError('Use a release version such as v0.1.1.')
     files = collect_files(root, crt)
+    # The local build's complete overrides include private data. Retain the
+    # updater's file names but only hash and distribute the patch payloads.
+    patches = release_patches(root, files)
+    for name in patches:
+        del files[name]
+    _, revisions = load_catalog(root / 'config/game_revisions.toml')
     output.mkdir(parents=True, exist_ok=True)
     archive = output / f'The-Darkness-Recomp-{version}-windows-x64.zip'
     checksum = archive.with_suffix('.zip.sha256')
@@ -86,14 +118,25 @@ def package(root: Path, crt: Path, output: Path, version: str, revision: str) ->
     notices += (b'\r\nSMAA 1x: iryoku/smaa, pinned source and lookup tables in '
                 b'third_party/smaa at the source revision in RELEASE.json.\r\n\r\n')
     notices += (root / 'third_party/smaa/LICENSE.txt').read_bytes()
+    for component in ('dualsense', 'xdf'):
+        notice = root / 'runtime' / component / 'THIRD_PARTY_NOTICES.md'
+        content = notice.read_bytes()
+        if not content.strip():
+            raise RuntimeError(f'Empty third-party notice for {component}.')
+        notices += b'\r\n\r\n' + content
     manifest = {
         'version': version, 'commit': revision,
+        'game_xex_sha256': [item['xex_sha256'] for item in revisions],
         'source': f'https://github.com/portingpete/The-Darkness-Recomp/tree/{revision}',
         'sha256': {name: hashlib.sha256(path.read_bytes()).hexdigest()
                    for name, path in sorted(files.items())},
     }
     manifest['sha256']['ThirdParty/README.txt'] = hashlib.sha256(notices).hexdigest()
+    manifest['sha256'].update({name: hashlib.sha256(data).hexdigest()
+                               for name, data in sorted(patches.items())})
     with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+        for name, data in sorted(patches.items()):
+            bundle.writestr(name, data)
         for name, path in sorted(files.items()):
             if name == 'Launch.sh':
                 # Windows cannot provide Unix executable permissions. Store

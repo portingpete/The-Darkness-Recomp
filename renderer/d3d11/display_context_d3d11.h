@@ -1,7 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdint>
 #include <mutex>
@@ -16,7 +16,8 @@ namespace DarkRecomp {
 class CDisplayContextD3D11 {
 public:
     // Disabling tearing keeps the compatibility path available to diagnostics.
-    explicit CDisplayContextD3D11(bool enableTearing = true);
+    explicit CDisplayContextD3D11(bool enableTearing = true,
+        DXGI_GPU_PREFERENCE preference = DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE);
     virtual ~CDisplayContextD3D11();
 
     // Host-only mask; these values are not the original engine's clear flags.
@@ -55,12 +56,15 @@ public:
     IDXGISwapChain* GetSwapChain() const { return m_swapChain.Get(); }
 
 private:
+    void InitLocked(HWND window, uint32_t width, uint32_t height,
+                    ComPtr<ID3D11Device> device, ComPtr<ID3D11DeviceContext> context);
     void DestroyLocked();
     mutable std::mutex m_mutex;
     HWND m_hWnd;
     uint32_t m_width;
     uint32_t m_height;
     const bool m_enableTearing;
+    const DXGI_GPU_PREFERENCE m_gpuPreference;
     UINT m_swapChainFlags = 0;
     UINT m_lastSyncInterval = ~0u, m_lastPresentFlags = ~0u;
     // Cached exclusive-fullscreen state for the tearing fast path. The chain

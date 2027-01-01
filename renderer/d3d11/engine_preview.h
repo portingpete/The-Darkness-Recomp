@@ -3,6 +3,7 @@
 #include "renderer/engine/display_gamma.h"
 #include "world_renderer.h"
 #include "smaa_d3d11.h"
+#include "runtime/native/power_ring.h"
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -52,12 +53,15 @@ class EnginePreviewD3D11 {
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11SamplerState> subtitleSampler_;
     Ptr<ID3D11SamplerState> fpsOverlaySampler_;
-    Ptr<ID3D11Texture2D> fpsOverlayTexture_;
-    Ptr<ID3D11ShaderResourceView> fpsOverlayView_;
-    uint32_t fpsOverlayWidth_ = 0, fpsOverlayHeight_ = 0;
+    struct Overlay {
+        Ptr<ID3D11Texture2D> texture;
+        Ptr<ID3D11ShaderResourceView> view;
+        uint32_t width = 0, height = 0;
+        bool dirty = false;
+    } fpsOverlay_, ringOverlay_;
+    Native::PowerRingView ringView_;
     std::string fpsOverlayText_;
-    bool fpsOverlayDirty_ = false;
-    void drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight);
+    void drawOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight, Overlay& overlay);
     struct CachedImage { std::shared_ptr<const AlphaImage> image; Ptr<ID3D11ShaderResourceView> view; };
     std::unordered_map<const AlphaImage*, CachedImage> textures_;
     struct CachedColor { std::shared_ptr<const ColorImage> image; Ptr<ID3D11ShaderResourceView> view; uint64_t used = 0; size_t bytes = 0; Ptr<ID3D11SamplerState> sampler; };
@@ -87,7 +91,7 @@ public:
     EnginePreviewD3D11(ID3D11Device*, ID3D11DeviceContext*, IDXGISwapChain*,
                        uint32_t renderWidth = 0, uint32_t renderHeight = 0, uint32_t scale = 1,
                        bool highPrecisionDisplay = false, bool stretchToFill = false,
-                       const std::function<void()>& startup = {});
+                       const std::function<void()>& startup = {}, unsigned shaderWorkers = 3);
     // Window-thread-only, after the last part of a frame. Logical guest extents
     // must stay fixed; all old targets remain usable if preparing a resize fails.
     bool resizeRenderTarget(uint32_t width,uint32_t height,uint32_t scale);
@@ -97,6 +101,12 @@ public:
     void releaseDisplayTarget();
     void render(const std::vector<SimpleMesh>& meshes,Native::PreviewFramePart part={});
     void setFpsOverlayText(std::string_view text);
+    bool setPowerRing(Native::PowerRingView view) {
+        if (view == ringView_) return false;
+        ringView_ = view;
+        ringOverlay_.dirty = true;
+        return true;
+    }
     void copyToDisplay();
     bool frameInProgress() const {return frameOpen_;}
     bool worldPresented() const {return !frameOpen_ && worldPresented_;}
@@ -106,7 +116,7 @@ public:
     WorldRendererD3D11::WorkCounters workCounters() const {return world_?world_->workCounters():WorldRendererD3D11::WorkCounters{};}
     size_t textureBudget() const {return world_->textureBudget();}
     // Between complete frames only; optional preloading cannot change bindings.
-    bool preloadImage(const std::shared_ptr<const ColorImage>& image);
+    size_t preloadImage(const std::shared_ptr<const ColorImage>& image);
     void configureTextureMods(const TextureMods::Config&);
     void stopTextureMods() noexcept {if(world_)world_->stopTextureMods();}
     uint32_t readPixel(uint32_t x, uint32_t y);

@@ -31,6 +31,30 @@ static std::string rejectsRevision(const std::vector<uint8_t>& bytes, std::span<
     try { decodeVerifiedXex(bytes, revisions); } catch (const std::runtime_error& error) { return error.what(); }
     throw std::runtime_error("Unverified XEX revision was accepted");
 }
+static void checkExecutionInfo() {
+    // A valid 24-byte record at the end of the header, with no payload.
+    std::vector<uint8_t> header(64);
+    word(header, 0, 0x58455832); word(header, 8, 64); word(header, 20, 2);
+    word(header, 32, 0x40006); word(header, 36, 40);
+    word(header, 40, 0x20FB0D97); word(header, 44, 0x10000101);
+    word(header, 48, 0x10000100); word(header, 52, 0x545407EE);
+    const auto message = rejectsRevision(header, {});
+    check(message.find("XEX header: title ID 545407EE, media ID 20FB0D97, version 10000101, base version 10000100\n")
+              != std::string::npos, "Missing XEX revision identifiers");
+    for (const auto [offset, value] : std::array<std::pair<size_t, uint32_t>, 8>{{
+            {0, 0}, {8, 23}, {8, 65}, {20, 0xffffffff},
+            {32, 0}, {36, 39}, {36, 41}, {36, 0xffffffff}}}) {
+        auto bad = header;
+        word(bad, offset, value);
+        const auto error = rejectsRevision(bad, {});
+        check(error.find("XEX header:") == std::string::npos &&
+              error.find("Received SHA256:") != std::string::npos,
+              "Malformed identifiers displaced the file diagnostic");
+    }
+    word(header, 24, 0x40006); word(header, 28, 40);
+    check(rejectsRevision(header, {}).find("XEX header:") == std::string::npos,
+          "Ambiguous XEX execution information was reported");
+}
 static std::vector<uint8_t> basicFixture() {
     std::vector<uint8_t> bytes(0x200 + 12);
     word(bytes, 0, 0x58455832); word(bytes, 8, 0x200); word(bytes, 16, 0x80); word(bytes, 20, 1);
@@ -45,6 +69,7 @@ static std::vector<uint8_t> basicFixture() {
 int main(int argc, char** argv) {
     try {
         check(argc >= 2, "Supply build-source default.xex and optional compatible revisions");
+        checkExecutionInfo();
         std::ifstream file(argv[1], std::ios::binary);
         check(bool(file), "Cannot open original default.xex");
         const std::vector<uint8_t> original((std::istreambuf_iterator<char>(file)), {});

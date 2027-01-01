@@ -8,7 +8,10 @@ import re
 import struct
 import tomllib
 
-from xex_image import decode_xex
+if __package__:
+    from .xex_image import decode_xex
+else:
+    from xex_image import decode_xex
 
 
 def _digest(data: bytes) -> str:

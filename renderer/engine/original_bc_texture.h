@@ -5,12 +5,32 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <span>
 #include <utility>
 #include <vector>
 
 namespace DarkRecomp {
+inline bool captureOriginalBC() noexcept {
+#if defined(_WIN32)
+    static const bool enabled = [] {
+#if defined(_MSC_VER)
+        char value[2]{};
+        size_t size = 0;
+        return getenv_s(&size, value, sizeof(value), "DARK_BC_TEXTURES") == 0 &&
+               size == sizeof(value) && value[0] == '1';
+#else
+        const char* value = std::getenv("DARK_BC_TEXTURES");
+        return value && value[0] == '1' && !value[1];
+#endif
+    }();
+    return enabled;
+#else
+    return true;
+#endif
+}
+
 // Original, losslessly retained BC blocks, never recompressed RGBA pixels.
 // Native fetch formats18/20 identify BC1/BC3; ColorImage::sourceCodec alone
 // is deliberately insufficient to construct or select this representation.
@@ -42,7 +62,7 @@ struct OriginalBCTexture {
     bool valid() const noexcept {
         if(!width || !height || width>maxDimension || height>maxDimension ||
            (faces!=1&&faces!=6) || (faces==6&&width!=height) || !blockBytes() ||
-           levels.empty() || levels.size()>std::bit_width((std::max)(width,height)) ||
+           levels.empty() || levels.size()>size_t(std::bit_width((std::max)(width,height))) ||
            firstMip>=levels.size())return false;
         for(unsigned mip=0;mip<levels.size();++mip) {
             const size_t expected=mip<firstMip?0:levelFaceBytes(mip)*faces;
@@ -122,6 +142,26 @@ struct OriginalBCTextureBuilder {
         std::copy(blocks.begin(),blocks.end(),texture.levels[mip].begin()+written_[mip]);
         written_[mip]+=blocks.size();return true;
     }
+    // For a complete streamed resource, reserve the entire chain and its
+    // owner before reading the guest. Each face is linearized straight into
+    // its final storage. A failed read cannot publish a partially filled chain.
+    template<class FillFace>
+    std::shared_ptr<const OriginalBCTexture> fill(FillFace&& fillFace) {
+        if(prepared_ || !prepare())return {};
+        std::shared_ptr<OriginalBCDetail::Owner> owner;
+        try {
+            owner=std::make_shared<OriginalBCDetail::Owner>(std::move(texture),std::move(reservation));
+        } catch(...) {return {};}
+        auto& data=owner->texture;
+        for(unsigned mip=data.firstMip;mip<data.levels.size();++mip) {
+            const auto bytes=data.levelFaceBytes(mip);
+            auto level=std::span<uint8_t>(data.levels[mip]);
+            for(unsigned face=0;face<data.faces;++face)
+                if(!fillFace(mip,face,level.subspan(face*bytes,bytes)))return {};
+        }
+        if(!data.valid() || data.bytes()!=owner->reservation.bytes())return {};
+        return std::shared_ptr<const OriginalBCTexture>(std::move(owner),&data);
+    }
     std::shared_ptr<const OriginalBCTexture> finish() noexcept {
         if(!prepared_||!sameShape()||!texture.valid()||texture.bytes()!=reservation.bytes())return {};
         for(unsigned mip=0;mip<texture.levels.size();++mip)
@@ -145,7 +185,7 @@ private:
         if(!texture.width||!texture.height||texture.width>OriginalBCTexture::maxDimension||
            texture.height>OriginalBCTexture::maxDimension||(texture.faces!=1&&texture.faces!=6)||
            (texture.faces==6&&texture.width!=texture.height)||!texture.blockBytes()||texture.levels.empty()||
-           texture.levels.size()>std::bit_width((std::max)(texture.width,texture.height))||
+           texture.levels.size()>size_t(std::bit_width((std::max)(texture.width,texture.height)))||
            texture.firstMip>=texture.levels.size())return false;
         size_t total=0;
         for(unsigned mip=0;mip<texture.levels.size();++mip) {

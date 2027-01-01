@@ -1,4 +1,5 @@
 #pragma once
+#include "renderer/engine/render_work.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -41,13 +42,12 @@ struct Row {
     int64_t engineFrame = -1;
     double engineWallMs = -1, engineCpuMs = -1, enginePublishWaitMs = -1, engineBoundaryMs = -1, engineLatencyMs = -1;
     uint64_t engineParts = 0, engineCommands = 0, engineWorldDraws = 0;
+    double engineReadyMs = -1; // Final batch ready, on the same clock as engineBoundaryMs.
     // Guest file reads completed during the interval (all threads / engine thread).
     uint64_t ioReads = 0, ioBytes = 0;
     double ioMs = 0, engineIoMs = 0;
     // Render-thread work during the interval.
-    uint64_t draws = 0, imageUploads = 0, imageUploadBytes = 0, geometryUploads = 0, geometryUploadBytes = 0;
-    uint64_t transientUploadBytes = 0, surfaceCreates = 0, newVertexShaders = 0, vertexShaderCompiles = 0, uploadDeferred = 0;
-    double imageUploadMs = 0, geometryUploadMs = 0, transientUploadMs = 0, surfaceMs = 0, decodeMs = 0;
+    RenderWorkCounters work;
     double gpuMs = -1, gpuIdleBeforeMs = -1;
 };
 
@@ -59,10 +59,12 @@ inline const char* csvHeader() noexcept {
            "engine_parts,engine_commands,engine_world_draws,"
            "io_reads,io_kib,io_ms,engine_io_ms,"
            "draws,image_uploads,image_kib,image_ms,geometry_uploads,geometry_kib,geometry_ms,transient_kib,transient_ms,"
-           "surface_creates,surface_ms,decode_ms,new_vs,vs_compiles,upload_deferred,stall_serial\n";
+           "surface_creates,surface_ms,decode_ms,new_vs,vs_compiles,upload_deferred,stall_serial,"
+           "preload_uploads,preload_kib,preload_ms,vs_create_ms,vs_compile_ms,engine_ready_ms\n";
 }
 
 inline std::string formatRow(const Row& r) {
+    const auto& w = r.work;
     char line[1536];
     const int count = std::snprintf(line, sizeof(line),
         "%llu,%.3f,%.3f,%u,%u,%u,%u,%u,%u,%u,"
@@ -72,7 +74,8 @@ inline std::string formatRow(const Row& r) {
         "%llu,%llu,%llu,"
         "%llu,%.1f,%.3f,%.3f,"
         "%llu,%llu,%.1f,%.3f,%llu,%.1f,%.3f,%.1f,%.3f,"
-        "%llu,%.3f,%.3f,%llu,%llu,%llu,%llu\n",
+        "%llu,%.3f,%.3f,%llu,%llu,%llu,%llu,"
+        "%llu,%.1f,%.3f,%.3f,%.3f,%.3f\n",
         (unsigned long long)r.frame, r.tMs, r.intervalMs, r.targetFps, unsigned(r.vsync), unsigned(r.world),
         r.loops, r.presentNotOk, r.markers, unsigned(r.report),
         r.pumpMs, r.takeMs, r.takeMaxMs, r.renderMs, r.postMs, r.pacerMs, r.presentMs, r.tailMs, r.residualMs,
@@ -80,11 +83,13 @@ inline std::string formatRow(const Row& r) {
         (long long)r.engineFrame, r.engineWallMs, r.engineCpuMs, r.enginePublishWaitMs, r.engineBoundaryMs, r.engineLatencyMs,
         (unsigned long long)r.engineParts, (unsigned long long)r.engineCommands, (unsigned long long)r.engineWorldDraws,
         (unsigned long long)r.ioReads, double(r.ioBytes) / 1024.0, r.ioMs, r.engineIoMs,
-        (unsigned long long)r.draws, (unsigned long long)r.imageUploads, double(r.imageUploadBytes) / 1024.0, r.imageUploadMs,
-        (unsigned long long)r.geometryUploads, double(r.geometryUploadBytes) / 1024.0, r.geometryUploadMs,
-        double(r.transientUploadBytes) / 1024.0, r.transientUploadMs,
-        (unsigned long long)r.surfaceCreates, r.surfaceMs, r.decodeMs, (unsigned long long)r.newVertexShaders,
-        (unsigned long long)r.vertexShaderCompiles, (unsigned long long)r.uploadDeferred, (unsigned long long)r.stallSerial);
+        (unsigned long long)w.draws, (unsigned long long)w.imageUploads, double(w.imageUploadBytes) / 1024.0, w.imageUploadMs,
+        (unsigned long long)w.geometryUploads, double(w.geometryUploadBytes) / 1024.0, w.geometryUploadMs,
+        double(w.transientUploadBytes) / 1024.0, w.transientUploadMs,
+        (unsigned long long)w.surfaceCreates, w.surfaceMs, w.decodeMs, (unsigned long long)w.vertexShaders,
+        (unsigned long long)w.vertexShaderCompiles, (unsigned long long)w.uploadDeferred, (unsigned long long)r.stallSerial,
+        (unsigned long long)w.preloadUploads, double(w.preloadBytes) / 1024.0, w.preloadMs,
+        w.vertexShaderCreateMs, w.vertexShaderCompileMs, r.engineReadyMs);
     if (count <= 0 || size_t(count) >= sizeof(line)) return {};
     return std::string(line, size_t(count));
 }

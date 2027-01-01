@@ -17,7 +17,7 @@ const std::array<KeyboardActionInfo, kKeyboardActionCount>& keyboardActions() no
         {L"REDIRECT DARKLING", L"RedirectDarkling"}, {L"JOURNAL", L"Journal"}, {L"PAUSE", L"Pause"},
         {L"PREVIOUS DIALOGUE CHOICE", L"PreviousDialogueChoice"},
         {L"NEXT DIALOGUE CHOICE", L"NextDialogueChoice"},
-        {L"WALK (ALTERNATE)", L"Walk"}
+        {L"WALK (ALTERNATE)", L"Walk"}, {L"POWER RING", L"PowerRing"}
     }};
     return actions;
 }
@@ -27,6 +27,9 @@ KeyboardBindings defaultKeyboardBindings() noexcept {
         'W','S','A','D','I','K','J','L', VK_SPACE,'E','R',VK_CONTROL,VK_SHIFT,
         'X','Z','1','2','3','4','Q','G','F',VK_TAB,VK_RETURN,'3','4',VK_MENU};
     for (size_t i = 0; i < primary.size(); ++i) result.keys[i][0] = primary[i];
+#ifdef _WIN32
+    result.keys[size_t(KeyboardAction::PowerRing)][0] = 'V';
+#endif
     result.keys[size_t(KeyboardAction::Crouch)][1] = 'C';
     result.keys[size_t(KeyboardAction::FireRight)][1] = VK_LBUTTON;
     result.keys[size_t(KeyboardAction::FireLeft)][1] = VK_RBUTTON;
@@ -68,7 +71,8 @@ bool validKeyboardBindings(const KeyboardBindings& bindings) noexcept {
     for (size_t action = 0; action < bindings.keys.size(); ++action) {
         auto& context = used[keyboardBindingContext(KeyboardAction(action))];
         for (const auto key : bindings.keys[action]) {
-            if (!assignableKeyboardKey(key) || (key && context[key])) return false;
+            if (!assignableKeyboardKey(key) || (key && context[key]) ||
+                (KeyboardAction(action) == KeyboardAction::PowerRing && isWheelBindingKey(key))) return false;
             if (key) context[key] = true;
         }
     }
@@ -79,11 +83,15 @@ bool assignKeyboardKey(KeyboardBindings& bindings, KeyboardAction action, size_t
     if (index >= bindings.keys.size() || slot >= kKeyboardBindingSlots || !assignableKeyboardKey(key) ||
         !validKeyboardBindings(bindings)) return false;
     auto& current = bindings.keys[index][slot];
+    if (action == KeyboardAction::PowerRing && isWheelBindingKey(key)) return false;
     if (key == current) return true;
     if (key) for (size_t other = 0; other < bindings.keys.size(); ++other) {
         if (keyboardBindingContext(KeyboardAction(other)) != keyboardBindingContext(action)) continue;
         for (auto& assigned : bindings.keys[other])
-            if (assigned == key) { assigned = current; current = uint16_t(key); return true; }
+            if (assigned == key) {
+                if (KeyboardAction(other) == KeyboardAction::PowerRing && isWheelBindingKey(current)) return false;
+                assigned = current; current = uint16_t(key); return true;
+            }
     }
     current = uint16_t(key);
     return true;

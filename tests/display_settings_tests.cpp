@@ -109,8 +109,83 @@ int main() {
               "capped ultrawide mode differs from the original fullscreen camera viewport");
         const auto native4k = renderSizeForDisplay({3840,2160}, 2160);
         check(native4k.width == 3840 && native4k.height == 2160, "4K resolution was silently downscaled");
+        check(liveResolutionScale({1280,720}, native4k) == 3 &&
+              liveResolutionScale({1280,720}, renderSizeForDisplay({1920,1080}, 1440)) == 2 &&
+              liveResolutionScale({1280,720}, renderSizeForDisplay({1920,1080}, 720)) == 1 &&
+              liveResolutionScale({960,540}, renderSizeForDisplay({1920,1080}, 1080)) == 2 &&
+              liveResolutionScale({1720,720}, renderSizeForDisplay({3440,1440}, 1440)) == 2,
+              "compatible menu resolution requires an unnecessary restart");
+        const auto smallGuest = renderSizeForDisplay({1920,1080}, 360);
+        check(liveResolutionScale(smallGuest, renderSizeForDisplay({1920,1080}, 720)) == 2 &&
+              liveResolutionScale(smallGuest, renderSizeForDisplay({1920,1080}, 1080)) == 3 &&
+              liveResolutionScale(smallGuest, smallGuest) == 1 &&
+              liveResolutionScale({640,480}, renderSizeForDisplay({1024,768}, 1440)) == 3,
+              "live switching picked the startup scale instead of the running guest scale");
+        check(!liveResolutionScale({1280,720}, renderSizeForDisplay({1920,1080}, 1080)) &&
+              !liveResolutionScale({1720,720}, cappedUltrawide) &&
+              !liveResolutionScale({1280,720}, {2561,1440}) &&
+              !liveResolutionScale({1280,720}, {5120,2880}) &&
+              !liveResolutionScale(smallGuest, {1920,720}) &&
+              !liveResolutionScale({0x80000280u,360}, {1280,720}) &&
+              !liveResolutionScale({0,360}, {0,720}) &&
+              !liveResolutionScale({640,0}, {1280,0}) &&
+              !liveResolutionScale({}, {}), "incompatible raster change reached the live resize path");
+        const NativeDisplaySize irregularOutput{1000,720};
+        const auto irregularGuest = renderSizeForDisplay(irregularOutput, 360);
+        const auto irregularStartup = renderSizeForDisplay(irregularOutput, 1080);
+        const auto irregularLive = menuResolutionTarget(irregularOutput, irregularGuest, 1080,
+            DisplayAspectMode::Auto, DisplayAspectMode::Auto);
+        check(irregularGuest.width == 500 && irregularGuest.height == 360 && irregularStartup.width == 1496 &&
+              !liveResolutionScale(irregularGuest, irregularStartup) &&
+              irregularLive.liveScale == 3 && irregularLive.raster.width == 1500 && irregularLive.raster.height == 1080,
+              "startup rounding rejected an exact threefold live raster");
+        const auto returnTo360 = menuResolutionTarget(irregularOutput, irregularGuest, 360,
+            DisplayAspectMode::Auto, DisplayAspectMode::Auto);
+        check(returnTo360.liveScale == 1 && returnTo360.raster.width == 500 && returnTo360.raster.height == 360,
+              "return to the original raster did not retain the guest dimensions");
+        for (const uint32_t height : {720u, 1080u}) {
+            const auto autoMode = menuResolutionTarget({1280,800}, {576,360}, height,
+                DisplayAspectMode::Auto, DisplayAspectMode::Auto);
+            const auto stretchMode = menuResolutionTarget({1280,800}, {480,360}, height,
+                DisplayAspectMode::Stretch4x3, DisplayAspectMode::Stretch4x3);
+            check(autoMode.liveScale == height / 360 && autoMode.raster.width == 576 * autoMode.liveScale &&
+                  stretchMode.liveScale == height / 360 && stretchMode.raster.width == 480 * stretchMode.liveScale,
+                  "standard Deck aspect modes did not retain the logical raster");
+        }
+        for (const uint32_t height : {1440u, 2160u}) {
+            const auto mode = menuResolutionTarget({1920,1080}, {1280,720}, height,
+                DisplayAspectMode::Auto, DisplayAspectMode::Auto);
+            check(mode.liveScale == height / 720 && mode.raster.width == 1280 * mode.liveScale &&
+                  mode.raster.height == height, "720p guest lost an eligible Windows live mode");
+        }
+        const auto changedAspect = menuResolutionTarget({1024,768}, {480,360}, 720,
+            DisplayAspectMode::Stretch4x3, DisplayAspectMode::Auto);
+        check(!changedAspect.liveScale && changedAspect.raster.width == 960 && changedAspect.raster.height == 720,
+              "aspect change went live despite matching integer dimensions");
+        check(!menuResolutionTarget({1280,800}, {576,360}, 540,
+                                    DisplayAspectMode::Auto, DisplayAspectMode::Auto).liveScale &&
+              !menuResolutionTarget({1280,800}, {576,360}, 1440,
+                                    DisplayAspectMode::Auto, DisplayAspectMode::Auto).liveScale &&
+              !menuResolutionTarget({5120,1440}, {2052,720}, 1440,
+                                    DisplayAspectMode::Auto, DisplayAspectMode::Auto).liveScale,
+              "fractional, fourth-multiple, or width-capped request went live");
+        const auto cappedGuest = renderSizeForDisplay({5120,1440}, 2160);
+        const auto cappedNoOp = menuResolutionTarget({5120,1440}, {cappedGuest.width / 2, cappedGuest.height / 2},
+            2160, DisplayAspectMode::Auto, DisplayAspectMode::Auto);
+        check(cappedNoOp.liveScale == 2 && cappedNoOp.raster.width == 4096 && cappedNoOp.raster.height == 1152,
+              "an already-compatible capped selection no longer selects the current raster");
         const auto superwide = renderSizeForDisplay({5120,1440}, 2160);
         check(superwide.width == 4096 && superwide.height == 1152, "32:9 width limit changed aspect");
+        const auto wideGuest = renderSizeForDisplay({5120,1440}, 720);
+        check(wideGuest.width == 2560 && wideGuest.height == 720 &&
+              !resolutionShortcutScale(wideGuest, 720) && !resolutionShortcutScale({2052,720}, 720) &&
+              !resolutionShortcutScale({0,720}, 720) && !resolutionShortcutScale({960,540}, 1080),
+              "F6 accepted a guest that cannot switch within the render limit");
+        check(resolutionShortcutScale({2048,720}, 720) == 2 &&
+              resolutionShortcutScale({1280,720}, 720) == 2 &&
+              resolutionShortcutScale({1720,720}, 1440) == 1 &&
+              resolutionShortcutScale({1280,720}, 2160) == 1,
+              "F6 failed to switch a compatible guest");
         for (const NativeDisplaySize output : {NativeDisplaySize{1920,1080}, {3440,1440}, {3840,2160}, {5120,1440}}) {
             for (uint32_t height = 180; height <= 2160; ++height) {
                 const auto render = renderSizeForDisplay(output, height);
@@ -430,6 +505,31 @@ int main() {
             flags = 0x08; generic = 7; object = 9;
             applyDrawDistance(flags, generic, object, 0);
             check(flags == 0x08 && generic == 7 && object == 9, "Original draw distance changes nothing");
+            // Captured watertile2 at Pier 19. Its center is several thousand
+            // units offshore, but the near edge is visible from the pier.
+            constexpr float unlimited = std::numeric_limits<float>::max();
+            ClientDrawBounds water{{3328, -1408, -752}, {0, -6912, -1754}, {6656, 4096, -750}};
+            const std::array<float, 3> eye{-380, 1208, -522};
+            for (unsigned units : {1000u, 1500u, 2000u, 3000u}) {
+                check(nearbyLargeSurface(water, eye, units, unlimited, 20657332),
+                      "Near-shore water was culled by a distant center");
+                check(!nearbyLargeSurface(water, eye, units, 4000, 20657332),
+                      "A level-authored limit was overridden");
+            }
+            check(!nearbyLargeSurface(water, {-1600, 0, -752}, 1500, unlimited, 26266688),
+                  "Distant water extends the configured distance");
+            check(!nearbyLargeSurface(water, {-1100, 5196, -752}, 1500, unlimited, 64000000),
+                  "Corner exceeded the spherical distance limit");
+            check(!nearbyLargeSurface(water, eye, 0, unlimited, 20657332),
+                  "Original mode adjusted a draw");
+            check(!nearbyLargeSurface({{1501,0,0},{1490,-12,-5},{1512,12,5}}, {0,0,0},
+                                      1500, unlimited, 2253001), "A small prop changed culling");
+            water.maximum[1] = -9000;
+            check(!nearbyLargeSurface(water, eye, 1500, unlimited, 20657332),
+                  "An invalid world box disabled culling");
+            water.maximum[1] = std::numeric_limits<float>::quiet_NaN();
+            check(!nearbyLargeSurface(water, eye, 1500, unlimited, 20657332),
+                  "A non-finite world box disabled culling");
         }
         std::puts("Display settings: persistence, validation, bloom, motion blur, FOV and draw distance passed; no game or renderer used.");
         return 0;

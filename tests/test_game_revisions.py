@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import game_revisions
+from check_game_revision import execution_info, inspect_revision
 import native_imports
 from xex_image import decode_xex
 
@@ -93,6 +95,68 @@ class GameRevisionTests(unittest.TestCase):
         localized[0x607] = 0xff
         with self.assertRaisesRegex(RuntimeError, 'Unsupported default.xex revision'):
             game_revisions.validate_image(self.root, self.header + localized, self.header, localized)
+
+    def test_read_only_report_distinguishes_profile_from_approval(self):
+        stock = self.header + self.image
+        self.write_catalog([('Original', stock, self.image)])
+        before = self.catalog.read_bytes()
+        known = inspect_revision(stock, self.catalog)
+        self.assertTrue(known['approved'])
+        self.assertEqual(known['revision'], 'Original')
+        for offset, matches in ((0x607, True), (0x400, False)):
+            changed = bytearray(self.image)
+            changed[offset] ^= 1
+            report = inspect_revision(self.header + changed, self.catalog)
+            self.assertEqual(report['matches_aot_profile'], matches)
+            self.assertFalse(report['approved'])
+            self.assertIsNone(report['revision'])
+        bad = inspect_revision(b'bad', self.catalog)
+        self.assertFalse(bad['approved'])
+        self.assertEqual(bad['xex_sha256'], digest(b'bad'))
+        self.assertIn('error', bad)
+        self.assertEqual(self.catalog.read_bytes(), before)
+
+    def test_isolated_inspector_imports_the_staged_execution_parser(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        for name in ('check_game_revision.py', 'game_revisions.py', 'xex_image.py', 'setup_linux.py'):
+            (tools / name).write_bytes((ROOT / 'tools' / name).read_bytes())
+        script = (
+            'import sys\n'
+            'from pathlib import Path\n'
+            'tools = Path(sys.argv[1]).resolve()\n'
+            'sys.path.insert(0, str(tools))\n'
+            'import check_game_revision, setup_linux\n'
+            'assert Path(check_game_revision.__file__).resolve().parent == tools\n'
+            'assert Path(setup_linux.__file__).resolve().parent == tools\n'
+            'assert check_game_revision.execution_info is setup_linux.execution_info\n'
+        )
+        result = subprocess.run(
+            [sys.executable, '-I', '-B', '-c', script, str(tools)],
+            cwd=self.root, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_execution_info_survives_decode_failure_without_approving_a_copy(self):
+        self.write_catalog([('Original', self.header + self.image, self.image)])
+        header = bytearray(self.header)
+        struct.pack_into('>I', header, 20, 6)
+        struct.pack_into('>II', header, 64, 0x40006, len(header) - 24)
+        struct.pack_into('>IIII', header, len(header) - 24,
+                         0x20fb0d97, 0x10000101, 0x10000100, 0x545407ee)
+        expected = {'title_id': '545407EE', 'media_id': '20FB0D97',
+                    'version': '10000101', 'base_version': '10000100'}
+        for raw in (header, header + self.image):
+            result = inspect_revision(bytes(raw), self.catalog)
+            self.assertEqual(result['execution_info'], expected)
+            self.assertFalse(result['approved'])
+        self.assertIn('error', inspect_revision(bytes(header), self.catalog))
+        self.assertIsNone(execution_info(self.header))
+        for field, value in ((0, 0), (8, 23), (8, len(header) + 1), (20, 0xffffffff),
+                             (24, 0x40006), (68, 64), (68, len(header) - 23), (68, 0xffffffff)):
+            invalid = bytearray(header)
+            struct.pack_into('>I', invalid, field, value)
+            self.assertIsNone(execution_info(invalid), (field, value))
 
     def test_moving_xex_payload_offsets_preserves_contracts(self):
         moved = bytearray(self.header)

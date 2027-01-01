@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -35,8 +36,9 @@ class AppImageTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.files = {name: f'fixture: {name}\n'.encode()
-                      for name in appimage.REQUIRED_FILES | appimage.OPTIONAL_DIAGNOSTICS}
+                      for name in appimage.REQUIRED_FILES | appimage.OPTIONAL_FILES}
         self.files['Launch.sh'] = b'#!/bin/sh\nexit 0\n'
+        self.files['recomplauncher.json'] = (ROOT / 'recomplauncher.json').read_bytes()
         self.archive = self.root / 'Windows release.zip'
         self.installer = self.root / 'installer with spaces'
         self.installer.write_bytes(elf())
@@ -67,14 +69,17 @@ class AppImageTests(unittest.TestCase):
         with zipfile.ZipFile(self.archive) as bundle:
             return appimage.validate_release(bundle)
 
-    def test_older_release_without_frame_drop_tools_is_supported(self):
+    def test_older_release_without_frame_drop_tools_and_launcher_profile_is_supported(self):
         older = {name: data for name, data in self.files.items()
-                 if name not in appimage.OPTIONAL_DIAGNOSTICS}
+                 if name not in appimage.OPTIONAL_FILES}
         self.write_release(version='v0.1.8', files=older)
         self.assertEqual(self.validate()['version'], 'v0.1.8')
         destination = self.root / 'older release'
         appimage.extract_release(self.archive, destination)
         self.assertEqual((destination / 'Launch.cmd').read_bytes(), older['Launch.cmd'])
+        appdir = self.root / 'older AppDir'
+        appimage.prepare_appdir(self.archive, self.installer, appdir)
+        self.assertFalse((appdir / 'recomplauncher.json').exists())
 
     def test_release_is_copied_exactly_with_native_appdir_entrypoint(self):
         self.assertIn('LaunchFrameDrops.cmd', appimage.ALLOWED_FILES)
@@ -83,6 +88,10 @@ class AppImageTests(unittest.TestCase):
         manifest = appimage.prepare_appdir(self.archive, self.installer, destination)
         self.assertEqual(manifest['version'], 'v1.2.3')
         release = destination / 'usr/share/darkrecomp/release'
+        profile = json.loads((destination / 'recomplauncher.json').read_bytes())
+        self.assertEqual(profile, json.loads(self.files['recomplauncher.json']))
+        self.assertEqual([name for name in profile['start']['program'] if (destination / name).is_file()],
+                         ['usr/share/darkrecomp/release/build_native/Release/DarkRecomp.exe'])
         for name, data in self.files.items():
             self.assertEqual((release / name).read_bytes(), data)
         self.assertEqual((destination / 'usr/bin/darkrecomp-deck-installer').read_bytes(), elf())
@@ -228,6 +237,37 @@ class AppImageTests(unittest.TestCase):
                 with self.assertRaises(appimage.PackageError):
                     self.validate()
 
+    def test_legacy_manifest_and_valid_xex_revision_list_are_accepted(self):
+        older = {name: data for name, data in self.files.items() if name not in appimage.OPTIONAL_FILES}
+        self.write_release(version='v0.1.8', files=older)
+        self.assertNotIn('game_xex_sha256', self.validate())
+
+        allowed = ['a' * 64, 'b' * 64]
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in self.files.items()}
+        manifest = {'version': 'v0.1.10', 'sha256': hashes, 'game_xex_sha256': allowed}
+        self.write_release(manifest=json.dumps(manifest).encode())
+        self.assertEqual(self.validate()['game_xex_sha256'], allowed)
+
+    def test_malformed_present_xex_revision_lists_are_rejected(self):
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in self.files.items()}
+        for value in (None, [], 'a' * 64, [4], ['A' * 64], ['a' * 63], ['a' * 64] * 257):
+            with self.subTest(value=repr(value)[:100]):
+                manifest = {'version': 'v0.1.10', 'sha256': hashes, 'game_xex_sha256': value}
+                self.write_release(manifest=json.dumps(manifest).encode())
+                with self.assertRaisesRegex(appimage.PackageError, 'game_xex_sha256'):
+                    self.validate()
+
+    def test_over_nested_xex_revision_list_is_rejected_as_a_package_error(self):
+        hashes = {name: hashlib.sha256(data).hexdigest() for name, data in self.files.items()}
+        manifest = json.dumps({'version': 'v0.1.10', 'sha256': hashes})
+        nesting = sys.getrecursionlimit() + 32
+        manifest = manifest[:-1] + ', "game_xex_sha256": ' + '[' * nesting + 'null' + ']' * nesting + '}'
+        self.write_release(manifest=manifest.encode())
+        # Some JSON decoders reject the nesting itself. Others parse the list
+        # and let validate_release reject its shape.
+        with self.assertRaisesRegex(appimage.PackageError, r'Invalid RELEASE\.json|revision list'):
+            self.validate()
+
     def test_version_is_derived_from_manifest_and_cannot_escape_output(self):
         for version in ('../../escape', 'v01.2.3', 'v1.2', 'v1.2.3-01', 'v1.2.3/escape', None):
             with self.subTest(version=version):
@@ -269,6 +309,17 @@ class AppImageTests(unittest.TestCase):
             result = appimage.package(self.archive, self.output, self.tool, self.runtime, self.installer)
         self.assertEqual(invoked.call_count, 1)
         self.assertEqual(result.name, 'The-Darkness-Recomp-v1.2.3-steam-deck-x86_64.AppImage')
+        tarball = result.with_suffix('.tar.gz')
+        self.assertEqual(tarball.with_suffix('.gz.sha256').read_text(),
+                         f'{appimage.hash_file(tarball)}  {tarball.name}\n')
+        with tarfile.open(tarball) as tar:
+            root = 'The-Darkness-Recomp'
+            self.assertEqual(tar.getmember(f'{root}/AppRun').mode, 0o755)
+            self.assertEqual(tar.getmember(f'{root}/usr/bin/{appimage.INSTALLER}').mode, 0o755)
+            self.assertEqual(tar.extractfile(f'{root}/usr/bin/{appimage.INSTALLER}').read(),
+                             self.installer.read_bytes())
+            self.assertEqual(tar.extractfile(f'{root}/usr/share/darkrecomp/release/Launch.sh').read(),
+                             self.files['Launch.sh'])
         if os.name == 'posix':
             self.assertEqual(stat.S_IMODE(result.stat().st_mode), 0o755)
         self.assertEqual(result.with_suffix('.AppImage.sha256').read_text(),
@@ -426,11 +477,11 @@ module.package(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
         self.assertEqual(result.read_bytes(), expected)
         self.assertEqual(checksum.read_text(), expected_checksum)
 
-    def test_nonmatching_image_or_checksum_is_preserved_without_partial_partner(self):
+    def test_conflicting_output_is_preserved_before_publishing_any_partner(self):
         self.output.mkdir()
         image = self.output / 'The-Darkness-Recomp-v1.2.3-steam-deck-x86_64.AppImage'
-        checksum = image.with_suffix('.AppImage.sha256')
-        for existing in (image, image.with_suffix('.AppImage.sha256')):
+        for existing in (image, image.with_suffix('.AppImage.sha256'),
+                         image.with_suffix('.tar.gz'), image.with_suffix('.tar.gz.sha256')):
             with self.subTest(existing=existing):
                 existing.write_bytes(b'previous release')
                 def fake_appimagetool(command, *, cwd, env, check):
@@ -476,7 +527,8 @@ module.package(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]),
         target = self.root / 'foreign target'
         target.write_bytes(b'foreign output')
         image = self.output / 'The-Darkness-Recomp-v1.2.3-steam-deck-x86_64.AppImage'
-        for destination in (image, image.with_suffix('.AppImage.sha256')):
+        for destination in (image, image.with_suffix('.AppImage.sha256'),
+                            image.with_suffix('.tar.gz'), image.with_suffix('.tar.gz.sha256')):
             try:
                 destination.symlink_to(target)
             except (OSError, NotImplementedError) as error:

@@ -1,9 +1,12 @@
 #include "display_settings.h"
+#include "game_setup.h"
+#include "runtime/native/user_data_paths.h"
 #include "resource.h"
 #include "runtime/native/fov_settings.h"
 #include "runtime/native/draw_distance.h"
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <array>
 #include <cstddef>
@@ -64,9 +67,9 @@ struct RowControl {
 
 struct Launcher {
     fs::path root;
-    fs::path game;
     fs::path preview;
-    fs::path settingsPath;
+    std::wstring command;
+    DarkRecomp::Native::UserDataPaths data;
     GraphicsSettings settings;
     float fieldOfView = 0;
     unsigned drawDistance = 0;
@@ -82,39 +85,54 @@ fs::path binaryDirectory() {
     return fs::path(module.data()).parent_path();
 }
 
-fs::path findProjectRoot(fs::path directory) {
-    // Releases keep executables in build_native/Release; source builds use the
-    // same layout. Also accept a launcher placed directly beside Darkness.
-    fs::path incompleteRoot;
-    for (unsigned depth = 0; depth < 4; ++depth) {
-        if (fs::is_regular_file(directory / L"Darkness/default.xex")) return directory;
-        if (incompleteRoot.empty() && fs::is_directory(directory / L"Darkness"))
-            incompleteRoot = directory;
-        const auto parent = directory.parent_path();
-        if (parent == directory || parent.empty()) break;
-        directory = parent;
-    }
-    if (!incompleteRoot.empty()) return incompleteRoot;
-    throw std::runtime_error(
-        "Cannot find the Darkness folder. Keep this launcher in build_native/Release "
-        "and place your game dump in the project's Darkness folder.");
-}
+bool configureLaunch(Launcher& launcher, const fs::path& binary) {
+    using namespace DarkRecomp;
+    using namespace DarkRecomp::Native;
+    launcher.root = releaseDirectory(binary);
+    launcher.preview = binary / L"DarkRecompPreview.exe";
+    if (!fs::is_regular_file(launcher.preview) || !fs::is_regular_file(binary / L"DarkRecomp.exe"))
+        throw std::runtime_error("Extract the complete release and keep the launchers beside DarkRecomp.exe.");
 
-void checkGameFiles(const Launcher& launcher) {
-    if (!fs::is_regular_file(launcher.preview))
-        throw std::runtime_error("DarkRecompPreview.exe is missing. Extract the complete release ZIP.");
-    if (!fs::is_regular_file(launcher.preview.parent_path() / L"DarkRecomp.exe"))
-        throw std::runtime_error("DarkRecomp.exe is missing. Extract the complete release ZIP.");
-    for (const auto* name : {L"default.xex"}) {
-        if (!fs::is_regular_file(launcher.game / name))
-            throw std::runtime_error("Required game files are missing from Darkness. "
-                                     "See START_HERE.txt for the required folder layout.");
+    int argc = 0;
+    auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) throw std::runtime_error("Cannot parse settings launcher arguments.");
+    struct FreeArguments { wchar_t** value; ~FreeArguments() { LocalFree(value); } } arguments{argv};
+    fs::path game, profile;
+    bool setup = false, installedProfile = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view option = argv[i];
+        if (option == L"--setup") setup = true;
+        else if (option == L"--installed-profile") installedProfile = true;
+        else if (option == L"--game-dir" || option == L"--game" || option == L"--rom")
+            game = gameDirectoryArgument(option, i + 1 < argc ? argv[++i] : L"");
+        else if (option == L"--user-data-dir" || option == L"--build-dir")
+            profile = userDataDirectoryArgument(i + 1 < argc ? argv[++i] : L"");
+        else throw std::runtime_error("Use --game PATH, --game-dir DIR, --rom default.xex, "
+                                      "--setup, --installed-profile, --build-dir DIR or --user-data-dir DIR.");
     }
-    for (const auto* name : {L"Content", L"System"}) {
-        if (!fs::is_directory(launcher.game / name))
-            throw std::runtime_error("The Content or System folder is missing from Darkness. "
-                                     "See START_HERE.txt for the required folder layout.");
+    const GameSetup selection{binary, launcherUserDataDirectory(profile)};
+    if (installedProfile && (setup || game.empty()))
+        throw std::runtime_error("Use --installed-profile with a game path for play only.");
+    if (game.empty() && !setup) {
+        try { game = selection.installedGame(); }
+        catch (const std::runtime_error&) { setup = true; }
     }
+    if (game.empty()) {
+        auto selected = chooseDump();
+        if (!selected) return false;
+        game = *selected;
+    }
+    if (!completeDump(game))
+        throw std::runtime_error("Select the game folder containing default.xex, Content and System.");
+    launcher.data = installedProfile
+        ? resolveUserDataPaths(game, selection.installedProfile(), ProfileLayout::Installed)
+        : resolveUserDataPaths(game, selection.profileFor(game));
+    launcher.command = quotePathArgument(launcher.preview) + L" --sound --game-dir " + quotePathArgument(game);
+    if (!selection.requestedProfile.empty())
+        launcher.command += L" --user-data-dir " + quotePathArgument(selection.requestedProfile);
+    if (installedProfile) launcher.command += L" --installed-profile";
+    if (setup) launcher.command += L" --setup"; // The game verifies the XEX before remembering it.
+    return true;
 }
 
 HWND control(HWND parent, const wchar_t* className, const wchar_t* text, DWORD style,
@@ -281,12 +299,13 @@ void saveAndLaunch(HWND window, Launcher& launcher) {
     const auto language = GameLanguage(unsigned(chosenValue(launcher, Language)));
     const auto drawDistance = unsigned(chosenValue(launcher, DrawDistance));
 
-    if (!DarkRecomp::saveDisplaySettings(launcher.settingsPath, fov, settings, language) ||
-        !DarkRecomp::saveDrawDistance(launcher.settingsPath, drawDistance))
+    DarkRecomp::Native::prepareUserDataDirectory(launcher.data);
+    if (!DarkRecomp::saveDisplaySettings(launcher.data.settings, fov, settings, language) ||
+        !DarkRecomp::saveDrawDistance(launcher.data.settings, drawDistance))
         throw std::runtime_error("Could not save DarkRecomp.settings.ini. "
                                  "Check that the game folder is writable, then retry.");
 
-    std::wstring command = L"\"" + launcher.preview.wstring() + L"\" --sound";
+    auto command = launcher.command;
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
@@ -337,15 +356,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     try {
         Launcher launcher;
         const auto binary = binaryDirectory();
-        launcher.root = findProjectRoot(binary);
-        launcher.game = launcher.root / L"Darkness";
-        launcher.preview = binary / L"DarkRecompPreview.exe";
-        launcher.settingsPath = launcher.root / L"DarkRecomp.settings.ini";
-        checkGameFiles(launcher);
-        launcher.settings = DarkRecomp::loadGraphicsSettings(launcher.settingsPath);
-        launcher.fieldOfView = DarkRecomp::loadFieldOfView(launcher.settingsPath);
-        launcher.drawDistance = DarkRecomp::loadDrawDistance(launcher.settingsPath);
-        launcher.language = DarkRecomp::Native::loadGameLanguage(launcher.settingsPath);
+        if (!configureLaunch(launcher, binary)) return 0;
+        launcher.settings = DarkRecomp::loadGraphicsSettings(launcher.data.settings);
+        launcher.fieldOfView = DarkRecomp::loadFieldOfView(launcher.data.settings);
+        launcher.drawDistance = DarkRecomp::loadDrawDistance(launcher.data.settings);
+        launcher.language = DarkRecomp::Native::loadGameLanguage(launcher.data.settings);
 
         constexpr auto className = L"DarkRecompVideoSettingsLauncher";
         WNDCLASSEXW windowClass{sizeof(windowClass)};

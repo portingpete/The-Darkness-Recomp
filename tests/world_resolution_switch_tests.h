@@ -161,7 +161,7 @@ static void worldResolutionSwitchContract(ID3D11Device* device,ID3D11DeviceConte
     require(!renderer.setRenderScale(1),"Unchanged world resolution reported a mutation");
     for(unsigned invalid:{0u,4u})
         resolutionMustReject<std::invalid_argument>([&]{renderer.setRenderScale(invalid);},"Invalid world resolution scale was accepted");
-    for(unsigned next:{2u,1u}) {
+    for(unsigned next:{2u,3u,1u}) {
         // A completed query remains pending in the owner until after the
         // switch. Its result must use the scale of the queried raster.
         auto query=std::make_shared<WorldQuery>();query->result=std::make_shared<WorldQueryResult>();
@@ -185,8 +185,31 @@ static void worldResolutionSwitchContract(ID3D11Device* device,ID3D11DeviceConte
         require(samples==256,"Resolution switch normalized a completed query using the new scale");
         verify(next);
     }
+    // Test the first write after migration. An immediate readback alone
+    // cannot catch a destination reallocated and cleared by that resolve.
+    constexpr unsigned switchedScale=3, logicalExtent=16, updateExtent=8, bytesPerPixel=4;
+    require(renderer.setRenderScale(switchedScale),"Partial-resolve fixture could not switch");
+    WorldClear solid=color;solid.targets[0]=4140;solid.color={1,0,0,1};renderer.clear(solid);
+    for(const auto destination:{rgba8,cube}) {
+        const unsigned face=destination.faces==6?2:0;
+        const auto before=resolutionResolvedBytes(renderer,device,context,destination,switchedScale);
+        WorldResolve partial;partial.targets=solid.targets;partial.viewport=solid.viewport;
+        partial.rectangle={0,0,updateExtent,updateExtent};partial.destination=destination;partial.face=face;
+        require(renderer.resolve(partial),"First partial resolve after migration failed");
+        const auto after=resolutionResolvedBytes(renderer,device,context,destination,switchedScale);
+        constexpr unsigned extent=logicalExtent*switchedScale, region=updateExtent*switchedScale;
+        bool changed=false;
+        for(unsigned slice=0;slice<destination.faces;++slice)
+            for(unsigned y=0;y<extent;++y)for(unsigned x=0;x<extent;++x) {
+                const auto offset=((size_t(slice)*extent+y)*extent+x)*bytesPerPixel;
+                const bool differs=std::memcmp(before.data()+offset,after.data()+offset,bytesPerPixel)!=0;
+                if(slice==face && x<region && y<region)changed|=differs;
+                else require(!differs,"First partial resolve discarded pixels retained by migration");
+            }
+        require(changed,"Partial-resolve regression fixture never wrote new pixels");
+    }
     context->ClearState();
-    std::printf("WorldResolutionSwitch passed: same-instance1-2-1, exact retained color/depth/stencil/resolve/cube/LUT bytes, %u grade comparisons, active/completed queries and invalid/no-op scales.\n",gradeComparisons);
+    std::printf("WorldResolutionSwitch passed: same-instance 1-2-3-1, retained bytes, partial 2D/cube resolves, %u grade comparisons, active/completed queries and invalid/no-op scales.\n",gradeComparisons);
 }
 
 struct ResolutionTestWindow {
@@ -256,12 +279,14 @@ static void previewResolutionSwitchContract(ID3D11Device* device,ID3D11DeviceCon
     require(preview.resizeRenderTarget(128,72,2),"Preview upscale did not report a mutation");
     verify(128,72,2,0xffff0000);
     require(!preview.resizeRenderTarget(128,72,2),"Repeated preview upscale reported a mutation");
+    require(preview.resizeRenderTarget(192,108,3),"Preview threefold upscale did not report a mutation");
+    verify(192,108,3,0xffff0000);
     require(preview.resizeRenderTarget(64,36,1),"Preview downscale did not report a mutation");
     verify(64,36,1,0xffff0000);
     preview.render({resolutionFlatMesh({192,64,128,255})});verify(64,36,1,0xff8040c0);
     require(device->GetDeviceRemovedReason()==S_OK,"Resolution switch removed the D3D device");
     context->ClearState();
-    std::puts("PreviewResolutionSwitch passed: same-instance1-2-1, retained target/corner pixels and display copy, busy-frame rejection, invalid dimensions and no-op preservation.");
+    std::puts("PreviewResolutionSwitch passed: same-instance 1-2-3-1, retained target/corner pixels and display copy, busy-frame rejection, invalid dimensions and no-op preservation.");
 }
 
 static void resolutionSwitchContract(ID3D11Device* device,ID3D11DeviceContext* context) {

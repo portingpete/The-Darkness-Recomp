@@ -37,8 +37,8 @@ void RequireSuccess(HRESULT result, const char* operation) {
 }
 }
 
-CDisplayContextD3D11::CDisplayContextD3D11(bool enableTearing)
-    : m_hWnd(nullptr), m_width(0), m_height(0), m_enableTearing(enableTearing) {}
+CDisplayContextD3D11::CDisplayContextD3D11(bool enableTearing, DXGI_GPU_PREFERENCE preference)
+    : m_hWnd(nullptr), m_width(0), m_height(0), m_enableTearing(enableTearing), m_gpuPreference(preference) {}
 
 CDisplayContextD3D11::~CDisplayContextD3D11() {
     Destroy();
@@ -75,10 +75,17 @@ void CDisplayContextD3D11::Init(HWND hWnd, uint32_t width, uint32_t height) {
         height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
         throw std::invalid_argument("D3D11 Init requires a valid window and texture dimensions");
     std::lock_guard lock(m_mutex);
-    // Build a complete resource set before replacing the current display.
-    // Any failure releases these local COM references and preserves the old set.
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
+    RequireSuccess(createHardwareDevice(device, context, D3D11CreateDevice, m_gpuPreference, [&] {
+        InitLocked(hWnd, width, height, device, context);
+    }), "hardware device creation (feature level 11_0 required)");
+}
+
+void CDisplayContextD3D11::InitLocked(HWND hWnd, uint32_t width, uint32_t height,
+                                     ComPtr<ID3D11Device> device, ComPtr<ID3D11DeviceContext> context) {
+    // Build a complete resource set before replacing the current display.
+    // Any failure releases these local COM references and preserves the old set.
     ComPtr<IDXGISwapChain> swapChain;
     ComPtr<ID3D11RenderTargetView> backBufferRTV;
     ComPtr<ID3D11Texture2D> depthStencilBuffer;
@@ -100,7 +107,6 @@ void CDisplayContextD3D11::Init(HWND hWnd, uint32_t width, uint32_t height) {
     scd.SampleDesc.Quality = 0;
     scd.Windowed = TRUE;
     scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    RequireSuccess(createHardwareDevice(device, context), "hardware device creation (feature level 11_0 required)");
     ComPtr<IDXGIDevice> dxgiDevice;
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory1> factory;

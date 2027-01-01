@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include "runtime/native/runtime.h"
+#include "runtime/native/recomp_launcher.h"
 #include "runtime/native/frame_integrity.h"
 #include "runtime/native/render_frame_witness.h"
 #include "runtime/native/observer_cpu_diagnostic.h"
@@ -42,6 +43,8 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <strings.h>
 #include <thread>
 #include <unistd.h>
 #include "frame_metrics.h"
@@ -397,10 +400,21 @@ Options arguments(int argc, char **argv) {
                 throw std::runtime_error("Missing value for " + arg);
             return argv[i];
         };
-        if (arg == "--game-dir")
-            options.game = value();
-        else if (arg == "--user-data-dir")
-            options.userData = value();
+        if (arg == "--game-dir" || arg == "--game" || arg == "--rom") {
+            const std::string_view input(value());
+            if (input.empty() || input.starts_with("--"))
+                throw std::runtime_error("Missing game path for " + arg);
+            const auto path = std::filesystem::absolute(std::filesystem::path(input));
+            const bool xex = ::strcasecmp(path.filename().c_str(), "default.xex") == 0;
+            if (arg == "--rom" && !xex)
+                throw std::runtime_error("--rom requires the extracted default.xex.");
+            options.game = arg != "--game-dir" && xex ? path.parent_path() : path;
+        } else if (arg == "--user-data-dir" || arg == "--build-dir") {
+            const std::string_view input(value());
+            if (input.empty() || input.starts_with("--"))
+                throw std::runtime_error("Missing profile path for " + arg);
+            options.userData = std::filesystem::path(input);
+        }
         else if (arg == "--preview-frame")
             options.screenshot = value();
         else if (arg == "--trace-renderer")
@@ -450,7 +464,10 @@ Options arguments(int argc, char **argv) {
         } else if (arg == "--help") {
             std::puts("DarkRecomp (native Apple Silicon / Metal)\n"
                       "  --game-dir PATH       Original extracted Xbox 360 Darkness directory\n"
+                      "  --game PATH           Extracted directory or its default.xex\n"
+                      "  --rom FILE            Extracted default.xex\n"
                       "  --user-data-dir PATH  Settings, saves and application caches\n"
+                      "  --build-dir PATH      Alias for --user-data-dir, overrides RECOMPLAUNCHER_DATA\n"
                       "  --windowed | --fullscreen; --width W --height H; --render-height H\n"
                       "  --fps N (0 uncapped); --mute; --timeout-ms N\n"
                       "  --anisotropy N (1 original filtering; 2, 4, 8 or 16 enhanced)\n"
@@ -683,7 +700,7 @@ int main(int argc, char **argv) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             DarkApplicationDelegate *delegate = [DarkApplicationDelegate new];
             NSApp.delegate = delegate;
-            auto dataRoot = options.userData;
+            auto dataRoot = launcherUserDataDirectory(options.userData);
             if (dataRoot.empty())
                 dataRoot = std::filesystem::path(NSHomeDirectory().fileSystemRepresentation) /
                            "Library/Application Support/DarkRecomp";
@@ -901,6 +918,7 @@ int main(int argc, char **argv) {
             auto *context = new PPCContext{};
             addressSpace->initThread(*context);
             initializeKernel();
+            RecompLauncher::start(options.testStart || options.skipIntros || !options.testMission.empty());
             struct GuestStart {
                 Memory *addressSpace;
                 PPCContext *context;
@@ -1011,6 +1029,7 @@ int main(int argc, char **argv) {
                         if (part.last) {
                             const auto presentStart = MacFrameMetrics::Clock::now();
                             renderer.copyToDisplay();
+                            RecompLauncher::framePresented();
                             ++frames;
                             const bool guiActive = guestMenuPointerActive();
                             const auto lifecycle = frameLifecycle.snapshot();
@@ -1168,6 +1187,7 @@ int main(int argc, char **argv) {
             testMission.finish(deadlineReached ? "Diagnostic deadline reached" : "Host exit");
             setFrameIntegrityCollectionEnabled(false);
             releaseMouse();
+            RecompLauncher::stop();
             nativeInput().shutdownControllers();
             setPreviewFrameBackpressure(false);
             std::puts("[Shutdown] waiting for submitted GPU work.");

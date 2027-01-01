@@ -55,13 +55,25 @@ public:
         if (now - ticked >= period) return now;
         return ticked;
     }
+    // The timer can wake a full frame late even when we armed it on time.
+    // Apply the same overrun rule to a late wake and a late render.
+    template<class WaitFor>
+    static Clock::time_point paceFrame(Clock::time_point previous, Clock::time_point now,
+                                       Clock::duration period, WaitFor waitFor) {
+        if (period <= Clock::duration::zero()) return now;
+        const auto target = previous + period;
+        if (now < target) now = waitFor(target - now);
+        return resolveOverrun(target, now, period);
+    }
     void wait() {
         if (!capped()) return;
-        deadline_ += period_;
-        const auto now = Clock::now();
-        if (deadline_ <= now) { deadline_ = resolveOverrun(deadline_, now, period_); return; }
+        deadline_ = paceFrame(deadline_, Clock::now(), period_,
+                              [this](Clock::duration delay) { return waitOnTimer(delay); });
+    }
+private:
+    Clock::time_point waitOnTimer(Clock::duration delay) const {
         LARGE_INTEGER due{};
-        due.QuadPart = -(std::max)(int64_t(1), std::chrono::duration_cast<std::chrono::nanoseconds>(deadline_ - now).count() / 100);
+        due.QuadPart = -(std::max)(int64_t(1), std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count() / 100);
         if (!SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE))
             throw std::runtime_error("Cannot arm native frame timer");
         DWORD waitResult;
@@ -73,5 +85,6 @@ public:
         }
         if (waitResult != WAIT_OBJECT_0)
             throw std::runtime_error("Native frame wait failed");
+        return Clock::now();
     }
 };

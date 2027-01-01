@@ -213,3 +213,120 @@ fn imports_matching_m2v_clips_and_preserves_the_tv_picture_shape() {
     assert!(!failed.join("videos.tsv").exists());
     fs::remove_dir_all(lab).unwrap();
 }
+
+#[test]
+#[ignore = "requires FFmpeg with libtheora and ffprobe"]
+fn bonus_tv_preserves_its_own_timing_and_encodes_independent_frames() {
+    let lab = env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("darkrecomp-bonus-tv-{}", std::process::id()));
+    fs::create_dir(&lab).unwrap();
+    let clip = lab.join("reference.ogg");
+    let template = lab.join("template.ogg");
+    let input = lab.join("episode one.m2v");
+    let output = lab.join("episode one.ogg");
+    let tool = || Command::new(env!("CARGO_BIN_EXE_darkrecomp-video-pack"));
+    assert!(ffmpeg()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            // At this size testsrc2 can repeat pictures. FFmpeg 6 can omit
+            // their packets, leaving the template shorter than its timeline.
+            "testsrc2=s=64x48:r=25,negate=enable='mod(n,2)'",
+            "-frames:v",
+            "25",
+            "-c:v",
+            "libtheora",
+        ])
+        .arg(&clip)
+        .status()
+        .unwrap()
+        .success());
+    assert!(tool()
+        .arg("convert-theora")
+        .args([&clip, &clip, &template])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(ffmpeg()
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x96:r=30000/1001",
+            "-frames:v",
+            "37",
+            "-c:v",
+            "mpeg2video",
+            "-bf",
+            "2",
+        ])
+        .arg(&input)
+        .status()
+        .unwrap()
+        .success());
+    let convert = || {
+        tool()
+            .arg("convert-tv-extra")
+            .args([&template, &input, &output])
+            .args(["--scale", "2"])
+            .output()
+            .unwrap()
+    };
+    // FFmpeg's elementary muxer can omit the sequence-end code that terminates
+    // the disc files. Test both the truncated and complete forms.
+    let mut stream = fs::read(&input).unwrap();
+    const END: &[u8] = &[0, 0, 1, 0xb7];
+    if stream.ends_with(END) {
+        stream.truncate(stream.len() - END.len());
+        fs::write(&input, &stream).unwrap();
+    }
+    let truncated = convert();
+    let error = String::from_utf8_lossy(&truncated.stderr);
+    assert!(
+        !truncated.status.success() && error.contains("incomplete MPEG-2 video"),
+        "{error}"
+    );
+    assert!(!output.exists());
+    stream.extend_from_slice(END);
+    fs::write(&input, stream).unwrap();
+    let encoded = convert();
+    assert!(
+        encoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    let probe = Command::new(env::var_os("DARK_FFPROBE").unwrap_or_else(|| "ffprobe".into()))
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "frame=key_frame:stream=width,height,r_frame_rate,display_aspect_ratio",
+            "-of",
+            "default=noprint_wrappers=1",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(probe.status.success() && probe.stderr.is_empty());
+    let fields = String::from_utf8(probe.stdout).unwrap();
+    assert_eq!(fields.lines().filter(|s| *s == "key_frame=1").count(), 37);
+    for field in [
+        "width=128",
+        "height=96",
+        "r_frame_rate=30000/1001",
+        "display_aspect_ratio=5:3",
+    ] {
+        assert!(
+            fields.lines().any(|s| s == field),
+            "{field} missing: {fields}"
+        );
+    }
+    let before = fs::read(&output).unwrap();
+    assert!(!convert().status.success());
+    assert_eq!(fs::read(&output).unwrap(), before);
+    fs::remove_dir_all(lab).unwrap();
+}

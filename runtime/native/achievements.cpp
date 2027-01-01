@@ -1,4 +1,6 @@
 #include "achievements.h"
+#include "profile_file.h"
+#include "recomp_launcher.h"
 #include "stall_profiler.h"
 #include "achievements_catalog.h"
 #include "runtime.h"
@@ -17,9 +19,11 @@ std::mutex mutex;
 Snapshot state;
 std::filesystem::path loadedRoot;
 bool progressLoaded = false;
+// Exact local bytes from the last award that the launcher could not see.
+// Protected by mutex and discarded on a profile change or session reset.
+std::string pendingExport;
 uint32_t progressError = 0;
 std::atomic<bool> showRequested{false}, open{false};
-std::atomic<uint32_t> sequence{0};
 constexpr std::string_view signature = "DarkRecomp achievements v1\n";
 
 // Each award reloads under a shared mutex before merging. Atomic replacement
@@ -27,7 +31,7 @@ constexpr std::string_view signature = "DarkRecomp achievements v1\n";
 struct ProgressLock {
     HANDLE handle = nullptr;
     bool owned = false;
-    explicit ProgressLock(const std::filesystem::path& root) {
+    explicit ProgressLock(const std::filesystem::path& root, DWORD timeoutMs = 2000) {
         std::error_code ec;
         auto path = std::filesystem::weakly_canonical(root, ec).wstring();
         if (ec || path.empty()) return;
@@ -41,7 +45,7 @@ struct ProgressLock {
             currentContext ? currentContext->lastFunction : 0,
             currentContext ? uint32_t(currentContext->lr) : 0,
             reinterpret_cast<uintptr_t>(handle), "host-achievement-progress-mutex");
-        const auto result = WaitForSingleObject(handle, 2000);
+        const auto result = WaitForSingleObject(handle, timeoutMs);
         owned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
     }
     ~ProgressLock() {
@@ -61,6 +65,7 @@ void loadProgressLocked() {
     const auto root = Storage::SaveRoot();
     if (progressLoaded && root == loadedRoot) return;
     progressLoaded = true;
+    if (loadedRoot != root) pendingExport.clear();
     loadedRoot = root;
     progressError = 0;
     for (auto& entry : state.entries) entry.unlockedAt = 0;
@@ -104,28 +109,19 @@ void loadProgressLocked() {
     state.entries = std::move(pending);
 }
 
-uint32_t saveProgressLocked(const std::vector<Entry>& entries) {
+std::string progressBytes(std::span<const Entry> entries) {
+    std::string bytes(signature);
+    for (const auto& entry : entries)
+        if (entry.unlockedAt) bytes += std::to_string(entry.id) + " " + std::to_string(entry.unlockedAt) + "\n";
+    return bytes;
+}
+
+uint32_t saveProgressLocked(const std::string& bytes) {
     std::error_code ec;
     if (!Storage::EnsureSaveRoot(ec)) return ERROR_WRITE_FAULT;
     const auto target = loadedRoot / "achievements.dat";
     if (!plainFile(target)) return ERROR_ACCESS_DENIED;
-    std::string bytes(signature);
-    for (const auto& entry : entries)
-        if (entry.unlockedAt) bytes += std::to_string(entry.id) + " " + std::to_string(entry.unlockedAt) + "\n";
-    const auto temporary = loadedRoot / (".achievements." + std::to_string(GetCurrentProcessId()) + "." +
-                                          std::to_string(sequence.fetch_add(1)) + ".tmp");
-    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                             FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return GetLastError();
-    DWORD written = 0;
-    const bool saved = WriteFile(file, bytes.data(), DWORD(bytes.size()), &written, nullptr) &&
-                       written == bytes.size() && FlushFileBuffers(file);
-    uint32_t result = saved ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
-    if (!CloseHandle(file) && !result) result = ERROR_WRITE_FAULT;
-    if (!result && !MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        result = GetLastError();
-    if (result) DeleteFileW(temporary.c_str());
-    return result;
+    return writeProfileFile(target, {{bytes.data(), bytes.size()}});
 }
 }
 
@@ -134,6 +130,7 @@ void initialize(std::span<const uint8_t> xdbf, uint32_t language, bool russianEn
     std::lock_guard lock(mutex);
     state = {std::move(entries), {}};
     if (state.entries.empty()) state.error = "Achievement information is unavailable in this game dump.";
+    pendingExport.clear();
     progressLoaded = false;
     progressError = 0;
     showRequested = false;
@@ -144,6 +141,7 @@ void reset() {
     std::lock_guard lock(mutex);
     // Retain the verified catalog; reset session state and reload persisted progress.
     for (auto& entry : state.entries) entry.unlockedAt = 0;
+    pendingExport.clear();
     progressLoaded = false;
     progressError = 0;
     showRequested = false;
@@ -180,11 +178,14 @@ uint32_t award(std::span<const uint32_t> ids) {
         if (!entry->unlockedAt) { entry->unlockedAt = time; changed = true; }
     }
     if (!changed) return ERROR_SUCCESS;
-    const auto result = saveProgressLocked(pending);
+    auto bytes = progressBytes(pending);
+    const auto result = saveProgressLocked(bytes);
     if (result) {
         state.error = "Achievement progress could not be saved. Check the saves folder and try again.";
         return result;
     }
+    if (RecompLauncher::committed(state.entries, pending)) pendingExport.clear();
+    else pendingExport = std::move(bytes);
     for (size_t i = 0; i < pending.size(); ++i)
         if (pending[i].unlockedAt && !state.entries[i].unlockedAt)
             std::fprintf(stderr, "[Achievements] Unlocked id=%u points=%u: %s\n",
@@ -192,6 +193,29 @@ uint32_t award(std::span<const uint32_t> ids) {
     state.entries = std::move(pending);
     state.error.clear();
     return ERROR_SUCCESS;
+}
+
+void retryPendingExport() noexcept {
+    // The original worker threads can still be active at shutdown. Never wait
+    // on either achievement lock or overwrite a newer instance's progress.
+    try {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock || pendingExport.empty()) return;
+        std::string expected;
+        expected.swap(pendingExport);
+        if (!progressLoaded || progressError || loadedRoot != Storage::SaveRoot()) return;
+        ProgressLock fileLock(loadedRoot, 0);
+        if (!fileLock.owned) return;
+        auto current = progressBytes(state.entries);
+        const auto path = loadedRoot / "achievements.dat";
+        if (current != expected || !plainFile(path)) return;
+        std::ifstream in(path, std::ios::binary);
+        if (!in.read(current.data(), current.size()) || current != expected ||
+            in.peek() != std::char_traits<char>::eof() || in.bad()) return;
+        RecompLauncher::committed({}, state.entries);
+    } catch (...) {
+        // The local file remains authoritative on the next launch.
+    }
 }
 
 uint32_t requestShow(uint32_t user) {

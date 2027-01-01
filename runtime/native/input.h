@@ -9,6 +9,7 @@
 #include <thread>
 #include "keyboard_bindings.h"
 #include "mouse_sensitivity.h"
+#include "power_ring.h"
 
 namespace DarkRecomp::Native {
 class Memory;
@@ -22,6 +23,9 @@ struct ControllerApi {
     // Injected legacy APIs retain their original four-slot contract.
     uint32_t hostCount = XUSER_MAX_COUNT;
     bool (*playStation)(uint32_t) = nullptr; // Pure identity lookup, no I/O.
+    // Leading slots backed by the Rust HID path cache. XInput-only and
+    // injected providers keep their original discovery rate by default.
+    uint32_t hidSlotCount = 0;
 };
 inline constexpr uint32_t kMaxHostControllers = 8;
 
@@ -45,6 +49,9 @@ struct MouseLookDelta {
     float sensitivity = kDefaultMouseSensitivity;
     uint64_t epoch = 0;
 };
+// Match the 16 ms window and the extra partial slot in movement/src/camera.rs.
+struct MouseSample { uint64_t us; int64_t x, y; };
+using MouseHistory = std::array<MouseSample, 16000 / 50 + 1>;
 
 struct MenuCursorSnapshot {
     int x = 0, y = 0;
@@ -54,8 +61,8 @@ struct MenuCursorSnapshot {
 
 // Buttons, keyboard movement and physical controllers use the XAM ABI.
 // Relative mouse look is consumed separately at the gameplay look boundary.
-// The single local profile owns guest user 0. Bind the first connected host
-// controller to that user until it disconnects, regardless of its Windows slot.
+// The single local profile owns guest user 0. The first connected pad is
+// provisional until someone uses a pad. Then keep it until it disconnects.
 // No guest input structures are cast to Windows structs: every multi-byte
 // field is serialized big endian.
 class NativeInput {
@@ -95,7 +102,10 @@ public:
     // observed root. Afterwards an inactive GUI proves gameplay ownership.
     bool guestMenuAllowsPointer();
     void mouseMotion(LONG dx, LONG dy);
-    MouseLookDelta consumeMouseLook();
+    MouseLookDelta consumeMouseLook(bool gameplay = true);
+    bool mouseLookPending() const { return mousePending_.load(std::memory_order_relaxed); }
+    PowerRingView powerRingView();
+    void observePowers(Memory& owner, uint32_t state);
     DWORD getState(Memory& owner, uint32_t user, uint32_t flags, uint32_t output);
     DWORD getCapabilities(Memory& owner, uint32_t user, uint32_t flags, uint32_t output);
     DWORD setState(Memory& owner, uint32_t user, uint32_t flags, uint32_t input);
@@ -119,6 +129,10 @@ private:
     XINPUT_GAMEPAD keyboardLocked();
     void updateBindingLabelsLocked();
     void clearMouseLocked();
+    void powerKeyLocked(unsigned key, bool down);
+    PowerRing powerRing_;
+    std::atomic<bool> ringActive_{false};
+    void cancelPowerRingLocked() { powerRing_.cancel(); ringActive_.store(false, std::memory_order_relaxed); }
     void resetPromptLocked();
     void noteKeyboardActivityLocked(bool active);
     static bool controllerEdgeLocked(const XINPUT_GAMEPAD& current, const XINPUT_GAMEPAD& previous, bool haveBaseline);
@@ -126,7 +140,8 @@ private:
                                   bool playStation = false);
     void controllerWorker();
     void stopControllerWorker();
-    DWORD physicalState(uint32_t user, XINPUT_STATE& state, uint64_t& generation);
+    DWORD physicalState(uint32_t user, XINPUT_STATE& state, uint64_t& generation,
+                        uint64_t& disconnectGeneration);
     DWORD primaryStateLocked(XINPUT_STATE& state, uint64_t& generation, uint32_t& hostUser);
     DWORD physicalCapabilities(uint32_t user, uint32_t flags, XINPUT_CAPABILITIES& caps);
     DWORD physicalVibration(uint32_t user, XINPUT_VIBRATION vibration);
@@ -138,6 +153,7 @@ private:
         DWORD capsStatus = ERROR_DEVICE_NOT_CONNECTED;
         uint64_t generation = 0;
         uint64_t startedGeneration = 0;
+        uint64_t disconnectGeneration = 0; // Retained after the next successful poll.
         XINPUT_VIBRATION vibration{};
         uint64_t vibrationVersion = 0;
     };
@@ -160,8 +176,9 @@ private:
     bool guestMenuContextKnown_ = false;
     float mouseSensitivity_ = kDefaultMouseSensitivity;
     int64_t mouseX_ = 0, mouseY_ = 0;
+    MouseHistory mouseHistory_{};
     uint64_t mouseEpoch_ = 0;
-    bool mousePending_ = false;
+    std::atomic<bool> mousePending_{false};
     int wheelRemainder_ = 0, wheelPending_ = 0;
     uint16_t wheelKey_ = 0;
     ULONGLONG wheelNext_ = 0;
@@ -175,6 +192,8 @@ private:
     uint64_t menuMovement_ = 0, menuPresses_ = 0, menuEpoch_ = 0;
     std::array<Slot, XUSER_MAX_COUNT> slots_{};
     int primaryController_ = -1;
+    uint64_t primaryDisconnectGeneration_ = 0;
+    bool controllerClaimed_ = false;
     std::array<bool, kMaxHostControllers> hostRumbling_{};
     InputCounters counters_{};
     std::atomic<PromptInputSource> promptSource_{PromptInputSource::KeyboardMouse};

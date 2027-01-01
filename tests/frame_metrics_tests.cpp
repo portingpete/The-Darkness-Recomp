@@ -1,6 +1,7 @@
 #include "app/windows/frame_metrics.h"
 #include "app/windows/fps_counter.h"
 #include "renderer/d3d11/fps_overlay.h"
+#include "renderer/d3d11/power_ring_overlay.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,25 @@ static void expectNear(double v, double e, const char* msg) { if (std::fabs(v - 
 int main() {
     try {
         using Clock = FrameMetrics::Clock;
+        {
+            using namespace DarkRecomp;
+            Native::PowerRing ring;
+            require(PowerRingOverlay::rasterize(ring.view()).rgba.empty(), "closed ring rendered");
+            ring.begin();
+            ring.observe(1, 0xff, 0);
+            ring.motion(2, 2);
+            require(ring.view().hover == Native::PowerRingView::none, "ring dead zone");
+            ring.motion(60, 0);
+            auto pixels = PowerRingOverlay::rasterize(ring.view());
+            require(pixels.rgba.size() == 384*384*4 && pixels.rgba[3] == 0, "ring crop");
+            ring.motion(-60, -100);
+            require(ring.view().hover == 0 && pixels.rgba != PowerRingOverlay::rasterize(ring.view()).rgba,
+                    "ring highlight did not change");
+            const auto pos = PowerRingOverlay::placement(720, 1280);
+            require(pos.x > 0 && pos.y > pos.x && pos.width == pos.height, "portrait ring fit");
+            ring.observe(2, 15, 0);
+            require(!ring.active(), "ring followed another player");
+        }
         const auto t0 = Clock::time_point{} + std::chrono::seconds(1000);
         auto ms = [](int n) { return std::chrono::milliseconds(n); };
         {

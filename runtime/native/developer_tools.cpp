@@ -2,6 +2,7 @@
 #include <intrin.h>
 #endif
 #include "developer_tools.h"
+#include "recomp_launcher.h"
 #include "developer_missions.h"
 #include "developer_player.h"
 #include "developer_invincibility.h"
@@ -36,6 +37,7 @@ void refreshWorkLocked() {
 }
 
 void requested(std::string_view status) {
+    RecompLauncher::developerAction();
     state.status = status;
     ++state.revision;
     ++requestRevision;

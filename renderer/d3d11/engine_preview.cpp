@@ -1,5 +1,5 @@
 #include "engine_preview.h"
-#include "fps_overlay.h"
+#include "power_ring_overlay.h"
 #include "stall_profile_d3d11.h"
 #include "renderer/engine/engine_performance.h"
 #include "runtime/native/graphics_settings.h"
@@ -146,7 +146,7 @@ float4 antialiasingPixel(Presentation f) : SV_TARGET {
 EnginePreviewD3D11::EnginePreviewD3D11(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* swapChain,
                                      uint32_t renderWidth, uint32_t renderHeight, uint32_t scale,
                                      bool highPrecisionDisplay, bool stretchToFill,
-                                     const std::function<void()>& startup)
+                                     const std::function<void()>& startup, unsigned shaderWorkers)
     : device_(device), context_(context), swapChain_(swapChain),highPrecisionDisplay_(highPrecisionDisplay),
       stretchToFill_(stretchToFill) {
     if (!device || !context || !swapChain) throw std::invalid_argument("Engine preview requires initialized display");
@@ -263,7 +263,7 @@ EnginePreviewD3D11::EnginePreviewD3D11(ID3D11Device* device, ID3D11DeviceContext
     check(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr, &antialiasingPs_), "create FXAA pixel shader");
     if (startup) startup();
     Native::StartupTrace::mark("world-renderer.begin");
-    world_=std::make_unique<WorldRendererD3D11>(device,context,scale,startup);
+    world_=std::make_unique<WorldRendererD3D11>(device,context,scale,startup,shaderWorkers);
     Native::StartupTrace::mark("world-renderer.end");
     world_->setSubtitleRenderHeight(height_);
     Native::StartupTrace::mark("engine-preview-initial-render.begin");
@@ -325,9 +325,9 @@ bool EnginePreviewD3D11::resizeRenderTarget(uint32_t width,uint32_t height,uint3
     return true;
 }
 
-bool EnginePreviewD3D11::preloadImage(const std::shared_ptr<const ColorImage>& image) {
+size_t EnginePreviewD3D11::preloadImage(const std::shared_ptr<const ColorImage>& image) {
     Native::StallProfiler::Scope stallRender(Native::StallProfiler::Section::Rendering, "EnginePreviewD3D11::preloadImage");
-    if(frameOpen_)return false;
+    if(frameOpen_)return 0;
     return world_->preloadImage(image);
 }
 void EnginePreviewD3D11::uploadVideoFrame(const VideoFrame& video) {
@@ -759,16 +759,17 @@ void EnginePreviewD3D11::updateCalibratedImage(ID3D11RenderTargetView* output,bo
 void EnginePreviewD3D11::setFpsOverlayText(std::string_view text) {
     if (fpsOverlayText_ == text) return;
     fpsOverlayText_.assign(text.data(), text.size());
-    fpsOverlayDirty_ = true;
+    fpsOverlay_.dirty = true;
 }
-void EnginePreviewD3D11::drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight) {
-    if (fpsOverlayText_.empty() || !backWidth || !backHeight) return;
-    if (fpsOverlayDirty_ || !fpsOverlayView_) {
-        const auto raster = FpsOverlay::rasterize(fpsOverlayText_);
+void EnginePreviewD3D11::drawOverlay(ID3D11Texture2D* back, uint32_t backWidth, uint32_t backHeight, Overlay& overlay) {
+    const bool ring = &overlay == &ringOverlay_;
+    if (!backWidth || !backHeight) return;
+    if (overlay.dirty || !overlay.view) {
+        const auto raster = ring ? PowerRingOverlay::rasterize(ringView_) : FpsOverlay::rasterize(fpsOverlayText_);
         if (!raster.width || !raster.height) return;
-        if (!fpsOverlayTexture_ || fpsOverlayWidth_ != raster.width || fpsOverlayHeight_ != raster.height) {
-            fpsOverlayTexture_.Reset();
-            fpsOverlayView_.Reset();
+        if (!overlay.texture || overlay.width != raster.width || overlay.height != raster.height) {
+            overlay.texture.Reset();
+            overlay.view.Reset();
             D3D11_TEXTURE2D_DESC td{};
             td.Width = raster.width;
             td.Height = raster.height;
@@ -777,14 +778,14 @@ void EnginePreviewD3D11::drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidt
             td.Usage = D3D11_USAGE_DEFAULT;
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             D3D11_SUBRESOURCE_DATA init{raster.rgba.data(), raster.width * 4, 0};
-            check(device_->CreateTexture2D(&td, &init, &fpsOverlayTexture_), "create fps overlay texture");
-            check(device_->CreateShaderResourceView(fpsOverlayTexture_.Get(), nullptr, &fpsOverlayView_), "create fps overlay view");
-            fpsOverlayWidth_ = raster.width;
-            fpsOverlayHeight_ = raster.height;
+            check(device_->CreateTexture2D(&td, &init, &overlay.texture), "create display overlay texture");
+            check(device_->CreateShaderResourceView(overlay.texture.Get(), nullptr, &overlay.view), "create display overlay view");
+            overlay.width = raster.width;
+            overlay.height = raster.height;
         } else {
-            context_->UpdateSubresource(fpsOverlayTexture_.Get(), 0, nullptr, raster.rgba.data(), raster.width * 4, 0);
+            context_->UpdateSubresource(overlay.texture.Get(), 0, nullptr, raster.rgba.data(), raster.width * 4, 0);
         }
-        fpsOverlayDirty_ = false;
+        overlay.dirty = false;
     }
     if (!fpsOverlaySampler_) {
         D3D11_SAMPLER_DESC sampler{};
@@ -792,11 +793,12 @@ void EnginePreviewD3D11::drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidt
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sampler.MaxLOD = D3D11_FLOAT32_MAX;
         sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
-        check(device_->CreateSamplerState(&sampler, &fpsOverlaySampler_), "create fps overlay sampler");
+        check(device_->CreateSamplerState(&sampler, &fpsOverlaySampler_), "create display overlay sampler");
     }
     if (!presentationTarget_)
         check(device_->CreateRenderTargetView(back, nullptr, &presentationTarget_), "create presentation target");
-    const auto rect = FpsOverlay::topRightPlacement(fpsOverlayWidth_, fpsOverlayHeight_, backWidth, backHeight);
+    const auto rect = ring ? PowerRingOverlay::placement(backWidth, backHeight)
+                           : FpsOverlay::topRightPlacement(overlay.width, overlay.height, backWidth, backHeight);
     if (rect.width <= 0 || rect.height <= 0) return;
 
     const SimpleVertex quad[4]{
@@ -831,16 +833,16 @@ void EnginePreviewD3D11::drawFpsOverlay(ID3D11Texture2D* back, uint32_t backWidt
     context_->VSSetConstantBuffers(0, 1, &cbuf);
     ID3D11SamplerState* sampler = fpsOverlaySampler_.Get();
     context_->PSSetSamplers(0, 1, &sampler);
-    ID3D11ShaderResourceView* views[]{nullptr, nullptr, fpsOverlayView_.Get()};
+    ID3D11ShaderResourceView* views[]{nullptr, nullptr, overlay.view.Get()};
     context_->PSSetShaderResources(0, 3, views);
 
     D3D11_MAPPED_SUBRESOURCE mappedVB{}, mappedIB{};
     check(stallProfileMap(context_.Get(), dynamicVB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedVB,
-                          "fps overlay dynamic VB Map"), "map fps overlay VB");
+                          "display overlay dynamic VB Map"), "map display overlay VB");
     std::memcpy(mappedVB.pData, quad, sizeof(quad));
     context_->Unmap(dynamicVB_.Get(), 0);
     check(stallProfileMap(context_.Get(), dynamicIB_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedIB,
-                          "fps overlay dynamic IB Map"), "map fps overlay IB");
+                          "display overlay dynamic IB Map"), "map display overlay IB");
     std::memcpy(mappedIB.pData, indices, sizeof(indices));
     context_->Unmap(dynamicIB_.Get(), 0);
     ID3D11Buffer* vb = dynamicVB_.Get();
@@ -865,14 +867,17 @@ void EnginePreviewD3D11::copyToDisplay() {
     const auto settings = Native::graphicsSettings();
     const bool fxaa = settings.antialiasing == Native::AntialiasingMode::FXAA;
     const bool smaa = settings.antialiasing == Native::AntialiasingMode::SMAA;
-    const bool showFps = settings.showFps && !fpsOverlayText_.empty();
+    const auto drawOverlays = [&] {
+        if (ringView_.open) drawOverlay(back.Get(), desc.Width, desc.Height, ringOverlay_);
+        if (settings.showFps && !fpsOverlayText_.empty()) drawOverlay(back.Get(), desc.Width, desc.Height, fpsOverlay_);
+    };
     ID3D11ShaderResourceView* activeWorldSource = (!targetMaterialized_ && directWorldSource_) ? directWorldSource_ : nullptr;
     if (!fxaa && !smaa && !displayGamma_ && !highPrecisionDisplay_ && settings.brightnessPercent == 100 &&
         desc.Format == targetFormat_ && desc.Width == width_ && desc.Height == height_) {
         if (!targetMaterialized_ && directWorldSource_) materializeWorldTarget();
         GpuPassProfiler::ScopedSpan gpuSpan(world_->gpuPassProfiler(), GpuPassBucket::CopyToDisplay);
         context_->CopyResource(back.Get(), target_.Get());
-        if (showFps) drawFpsOverlay(back.Get(), desc.Width, desc.Height);
+        drawOverlays();
         return;
     }
     if (!presentationTarget_)
@@ -883,7 +888,7 @@ void EnginePreviewD3D11::copyToDisplay() {
     if (displayGamma_ && !fxaa && !smaa && settings.brightnessPercent == 100 &&
         (eightBit || desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM) && desc.Width == width_ && desc.Height == height_) {
         updateCalibratedImage(presentationTarget_.Get(),eightBit);
-        if (showFps) drawFpsOverlay(back.Get(), desc.Width, desc.Height);
+        drawOverlays();
         return;
     }
     const auto fit = presentationRect(width_, height_, desc.Width, desc.Height, stretchToFill_);
@@ -919,7 +924,7 @@ void EnginePreviewD3D11::copyToDisplay() {
     context_->PSSetShaderResources(3, 1, &source);
     context_->Draw(3, 0);
     source = nullptr; context_->PSSetShaderResources(3, 1, &source);
-    if (showFps) drawFpsOverlay(back.Get(), desc.Width, desc.Height);
+    drawOverlays();
 }
 uint32_t EnginePreviewD3D11::readPixel(uint32_t x, uint32_t y) {
     if(frameOpen_)throw std::logic_error("Cannot read an unfinished preview frame");

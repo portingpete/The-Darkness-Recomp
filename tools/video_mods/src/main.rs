@@ -1,4 +1,6 @@
 mod convert;
+mod extra_tv;
+mod mpeg;
 mod theora;
 mod tv;
 use darkrecomp_video_pack::{
@@ -48,8 +50,16 @@ fn source(path: &Path) -> Result<File> {
     Ok(file)
 }
 fn probe(path: &Path) -> Result<(media::Video, String)> {
+    let text = probe_text(path, false)?;
+    Ok((media::parse_probe(&text)?, text))
+}
+
+fn probe_text(path: &Path, serial: bool) -> Result<String> {
     let program = std::env::var_os("DARK_FFPROBE").unwrap_or_else(|| "ffprobe".into());
     let mut command = Command::new(program);
+    if serial {
+        command.args(["-threads", "1"]);
+    }
     command.args(["-v", "error", "-protocol_whitelist", "file", "-probesize", "8388608", "-analyzeduration", "3000000", "-show_entries",
         "stream=codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,r_frame_rate,start_time,duration,sample_rate,channels:format=duration", "-of", "default"])
         .arg(path).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -76,8 +86,7 @@ fn probe(path: &Path) -> Result<(media::Video, String)> {
     };
     let bytes = reader.join().map_err(|_| "ffprobe output reader failed")??;
     if bytes.len() > 65536 || !status.success() { return Err("ffprobe rejected the media or exceeded its output bound".into()); }
-    let text = String::from_utf8(bytes)?;
-    Ok((media::parse_probe(&text)?, text))
+    Ok(String::from_utf8(bytes)?)
 }
 fn container(file: &File, kind: Container) -> Result<()> {
     let mut reader = file.try_clone()?;
@@ -346,12 +355,13 @@ fn create(args: &[std::ffi::OsString], batch: bool) -> Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "usage: darkrecomp-video-pack convert-theora ORIGINAL.ogg INPUT NEW.ogg [--scale N]\n       darkrecomp-video-pack import-tv GAME_DIR M2V_DIR NEW_PACK_DIR [--scale N]\n       darkrecomp-video-pack create GAME_DIR RELATIVE_VIDEO REPLACEMENT NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack create-batch GAME_DIR MAP.tsv NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack check MANIFEST";
+const USAGE: &str = "usage: darkrecomp-video-pack convert-theora ORIGINAL.ogg INPUT NEW.ogg [--scale N]\n       darkrecomp-video-pack convert-tv-extra XBOX-TEMPLATE.ogg PS3.m2v NEW.ogg [--scale 1|2]\n       darkrecomp-video-pack import-tv GAME_DIR M2V_DIR NEW_PACK_DIR [--scale N]\n       darkrecomp-video-pack create GAME_DIR RELATIVE_VIDEO REPLACEMENT NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack create-batch GAME_DIR MAP.tsv NEW_PACK_DIR [--allow-aspect-change]\n       darkrecomp-video-pack check MANIFEST";
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.first().and_then(|x| x.to_str()) {
         Some("convert-theora") => convert::run(&args[1..]),
+        Some("convert-tv-extra") => extra_tv::run(&args[1..]),
         Some("import-tv") => tv::import(&args[1..]),
         Some("create") => create(&args[1..], false),
         Some("create-batch") => create(&args[1..], true),

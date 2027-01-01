@@ -1,5 +1,6 @@
 """Host AES decoding and malformed-input checks without original game files."""
 from pathlib import Path
+from importlib.util import find_spec
 import sys
 import unittest
 
@@ -8,7 +9,8 @@ from xex_image import decrypt, decode_xex
 
 
 class XexImageTests(unittest.TestCase):
-    @unittest.skipUnless(sys.platform in ('darwin', 'win32'), 'native AES provider')
+    @unittest.skipUnless(sys.platform in ('darwin', 'win32') or
+                         (sys.platform.startswith('linux') and find_spec('cryptography')), 'AES provider')
     def test_aes_cbc_zero_iv_without_padding(self):
         # AES-128's all-zero single-block known answer. This independently
         # checks provider selection, operation, IV, key size, and padding.

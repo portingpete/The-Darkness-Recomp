@@ -1,9 +1,13 @@
 #pragma once
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace DarkRecomp::Native {
+struct UnsupportedGameRevision : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 struct GameRevision {
     const char* xexSha256;
     const char* imageSha256;

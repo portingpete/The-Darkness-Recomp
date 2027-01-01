@@ -30,6 +30,17 @@ fn positive_ratio(value: &str) -> Result<(u32, u32), Error> {
 /// The ffprobe default writer emits only selected, numeric/codec fields. No
 /// titles or arbitrary metadata are requested or interpreted as instructions.
 pub fn parse_probe(text: &str) -> Result<Video, Error> {
+    parse_video(text, None)
+}
+
+/// Elementary streams may report neither duration nor start time. Use the
+/// independently scanned MPEG-2 picture timeline in that case and ignore
+/// the demuxer's estimates when they are present.
+pub fn parse_elementary_video(text: &str, duration: f64) -> Result<Video, Error> {
+    parse_video(text, Some((duration, 0.0)))
+}
+
+fn parse_video(text: &str, timeline: Option<(f64, f64)>) -> Result<Video, Error> {
     use std::collections::BTreeMap;
     let mut streams = Vec::new();
     let mut current = None;
@@ -66,9 +77,14 @@ pub fn parse_probe(text: &str) -> Result<Video, Error> {
         return Err(Error("unsupported additional media stream"));
     }
     let stream = videos[0];
-    let duration = get(stream, "duration").ok().filter(|s| s != "N/A").or(format_duration)
-        .ok_or(Error("missing media duration"))?.parse::<f64>().map_err(|_| Error("invalid media duration"))?;
-    let start = get(stream, "start_time")?.parse::<f64>().map_err(|_| Error("invalid media start time"))?;
+    let (duration, start) = if let Some(timeline) = timeline {
+        timeline
+    } else {
+        let duration = get(stream, "duration").ok().filter(|s| s != "N/A").or(format_duration)
+            .ok_or(Error("missing media duration"))?.parse::<f64>().map_err(|_| Error("invalid media duration"))?;
+        let start = get(stream, "start_time")?.parse::<f64>().map_err(|_| Error("invalid media start time"))?;
+        (duration, start)
+    };
     if !duration.is_finite() || duration <= 0.0 || !start.is_finite() || start < 0.0 {
         return Err(Error("invalid media timeline"));
     }
