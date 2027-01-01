@@ -114,6 +114,16 @@ bool readStrings(Bytes bytes, StringTable& table, bool russianEnglishSlot = fals
 }
 }
 
+char16_t guestTextUnit(char16_t unit, bool russianMenu) noexcept {
+    if (!russianMenu || unit < 0x100 || unit == 0xfffd) return unit;
+    if (unit >= 0x0410 && unit <= 0x044f) return char16_t(0xc0 + unit - 0x0410);
+    // Use the same table for extended letters and punctuation. Skip U+FFFD
+    // above so it never turns into the undefined CP1251 slot (0x98).
+    for (unsigned slot = 0x80; slot < 0xc0; ++slot)
+        if (cp1251(uint8_t(slot)) == unit) return char16_t(slot);
+    return unit;
+}
+
 std::vector<Entry> parseAchievementCatalog(Bytes bytes, uint32_t consoleLanguage, bool russianEnglishSlot) {
     if (bytes.size() < xdbfHeaderBytes || word32(bytes, 0) != xdbfMagic ||
         word32(bytes, 4) != 0x10000) return {};

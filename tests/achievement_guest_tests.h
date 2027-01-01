@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime/native/achievements.h"
 #include "runtime/native/objects.h"
+#include "runtime/native/native_menu_text.h"
 #include "runtime/native/storage.h"
 #include <atomic>
 #include <charconv>
@@ -255,7 +256,16 @@ static void testAchievementGuest(PPCContext& ctx) {
                       "achievement UTF-16 string exceeds returned buffer");
                 for (int c = 0; c <= length; ++c) {
                     const uint16_t value = (uint16_t(base[pointer + c * 2]) << 8) | base[pointer + c * 2 + 1];
-                    check(value == (c < length ? expected[c] : 0), "achievement text is not terminated big-endian UTF-16");
+                    uint16_t unit = c < length ? expected[c] : 0;
+                    if (c < length && russianNativeMenus()) {
+                        // Compare with Windows CP1251 independently of the catalog table.
+                        BOOL replaced = FALSE;
+                        char glyph = 0;
+                        if (WideCharToMultiByte(1251, WC_NO_BEST_FIT_CHARS, &expected[c], 1,
+                                                &glyph, 1, nullptr, &replaced) == 1 && !replaced)
+                            unit = uint8_t(glyph);
+                    }
+                    check(value == unit, "achievement text has incorrect guest glyphs or terminator");
                 }
             }
         }

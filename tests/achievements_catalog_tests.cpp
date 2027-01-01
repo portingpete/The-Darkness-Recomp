@@ -124,6 +124,14 @@ void syntheticTests() {
           "Explicit Russian slot hint did not decode CP1251 glyphs");
     check(parseAchievementCatalog(legacy.bytes, 1)[0].name == "\xc3\x80\xc3\x81\xc3\x82\xc2\xa8\xc2\xb8",
           "Retail catalog was heuristically recoded");
+    for (char16_t c = 0x0410; c <= 0x044f; ++c) {
+        check(guestTextUnit(c, true) == 0xc0 + c - 0x0410, "Russian menu lost a Cyrillic letter");
+        check(guestTextUnit(c, false) == c, "Other menus must keep Unicode");
+    }
+    check(guestTextUnit(u'\u0401', true) == 0xa8 && guestTextUnit(u'\u0451', true) == 0xb8 &&
+          guestTextUnit(u'\u2014', true) == 0x97, "Russian menu lost extended CP1251 glyphs");
+    for (const auto c : {u'A', u'\u00e9', u'\ufffd', u'\u2603', char16_t(0xd83d), char16_t(0xde00)})
+        check(guestTextUnit(c, true) == c, "Unmapped UTF-16 unit changed");
     const auto localized = parseAchievementCatalog(legacy.bytes, 3, true);
     check(localized[0].name == "\xc3\xa9" && localized[1].name == "Hidden award",
           "Russian hint changed other language Unicode or English fallback");
