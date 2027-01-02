@@ -17,6 +17,12 @@ constexpr bool validDrawDistance(unsigned units) noexcept { return units <= kMax
 unsigned drawDistanceSetting() noexcept;
 bool setDrawDistanceSetting(unsigned units) noexcept;
 
+// Model mesh transitions are independent of object culling. 1 keeps the
+// game's scale, 2 and 4 keep higher detail at greater distances for this run.
+bool setModelLodDistance(unsigned multiplier) noexcept;
+unsigned modelLodDistance() noexcept;
+bool extendModelLodScale(float& scale, unsigned multiplier) noexcept;
+
 // The original client render context (82498C48) holds one enable bit and one
 // squared range per object category. Generic objects use bit 0x10 and the
 // first range, physics objects bit 0x02 and the fourth; 0x20 means any range.

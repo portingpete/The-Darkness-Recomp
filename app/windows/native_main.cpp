@@ -374,6 +374,13 @@ int wmain(int argc, wchar_t** argv) {
             }
             overrideFov = true;
         }
+        else if (arg == L"--model-lod-distance") {
+            uint32_t value = 0;
+            if (i + 1 >= argc || !parseDisplayDimension(argv[++i], value) || !setModelLodDistance(value)) {
+                fputs("Model LOD distance must be 1 (Original), 2 or 4.\n", stderr);
+                return 1;
+            }
+        }
         else if (arg == L"--draw-distance" && i + 1 < argc) {
             const std::wstring_view text = argv[++i];
             unsigned value = 0;
@@ -432,6 +439,7 @@ int wmain(int argc, wchar_t** argv) {
             fputs("  --test-input also accepts 'mouse125 <dx> <dy>' (250 samples at 8 ms intervals), 'ring up|right|down|left|center' (default V binding) and 'summon' (Q+F).\n", stderr);
             fputs("  Display: --fullscreen or --windowed; --width W --height H selects window/aspect size; --render-height H controls internal resolution (180..2160, default 720). Alt+Enter toggles borderless fullscreen; enable the F6 resolution shortcut in the F5 developer panel to switch live 720p/1440p with a 720-high guest up to 2048 wide (disabled by default).\n", stderr);
             fputs("  Options > Video Settings contains native PC graphics controls. Saved settings apply unless explicitly overridden. --vsync / --no-vsync overrides vertical sync; --show-fps / --no-show-fps overrides the on-screen FPS counter (F3 toggles it live); --fov 0 (Original) or 60..120 overrides horizontal FOV at 16:9 for this run.\n", stderr);
+            fputs("  --model-lod-distance 1|2|4 keeps detailed model meshes visible farther away for this run (default 1).\n", stderr);
             fputs("  --draw-distance N skips generic and physics objects beyond N world units for this run (0 = Original; default 1500; saved as [Display] DrawDistance).\n", stderr);
             fputs("  --no-bloom disables bloom for this run. --anisotropy N selects original filtering (1) or 2x, 4x, 8x or 16x anisotropic filtering.\n", stderr);
             fputs("  --trace-frame-hitches records bounded slow-frame stage timings without enabling per-draw profiling or instruction sampling.\n", stderr);

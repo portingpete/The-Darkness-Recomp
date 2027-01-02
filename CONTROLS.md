@@ -184,6 +184,16 @@ large open views at the cost of distant objects disappearing; characters, pickup
 and moving engine paths are always drawn. It is saved as `DrawDistance` in
 `[Display]`; `--draw-distance N` overrides it for one run.
 
+**Model detail** on Windows. In RecompLauncher, choose **Display > Model detail
+distance** and select **2×** or **4×** to keep detailed meshes visible farther
+away. The launcher remembers your choice. Select **Original** to restore the
+default.
+
+For a single session, run `Launch.cmd play --model-lod-distance 2`. Use `4` for
+the longer range or `1` for Original. The setting affects models with
+distance-based mesh changes, including props. Higher settings can increase GPU
+work. Objects still disappear at the same draw distance.
+
 All play modes use saved settings. Direct-launch options `--fov 100`, `--fps 120`,
 `--render-height 720`, `--fullscreen` / `--windowed`, and `--vsync` / `--no-vsync`
 override their saved values for that run. `--fov 0` selects Original. Editing a
