@@ -93,6 +93,17 @@ memory. If performance drops, select **Buffered** or
 pass `--frame-queue buffered` to restore the default. For uneven mouse
 input, try **Controls > Mouse smoothing** or `--mouse-smoothing on`.
 
+If the frame rate drops when you face an open area, try
+**Display > Object draw distance > Very near** in RecompLauncher or pass
+`--draw-distance 1000`. Distant props can disappear and some walls may look
+darker. Restore **Near** (`--draw-distance 1500`) for the default view.
+
+If a CPU core stays busy between frames, try **Display > CPU use between
+frames > Wait for work (experimental)** or `--app-poll notify`. If frame
+pacing gets worse, switch back to **Standard** (`--app-poll yield`).
+See the [cemetery measurements](docs/validation/issue-143/README.md)
+for both settings on Windows.
+
 For stutters when facing a busy room, try
 **Texture storage > Original BC** or `--texture-storage original-bc`.
 This experimental option uploads compatible BC1 and BC3 textures in their
@@ -131,8 +142,8 @@ the expected folder layout and help with startup problems.
   button prompts. See [CONTROLS.md](CONTROLS.md) for connection details.
 - Resolution, FOV, original Xbox gamma calibration and color profiles, bloom,
   frame cap, VSync, FXAA/SMAA/MSAA antialiasing, 16x texture filtering, and a
-  draw distance for props in large open views (Near by default; Original restores
-  the unlimited original).
+  draw distance for props in large open views. Near is the default.
+  Original keeps the level's own distance limits.
 - Remappable keys and mouse buttons, clickable menus, and adjustable subtitle size.
 - **Experimental Alternate Movement** with faster response and stronger air steering,
   selected live in **Options > Controls > Movement Style**. Original is the default;
