@@ -87,6 +87,8 @@ class RecompLauncherTests(unittest.TestCase):
         heights = (360, 432, 480, 540, 600, 720, 900, 1080, 1440, 2160)
         self.assertEqual([(c['label'], c['set']['Display/RenderHeight']) for c in resolution['choices']],
                          [(f'{height}p', str(height)) for height in heights])
+        self.assertEqual(flags['model_detail'], [[], ['--model-lod-distance', '2'],
+                                                 ['--model-lod-distance', '4']])
         self.assertIn(['--gpu', 'high-performance'], flags['gpu'])
         self.assertIn(['--gpu', 'system'], flags['gpu'])
         self.assertEqual(flags['frame_queue'], [['--frame-queue', 'buffered'], ['--frame-queue', 'paced']])

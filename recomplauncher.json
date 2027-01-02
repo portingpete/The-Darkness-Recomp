@@ -92,6 +92,15 @@
       "defaults": { "Display/DrawDistance": "1500" }
     },
     {
+      "id": "model_detail", "label": "Model detail distance", "group": "Display", "in": "args",
+      "help": "Keep detailed models visible farther away. Higher values can increase GPU load. Object draw distance stays the same.",
+      "choices": [
+        { "label": "Original", "args": [] },
+        { "label": "2×", "args": ["--model-lod-distance", "2"] },
+        { "label": "4×", "args": ["--model-lod-distance", "4"] }
+      ]
+    },
+    {
       "id": "bloom", "label": "Bloom", "group": "Display",
       "choices": [
         { "label": "Off", "set": { "Display/Bloom": "0" } },
